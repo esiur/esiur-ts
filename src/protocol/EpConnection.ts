@@ -392,6 +392,15 @@ export class EpConnection extends NetworkConnection {
   private decryptInbound = false;
   /** True once outbound records are being encrypted. */
   private encryptionActive = false;
+  /**
+   * True between the end of the handshake and the moment the session cipher
+   * is ready. The peer may already be sending encrypted records in this
+   * window, so inbound bytes are held in {@link pendingInbound} rather than
+   * parsed as plaintext, then replayed through the decryption path.
+   */
+  private encryptionPending = false;
+  private pendingInbound: Uint8Array[] = [];
+  private pendingInboundBuffer: NetworkBuffer | null = null;
   /** Encryption protocols offered in this connection's own Initialize headers (initiator only). */
   private offeredEncryptionProviders: string[] = [];
   private authenticationProtocol = "password-sha3-v1";
@@ -444,6 +453,7 @@ export class EpConnection extends NetworkConnection {
   startInitiatorHandshake(domain = ""): void {
     this.authenticated = false;
     this.authSessionEstablished = false;
+    this.clearPendingInbound();
     this.direction = "initiator";
     if (domain) this.domain = domain;
     this.authenticationHandler = undefined;
@@ -458,6 +468,7 @@ export class EpConnection extends NetworkConnection {
   startResponderHandshake(): void {
     this.authenticated = false;
     this.authSessionEstablished = false;
+    this.clearPendingInbound();
     this.direction = "responder";
     this.authenticationHandler = undefined;
     this.remoteHeaders.clear();
@@ -1082,12 +1093,50 @@ export class EpConnection extends NetworkConnection {
     // message (SessionEstablished/Established) before reaching this point,
     // so it's safe to derive the cipher and flip to encrypted transport here
     // — nothing more goes out unencrypted after readiness is published.
+    //
+    // Cipher creation is async, but the peer may already have switched to
+    // encrypted records (it can finish its side of the handshake first, and
+    // its first record can even share a buffer with our last auth packet).
+    // C# switches `_decryptInbound` synchronously; here, `dataReceived` holds
+    // everything that arrives until the cipher exists and then replays it
+    // through the decryption path, so no record is parsed as plaintext.
+    this.encryptionPending = true;
     void this.prepareSessionEncryption()
       .then(() => {
         this.enableEncryption();
+        this.encryptionPending = false;
         this.finishAuthenticationReady();
+        this.replayPendingInbound();
       })
-      .catch((e) => this.failAuthentication(e));
+      .catch((e) => {
+        this.clearPendingInbound();
+        this.failAuthentication(e);
+      });
+  }
+
+  private clearPendingInbound(): void {
+    this.encryptionPending = false;
+    this.pendingInbound = [];
+    this.pendingInboundBuffer = null;
+  }
+
+  /** Stash the unparsed rest of `msg` until the session cipher is ready. */
+  private holdPendingInbound(buffer: NetworkBuffer, msg: Uint8Array, offset: number): void {
+    this.pendingInboundBuffer = buffer;
+    if (offset < msg.length) this.pendingInbound.push(msg.slice(offset));
+  }
+
+  /** Feed bytes held during {@link encryptionPending} back through the receive path. */
+  private replayPendingInbound(): void {
+    const buffer = this.pendingInboundBuffer;
+    const chunks = this.pendingInbound;
+    this.pendingInbound = [];
+    this.pendingInboundBuffer = null;
+    if (!buffer || chunks.length === 0 || !this.socket) return;
+    // While encryption was pending every `dataReceived` call drained the
+    // socket buffer completely, so the held bytes go back in front of nothing.
+    for (const chunk of chunks) buffer.write(chunk);
+    this.networkReceive(this.socket, buffer);
   }
 
   private finishAuthenticationReady(): void {
@@ -2185,28 +2234,31 @@ export class EpConnection extends NetworkConnection {
 
   /** Send a reply to a peer request. */
   sendReply(action: EpPacketReply, callbackId: number, ...args: unknown[]): void {
-    this.runtimeMetrics?.sentReply(
+    const isErrorReply =
       action === EpPacketReply.PermissionError ||
       action === EpPacketReply.ExecutionError ||
-      action === EpPacketReply.Warning,
-    );
+      action === EpPacketReply.Warning;
+    this.runtimeMetrics?.sentReply(isErrorReply);
+    let packet: Uint8Array;
     try {
-      this.send(EpPacket.composeReply(action, callbackId, this.composeArgs(args)));
+      packet = EpPacket.composeReply(action, callbackId, this.composeArgs(args));
     } catch (error) {
-      if (
-        !(error instanceof RemoteParserLimitException) ||
-        action === EpPacketReply.PermissionError ||
-        action === EpPacketReply.ExecutionError ||
-        action === EpPacketReply.Warning
-      )
-        throw error;
+      if (isErrorReply) throw error;
+      // The reply value can't be serialized (an unsupported type, or one over
+      // the peer's parser limits). Tell the caller instead of throwing: reply
+      // paths often run in promise callbacks, where a throw would become an
+      // unhandled rejection and take the whole process down.
       this.sendError(
         ErrorType.Exception,
         callbackId,
-        ExceptionCode.ParserLimitExceeded,
-        error.message,
+        error instanceof RemoteParserLimitException
+          ? ExceptionCode.ParserLimitExceeded
+          : ExceptionCode.RuntimeException,
+        error instanceof Error ? error.message : String(error),
       );
+      return;
     }
+    this.send(packet);
   }
 
   /** Send a notification (no reply expected). */
@@ -2437,6 +2489,14 @@ export class EpConnection extends NetworkConnection {
     let offset = 0;
     const ends = msg.length;
     while (offset < ends) {
+      // The handshake just finished (possibly earlier in this same buffer)
+      // and the session cipher is still being created: whatever follows is
+      // already encrypted, so keep it for replay instead of parsing it.
+      if (this.encryptionPending) {
+        this.holdPendingInbound(buffer, msg, offset);
+        return;
+      }
+
       if (this.decryptInbound) {
         const remaining = ends - offset;
         const headerSize = EpConnection.ENCRYPTED_RECORD_HEADER_SIZE;
@@ -3548,13 +3608,8 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    let parsed: unknown[];
-    try {
-      parsed = this.decode(tdu) as unknown[];
-    } catch {
-      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
-      return;
-    }
+    const parsed = await this.decodeRequestArguments(callbackId, tdu);
+    if (!parsed) return;
 
     const resourceId = Number(parsed[0]);
     const index = Number(parsed[1]);
@@ -3810,13 +3865,8 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    let parsed: unknown[];
-    try {
-      parsed = this.decode(tdu) as unknown[];
-    } catch {
-      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
-      return;
-    }
+    const parsed = await this.decodeRequestArguments(callbackId, tdu);
+    if (!parsed) return;
 
     const typeId = asBigInt(parsed[0]);
     const index = Number(parsed[1]);
@@ -3871,7 +3921,8 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    const parsed = this.decode(tdu) as unknown[];
+    const parsed = await this.decodeRequestArguments(callbackId, tdu);
+    if (!parsed) return;
     const resourceId = Number(parsed[0]);
     const index = Number(parsed[1]);
     const value = parsed[2];
@@ -4326,6 +4377,28 @@ export class EpConnection extends NetworkConnection {
     if (tdu.identifier === TduIdentifier.TypeDef)
       return tdu.data.subarray(tdu.tduOffset, tdu.tduOffset + tdu.totalLength);
     return parse(tdu.data, tdu.tduOffset, this.warehouse);
+  }
+
+  /**
+   * Decode the `[target, index, value]` list of an invoke / static-call /
+   * set-property request on the resolver-aware path, so resource references
+   * in the arguments become real resources (a `LocalResource` reference is
+   * one of this node's own resources, handed back by the peer's proxy) rather
+   * than unresolved `ResourceId` placeholders. Replies ParseError and returns
+   * null when the payload can't be decoded.
+   */
+  private async decodeRequestArguments(
+    callbackId: number,
+    tdu: PlainTdu,
+  ): Promise<unknown[] | null> {
+    try {
+      const parsed = await this.decodeAsync(tdu);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      /* reported below */
+    }
+    this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+    return null;
   }
 
   /** Resolver-aware reply decoder used whenever decoding may attach resources. */
