@@ -6,6 +6,7 @@ import { registerTruParser, registerTruParserAsync } from "./ParsedTdu.js";
 import type { ComposableTru } from "./Tdu.js";
 import type { ITypeDef } from "./types/ITypeDef.js";
 import { ensureTypeMetadataDepth } from "./ParserGuard.js";
+import { LocalTypeDef } from "../resource/typedef.js";
 
 export interface RemoteTypeDefResolver {
   (
@@ -246,7 +247,7 @@ export class TruTypeDef extends Tru {
     this.typeDef = typeDef;
   }
 
-  override compose(): Uint8Array {
+  override compose(connection?: unknown): Uint8Array {
     if (isComputingTypeDefSignature()) {
       // Signature mode: a reference is the hash of the referenced name, written with the widest
       // identifier, so the result never depends on a TypeDef id or its width.
@@ -257,6 +258,12 @@ export class TruTypeDef extends Tru {
     }
 
     const id = this.typeDef.id;
+    // The receiver reads LocalType as one of its own definitions and RemoteType as one of the
+    // sender's, which it fetches (as esiur-dotnet does). So a definition of this node, sent
+    // over a connection, is remote to the receiver. A definition received from the peer keeps
+    // LocalType with the peer's id.
+    const remote = connection != null && this.typeDef instanceof LocalTypeDef;
+    const header = remote ? this.headerByte + 1 : this.headerByte;
     let idBytes: Uint8Array;
     switch (this.identifier) {
       case TruIdentifier.LocalType8:
@@ -272,7 +279,7 @@ export class TruTypeDef extends Tru {
         idBytes = DC.uint64ToBytes(id);
         break;
     }
-    return merge(Uint8Array.of(this.headerByte), idBytes);
+    return merge(Uint8Array.of(header), idBytes);
   }
 
   override match(other: Tru): boolean {

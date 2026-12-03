@@ -5,7 +5,14 @@ using Esiur.Stores;
 using Esiur.Data;
 using Esiur.Data.Types;
 
-var clientEndpoint = Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_ENDPOINT");
+if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_JOURNAL_PORT") is { Length: > 0 } journalPort)
+{
+    var pageSize = int.TryParse(Environment.GetEnvironmentVariable("ESIUR_INTEROP_JOURNAL_PAGE"), out var size) ? size : 1000;
+    await JournalServer.RunAsync(ushort.Parse(journalPort), pageSize);
+    return;
+}
+
+var clientEndpoint =Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_ENDPOINT");
 if (!string.IsNullOrWhiteSpace(clientEndpoint))
 {
     var uri = new Uri(clientEndpoint);
