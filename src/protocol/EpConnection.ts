@@ -23,17 +23,22 @@ import { Tru, TruComposite, TruTypeDef, type RemoteTypeDefResolver } from "../da
 import { TruIdentifier } from "../data/TruIdentifier.js";
 import { getUint32, getUint64, merge, uint32ToBytes } from "../data/DC.js";
 import { Endian } from "../data/Endian.js";
-import { typedMap } from "../data/descriptors.js";
+import { typedList, typedMap } from "../data/descriptors.js";
 import { t } from "../data/descriptors.js";
-import { u8, u64 } from "../data/widths.js";
+import { u8, u16, u64 } from "../data/widths.js";
 import { Uuid } from "../data/Uuid.js";
 import { ResourceId } from "../data/ResourceId.js";
 import { WSocket } from "../net/sockets/WSocket.js";
+import { HttpPollSocket } from "../net/sockets/HttpPollSocket.js";
 import type { ISocket } from "../net/sockets/ISocket.js";
 import { EpAuthPacket } from "../net/packets/EpAuthPacket.js";
 import { EpAuthPacketCommand } from "../net/packets/EpAuthPacketCommand.js";
 import { EpAuthPacketMethod } from "../net/packets/EpAuthPacketMethod.js";
-import { EpAuthPacketHeader } from "../net/packets/EpAuthPacketHeader.js";
+import {
+  EpAuthPacketHeader,
+  EP_PROTOCOL_VERSION,
+  EP_PROTOCOL_VERSION_UNSTATED,
+} from "../net/packets/EpAuthPacketHeader.js";
 import { AuthenticationMode } from "../security/AuthenticationMode.js";
 import { EncryptionMode } from "../security/EncryptionMode.js";
 import { AuthenticationDirection } from "../security/AuthenticationDirection.js";
@@ -62,8 +67,15 @@ import { isDynamicResource } from "../resource/IDynamicResource.js";
 import { LocalTypeDef } from "../resource/typedef.js";
 import { typeDefInfoFromTypeDef } from "../resource/typeDefInfoCompose.js";
 import { ResourceCursor } from "../resource/ResourceCursor.js";
+import { castArguments, castPropertyValue, castReturnValue } from "../resource/declaredValues.js";
+import { TensorDeclarationError, castToDeclared, isCastDeclaration } from "../data/TensorCast.js";
+import { Tensor } from "../data/Tensor.js";
+import { TensorRegion, readRegionOffset } from "../data/TensorRegion.js";
+import type { Instance, PropertyModificationInfo } from "../resource/Instance.js";
+import { SharedPropertyPacket, sharedModification } from "./SharedPropertyPacket.js";
 import {
   ResourceJournalEntryKind,
+  type ResourceJournalEntry,
   type ResourceJournalPage,
   type ResourceJournalQuery,
 } from "../resource/ResourceJournal.js";
@@ -302,6 +314,8 @@ export class EpConnection extends NetworkConnection {
       neededTypeDefinitions: this.neededTypeDefs.size,
       activeInvocations: this.invocations.size,
       queuedNotificationWork: this.pendingNotificationWork,
+      outstandingStateBytes: this.outstandingStateBytes,
+      staleProperties: this.stalePropertyCount,
       remoteMaximumPacketSize: session.remoteMaximumPacketSize ?? 0,
       remoteMaximumAllocationSize: session.remoteMaximumAllocationSize ?? 0,
       remoteMaximumCollectionItems: session.remoteMaximumCollectionItems ?? 0,
@@ -325,6 +339,73 @@ export class EpConnection extends NetworkConnection {
   private readonly typeDefsFetchBlockedOn = new Map<bigint, Set<bigint>>();
   /** Server-side notification subscriptions (instance id → unsubscribe). */
   private readonly subscriptions = new Map<number, () => void>();
+
+  // ---- delivery of property notifications (docs/tensor-type.md, "Delivery") ----
+  //
+  // A property notification is state: the peer's copy is wrong without it, and for a region it
+  // stays wrong, because every later region applies cleanly to a tensor that is missing one. So
+  // a notification is never left to pile up without bound for a peer that is not keeping up.
+  // The property becomes stale on this connection, its notifications are skipped, and when the
+  // transport has drained it is sent once as its whole current value. A slow peer gets fewer
+  // and larger updates and never a wrong value.
+
+  /** The bound on unsent data the two marks are taken from, unless a connection overrides it. */
+  static readonly DefaultStateDeliveryBound = 16 * 1024 * 1024;
+  /**
+   * How often a connection that has stale properties looks at its transport, in milliseconds.
+   * A WebSocket has no event for having drained, so the connection polls, and only while
+   * something is stale.
+   */
+  static StaleFlushPollMs = 50;
+
+  /**
+   * @internal Replaces {@link DefaultStateDeliveryBound} as the base of the two marks on this
+   * connection. For tests.
+   */
+  stateDeliveryBound?: number;
+
+  /**
+   * Properties whose notifications are being skipped on this connection, by instance id.
+   * Unfit ones are stale too, but their whole value is refused by the peer's limits, so
+   * sending it again is pointless until the property changes.
+   */
+  private readonly staleProperties = new Map<number, { indexes: Set<number>; unfit: Set<number> }>();
+  /** Stale properties that are not unfit: what a flush can recover. */
+  private recoverableStale = 0;
+  private staleFlushTimer?: ReturnType<typeof setTimeout>;
+  /** Whether the pending flush was scheduled to run at once, and not at the poll interval. */
+  private staleFlushImmediate = false;
+
+  /** @internal Queueing a property notification above this makes its property stale. */
+  get stateHighMark(): number {
+    return Math.floor((this.stateDeliveryBound ?? EpConnection.DefaultStateDeliveryBound) / 2);
+  }
+
+  /** @internal Stale properties are sent again when the unsent bytes fall below this. */
+  get stateLowMark(): number {
+    return Math.floor((this.stateDeliveryBound ?? EpConnection.DefaultStateDeliveryBound) / 4);
+  }
+
+  /**
+   * @internal Bytes handed to the transport and not written yet: its `bufferedAmount`. A
+   * transport that does not report one counts as having nothing unsent.
+   */
+  get outstandingStateBytes(): number {
+    const amount = this.socket?.bufferedAmount;
+    return typeof amount === "number" && amount > 0 ? amount : 0;
+  }
+
+  /** @internal Properties this connection is currently skipping notifications of. */
+  get stalePropertyCount(): number {
+    let count = 0;
+    for (const stale of this.staleProperties.values()) count += stale.indexes.size;
+    return count;
+  }
+
+  /** @internal Whether notifications of a property are being skipped on this connection. */
+  isPropertyStale(instanceId: number, index: number): boolean {
+    return this.staleProperties.get(instanceId)?.indexes.has(index) ?? false;
+  }
   /** Inbound peer attachment operations that have reserved admission capacity. */
   private readonly peerAttachmentRequests = new Set<number>();
   /**
@@ -568,8 +649,9 @@ export class EpConnection extends NetworkConnection {
    * explicit selector here: `tcp://host:port` dials a raw {@link TcpSocket}
    * (Node-only; esiur-dotnet servers exposing only their native `TcpServer`,
    * with no WebSocket upgrade route, are otherwise unreachable from
-   * esiur-ts), anything else (`ws://`/`wss://`/`ep://`/`eps://`) keeps using
-   * {@link WSocket} as before.
+   * esiur-ts), `http://`/`https://` use {@link HttpPollSocket} (EP over plain
+   * HTTP requests, for hosts that cannot upgrade to WebSocket), anything else
+   * (`ws://`/`wss://`/`ep://`/`eps://`) keeps using {@link WSocket} as before.
    */
   private async createClientSocket(url: string): Promise<ISocket> {
     let scheme = "";
@@ -582,6 +664,7 @@ export class EpConnection extends NetworkConnection {
       const { TcpSocket } = await import("../net/sockets/TcpSocket.js");
       return new TcpSocket();
     }
+    if (scheme === "http" || scheme === "https") return new HttpPollSocket();
     return new WSocket();
   }
 
@@ -1036,7 +1119,10 @@ export class EpConnection extends NetworkConnection {
     const value = this.decodeAuthValue(packet);
     const headers = new Map<EpAuthPacketHeader, unknown>();
     let authData: unknown = null;
-    if (value == null) return { headers, authData };
+    if (value == null) {
+      this.requireRemoteProtocolVersion(headers);
+      return { headers, authData };
+    }
     if (!(value instanceof Map))
       throw new AsyncException(
         ErrorType.Management,
@@ -1050,7 +1136,24 @@ export class EpConnection extends NetworkConnection {
       else headers.set(key, headerValue);
     }
 
+    this.requireRemoteProtocolVersion(headers);
     return { headers, authData };
+  }
+
+  /**
+   * Refuse a peer of another protocol version. Nothing is negotiated, so this
+   * fails the handshake with both versions named, instead of the first value
+   * the other side cannot parse. A peer that states no version is version 1.
+   */
+  private requireRemoteProtocolVersion(headers: Map<EpAuthPacketHeader, unknown>): void {
+    const stated = headers.get(EpAuthPacketHeader.Version) ?? EP_PROTOCOL_VERSION_UNSTATED;
+    const remoteVersion = typeof stated === "bigint" ? Number(stated) : stated;
+    if (remoteVersion !== EP_PROTOCOL_VERSION)
+      throw new AsyncException(
+        ErrorType.Management,
+        ExceptionCode.NotSupported,
+        `Protocol version mismatch: this peer speaks version ${EP_PROTOCOL_VERSION} and the remote peer speaks version ${String(stated)}.`,
+      );
   }
 
   private decodeAuthValue(packet: EpAuthPacket): unknown {
@@ -1259,12 +1362,12 @@ export class EpConnection extends NetworkConnection {
   /** Invoke function `index` on the resource with `instanceId`, resolving its result. */
   invoke(instanceId: number, index: number, ...args: unknown[]): AsyncReply {
     // The member index is a byte (UInt8) on the wire — C# casts it as `(byte)`.
-    return this.sendRequest(EpPacketRequest.InvokeFunction, instanceId, u8(index), args);
+    return this.sendRequest(EpPacketRequest.InvokeFunction, instanceId, u16(index), args);
   }
 
   /** Invoke a `static` exported function `index` on TypeDef `typeId` — no resource instance involved. */
   staticCall(typeId: bigint, index: number, ...args: unknown[]): AsyncReply {
-    return this.sendRequest(EpPacketRequest.StaticCall, u64(typeId), u8(index), args);
+    return this.sendRequest(EpPacketRequest.StaticCall, u64(typeId), u16(index), args);
   }
 
   /**
@@ -1310,19 +1413,19 @@ export class EpConnection extends NetworkConnection {
       streamMode,
       EpPacketRequest.InvokeFunction,
       instanceId,
-      u8(index),
+      u16(index),
       args,
     );
   }
 
   /** Invoke function `index` with an already-shaped argument payload. */
   invokeWithArguments(instanceId: number, index: number, args: unknown): AsyncReply {
-    return this.sendRequest(EpPacketRequest.InvokeFunction, instanceId, u8(index), args ?? []);
+    return this.sendRequest(EpPacketRequest.InvokeFunction, instanceId, u16(index), args ?? []);
   }
 
   /** Set property `index` on the resource with `instanceId`. */
   set(instanceId: number, index: number, value: unknown): AsyncReply {
-    return this.sendRequest(EpPacketRequest.SetProperty, instanceId, u8(index), value);
+    return this.sendRequest(EpPacketRequest.SetProperty, instanceId, u16(index), value);
   }
 
   /**
@@ -1343,7 +1446,7 @@ export class EpConnection extends NetworkConnection {
     return this.sendRequest(
       EpPacketRequest.Subscribe,
       instanceId,
-      u8(index),
+      u16(index),
       after.generation.data,
       u64(after.revision),
     ).then(async (result) => {
@@ -1361,7 +1464,7 @@ export class EpConnection extends NetworkConnection {
 
   /** Unsubscribe from event `index` on the resource with `instanceId`. See {@link subscribe}. */
   unsubscribe(instanceId: number, index: number): AsyncReply {
-    return this.sendRequest(EpPacketRequest.Unsubscribe, instanceId, u8(index));
+    return this.sendRequest(EpPacketRequest.Unsubscribe, instanceId, u16(index));
   }
 
   /** Query retained property changes and event occurrences without changing subscriptions. */
@@ -1379,8 +1482,9 @@ export class EpConnection extends NetworkConnection {
       query.fromTime ?? null,
       query.toTime ?? null,
       query.kind == null ? null : u8(query.kind),
-      query.memberIndex == null ? null : u8(query.memberIndex),
+      query.memberIndex == null ? null : u16(query.memberIndex),
       query.limit ?? 1_000,
+      query.state === true,
     ).then((result) => {
       const values = result as unknown[];
       const rawEntries = (values[8] as unknown[] | undefined) ?? [];
@@ -1392,12 +1496,13 @@ export class EpConnection extends NetworkConnection {
         hasMore: Boolean(values[7]),
         entries: rawEntries.map((raw) => {
           const entry = raw as unknown[];
+          const kind = asNumber(entry[3]) as ResourceJournalEntryKind;
           return {
             cursor: cursorFromWire(entry[0], entry[1]),
             recordedAt: asDate(entry[2]) ?? new Date(0),
-            kind: asNumber(entry[3]) as ResourceJournalEntryKind,
-            memberIndex: asNumber(entry[4]),
-            value: entry[5],
+            kind,
+            memberIndex: memberIndexFromWire(entry[4]),
+            value: journalValueFromWire(kind, entry[5]),
           };
         }),
       };
@@ -1447,7 +1552,12 @@ export class EpConnection extends NetworkConnection {
       EpPacketRequest.CreateResource,
       path,
       typeof typeIdOrName === "bigint" ? u64(typeIdOrName) : typeIdOrName,
-      properties ?? new Map<number, unknown>(),
+      // Keyed by member index, which is 16 bits wide.
+      typedMap(
+        t.u16,
+        t.dynamic,
+        properties ?? new Map<number, unknown>(),
+      ),
       attributes ?? new Map<string, unknown>(),
     ).then((reply) => Number(reply));
   }
@@ -2232,6 +2342,34 @@ export class EpConnection extends NetworkConnection {
     });
   }
 
+  /**
+   * @internal Ask the node for the whole state of a resource that is attached on this
+   * connection, and merge it. A proxy does this when a notification cannot be applied to the
+   * value it holds, so that it never guesses (docs/tensor-type.md, "Region updates").
+   */
+  resynchronize(resource: EpResource): AsyncReply<void> {
+    // A cursor no node generation matches is answered with every property.
+    const none = ResourceCursor.empty();
+    return this.sendRequest(
+      EpPacketRequest.ReattachResource,
+      resource.instanceId,
+      none.generation.data,
+      u64(none.revision),
+    ).then(async (reply) => {
+      // resolvedId, typeId, generation, revision, link, hops, reset, delta
+      if (!Array.isArray(reply))
+        throw new AsyncException(ErrorType.Management, ExceptionCode.ResourceNotFound, "Null response");
+      const list = reply as unknown[];
+      const resolvedId = asNumber(list[0]);
+      const remoteCursor = cursorFromWire(list[2], list[3]);
+      const raw = list[7];
+      const state = raw instanceof Uint8Array
+        ? await this.parsePropertyValueMap(raw, [BigInt(resolvedId)])
+        : [];
+      resource.mergeResynchronization(state, remoteCursor);
+    }) as AsyncReply<void>;
+  }
+
   /** Send a reply to a peer request. */
   sendReply(action: EpPacketReply, callbackId: number, ...args: unknown[]): void {
     const isErrorReply =
@@ -2264,7 +2402,8 @@ export class EpConnection extends NetworkConnection {
   /** Send a notification (no reply expected). */
   sendNotification(action: EpPacketNotification, ...args: unknown[]): void {
     this.runtimeMetrics?.sentNotification(
-      action === EpPacketNotification.PropertyModified,
+      action === EpPacketNotification.PropertyModified ||
+        action === EpPacketNotification.PropertyRegionModified,
       action === EpPacketNotification.EventOccurred,
     );
     this.send(EpPacket.composeNotification(action, this.composeArgs(args)));
@@ -2372,7 +2511,7 @@ export class EpConnection extends NetworkConnection {
       );
       offset += value.length;
       values.push({
-        index: asNumber(index.value),
+        index: memberIndexFromWire(index.value),
         age: asNumber(age.value),
         date: asDate(date.value),
         value: value.value,
@@ -2392,12 +2531,26 @@ export class EpConnection extends NetworkConnection {
     for (const p of instance.definition.properties) {
       parts.push(compose(instance.getAge(p.index) ?? 0, this.warehouse, this));
       parts.push(compose(instance.getModificationDate(p.index) ?? new Date(0), this.warehouse, this));
-      parts.push(compose(dyn ? dyn.getResourceProperty(p.index) : bag[p.name], this.warehouse, this));
+      parts.push(
+        compose(
+          declaredWireValue(p.valueType, dyn ? dyn.getResourceProperty(p.index) : bag[p.name]),
+          this.warehouse,
+          this,
+        ),
+      );
     }
     return merge(...parts);
   }
 
-  private composePropertyValueMap(instanceId: number, sinceRevision?: bigint): Uint8Array {
+  /**
+   * The properties modified after a revision, and those in `always` whatever their age; every
+   * property when `sinceRevision` is not given.
+   */
+  private composePropertyValueMap(
+    instanceId: number,
+    sinceRevision?: bigint,
+    always?: ReadonlySet<number>,
+  ): Uint8Array {
     const resource = this.warehouse?.getById(instanceId);
     if (!resource?.instance) return new Uint8Array(0);
 
@@ -2407,11 +2560,22 @@ export class EpConnection extends NetworkConnection {
     const parts: Uint8Array[] = [];
     for (const p of instance.definition.properties) {
       const propertyAge = instance.getAge(p.index) ?? 0;
-      if (sinceRevision != null && BigInt(Math.trunc(propertyAge)) <= sinceRevision) continue;
-      parts.push(compose(u8(p.index), this.warehouse, this));
+      if (
+        sinceRevision != null &&
+        BigInt(Math.trunc(propertyAge)) <= sinceRevision &&
+        !always?.has(p.index)
+      )
+        continue;
+      parts.push(compose(u16(p.index), this.warehouse, this));
       parts.push(compose(propertyAge, this.warehouse, this));
       parts.push(compose(instance.getModificationDate(p.index) ?? new Date(0), this.warehouse, this));
-      parts.push(compose(dyn ? dyn.getResourceProperty(p.index) : bag[p.name], this.warehouse, this));
+      parts.push(
+        compose(
+          declaredWireValue(p.valueType, dyn ? dyn.getResourceProperty(p.index) : bag[p.name]),
+          this.warehouse,
+          this,
+        ),
+      );
     }
     return merge(...parts);
   }
@@ -2601,7 +2765,8 @@ export class EpConnection extends NetworkConnection {
       case EpPacketMethod.Notification:
         this.runtimeMetrics?.receivedPacket(
           "notification",
-          packet.notification === EpPacketNotification.PropertyModified
+          packet.notification === EpPacketNotification.PropertyModified ||
+            packet.notification === EpPacketNotification.PropertyRegionModified
             ? "property"
             : packet.notification === EpPacketNotification.EventOccurred ? "event" : undefined,
         );
@@ -2759,13 +2924,20 @@ export class EpConnection extends NetworkConnection {
 
   private beginPeerAttachment(
     resourceId: number,
+    reattach = false,
   ): { code: ExceptionCode; message: string } | null {
     const configuration = this.warehouse?.configuration.resourceAttachments
       ?? this.defaultResourceAttachmentConfiguration;
 
+    // A reattach of a resource this connection has attached is how a peer asks for the state
+    // again when its copy cannot be trusted (docs/tensor-type.md, "Region updates"). It
+    // replaces the attachment and does not add one.
+    const replaces = reattach && this.subscriptions.has(resourceId);
+
     if (
       configuration.rejectDuplicateAttachments
-      && (this.subscriptions.has(resourceId) || this.peerAttachmentRequests.has(resourceId))
+      && ((this.subscriptions.has(resourceId) && !replaces)
+        || this.peerAttachmentRequests.has(resourceId))
     )
       return {
         code: ExceptionCode.AlreadyAttached,
@@ -2784,7 +2956,7 @@ export class EpConnection extends NetworkConnection {
 
     if (
       configuration.maximumAttachedResourcesPerConnection > 0
-      && this.subscriptions.size + this.peerAttachmentRequests.size
+      && this.subscriptions.size - (replaces ? 1 : 0) + this.peerAttachmentRequests.size
         >= configuration.maximumAttachedResourcesPerConnection
     )
       return {
@@ -2876,6 +3048,7 @@ export class EpConnection extends NetworkConnection {
   }
 
   private populateLocalLimitHeaders(): void {
+    this.localHeaders.set(EpAuthPacketHeader.Version, EP_PROTOCOL_VERSION);
     const parser = this.warehouse?.configuration.parser ?? this.defaultParserConfiguration;
     const encryption = this.warehouse?.configuration.encryption ?? this.defaultEncryptionConfiguration;
     this.localHeaders.set(EpAuthPacketHeader.MaximumPacketSize, parser.maximumPacketSize);
@@ -2935,7 +3108,7 @@ export class EpConnection extends NetworkConnection {
     const instance = resource.instance;
     if (!instance) return;
     const resolvedId = instance.id;
-    const rejection = this.beginPeerAttachment(resolvedId);
+    const rejection = this.beginPeerAttachment(resolvedId, true);
     if (rejection) {
       this.sendError(ErrorType.Management, callbackId, rejection.code, rejection.message);
       return;
@@ -2957,12 +3130,22 @@ export class EpConnection extends NetworkConnection {
       const typeDefId = this.reportedTypeDefId(resource);
       const head = instance.cursor;
       const reset = !requestedCursor.generation.equals(head.generation);
+      // What this connection skipped for a slow peer is older than the peer's cursor may be,
+      // so the delta has to name it. The reply carries the current values, so those
+      // properties are live again once it is queued.
+      const stale = this.takeStaleProperties(resolvedId);
       const propertyValues = this.composePropertyValueMap(
         resolvedId,
         reset ? undefined : requestedCursor.revision,
+        stale,
       );
-      this.subscriptions.get(resolvedId)?.();
-      this.subscriptions.delete(resolvedId);
+      if (this.subscriptions.has(resolvedId)) {
+        // The attachment is replaced, and its event subscriptions go with it: the peer
+        // subscribes again to what it still listens to.
+        this.subscriptions.get(resolvedId)?.();
+        this.subscriptions.delete(resolvedId);
+        this.dropEventSubscriptions(resolvedId, resource);
+      }
       this.subscribeToInstance(resolvedId);
 
       this.sendReply(
@@ -3545,8 +3728,8 @@ export class EpConnection extends NetworkConnection {
 
     try {
       const instance = local.createInstance() as IResource;
-      for (const [index, value] of props) {
-        const name = local.template.getPropertyByIndex(index)?.name;
+      for (const [key, value] of props) {
+        const name = local.template.getPropertyByIndex(memberIndexFromWire(key))?.name;
         if (name) local.setProperty(instance, name, value);
       }
       const put = await this.warehouse.put(path, instance, { attributes: attrs });
@@ -3561,23 +3744,12 @@ export class EpConnection extends NetworkConnection {
     if (!resource?.instance || this.subscriptions.has(instanceId)) return;
 
     const instance = resource.instance;
-    const onProp = (info: {
-      property: { index: number };
-      value: unknown;
-      cursor: ResourceCursor;
-      recordedAt: Date;
-    }): void =>
-      this.sendNotification(
-        EpPacketNotification.PropertyModified,
-        instanceId,
-        info.cursor.generation.data,
-        u64(info.cursor.revision),
-        info.recordedAt,
-        info.property.index,
-        info.value,
-      );
+    // Whole value or region, composed once for all connections when it is a tensor, and never
+    // left to pile up when the peer is slow.
+    const onProp = (info: PropertyModificationInfo): void =>
+      this.sendPropertyModification(instanceId, info);
     const onEvent = (info: {
-      event: { index: number; subscribable?: boolean };
+      event: { index: number; subscribable?: boolean; argType?: Tru };
       value: unknown;
       cursor: ResourceCursor;
       recordedAt: Date;
@@ -3589,8 +3761,8 @@ export class EpConnection extends NetworkConnection {
         info.cursor.generation.data,
         u64(info.cursor.revision),
         info.recordedAt,
-        info.event.index,
-        info.value,
+        u16(info.event.index),
+        declaredWireValue(info.event.argType, info.value),
       );
     };
     instance.propertyModified.add(onProp);
@@ -3598,7 +3770,316 @@ export class EpConnection extends NetworkConnection {
     this.subscriptions.set(instanceId, () => {
       instance.propertyModified.remove(onProp);
       instance.eventOccurred.remove(onEvent);
+      this.takeStaleProperties(instanceId);
     });
+  }
+
+  /** Forget the event subscriptions of an attachment that is being replaced. */
+  private dropEventSubscriptions(resourceId: number, resource: IResource): void {
+    const subscribed = this.eventSubscriptions.get(resourceId);
+    if (!subscribed) return;
+    this.eventSubscriptions.delete(resourceId);
+    if (!(resource instanceof EpResource)) return;
+    // A relayed resource holds one upstream listener per event this peer subscribed to.
+    for (const index of subscribed) {
+      const key = `${resourceId}:${index}`;
+      const listener = this.relayListeners.get(key);
+      const event = resource.typeDef.getEventByIndex(index);
+      if (listener && event) resource.off(event.name, listener);
+      this.relayListeners.delete(key);
+    }
+  }
+
+  /**
+   * Send a modification to the peer, or make the property stale when it cannot be queued.
+   * Called while the modification is raised, which is synchronous: that is what orders it
+   * against the whole value a stale property is recovered with.
+   */
+  private sendPropertyModification(instanceId: number, info: PropertyModificationInfo): void {
+    const index = info.property.index;
+
+    const stale = this.staleProperties.get(instanceId);
+    if (stale?.indexes.has(index)) {
+      this.runtimeMetrics?.conflatedNotification();
+      // The property changed, so a value the peer's limits refused may fit now.
+      if (stale.unfit.delete(index)) this.recoverableStale++;
+      this.scheduleStaleFlush();
+      return;
+    }
+
+    const { wire, shared } = sharedModification(info, () =>
+      declaredWireValue(info.property.valueType, info.value),
+    );
+
+    let packet: Uint8Array;
+    if (shared) {
+      try {
+        packet = shared.get();
+      } catch {
+        this.markStale(instanceId, index, true, true);
+        return;
+      }
+      if (!this.fitsPeerLimits(shared)) {
+        // The peer would refuse it. Its copy is behind from here on, so later regions must
+        // not reach it either; a region may still be recovered by the whole value.
+        this.markStale(instanceId, index, true, !shared.isRegion);
+        return;
+      }
+    } else {
+      try {
+        packet = EpPacket.composeNotification(
+          EpPacketNotification.PropertyModified,
+          this.composeArgs([
+            instanceId,
+            info.cursor.generation.data,
+            u64(info.cursor.revision),
+            info.recordedAt,
+            u16(index),
+            wire,
+          ]),
+        );
+      } catch (error) {
+        if (!(error instanceof RemoteParserLimitException)) throw error;
+        this.markStale(instanceId, index, true, true);
+        return;
+      }
+    }
+
+    this.queueStatePacket(instanceId, index, packet, true, shared?.isRegion ?? false);
+  }
+
+  /**
+   * Whether the peer accepts a shared packet: the limits it advertised on a packet, on what
+   * one value may make it allocate, on the items of a list and on the depth of a type
+   * descriptor. They are what the general composer checks while it writes a value for this
+   * connection; zero means no limit.
+   */
+  private fitsPeerLimits(shared: SharedPropertyPacket): boolean {
+    const within = (header: EpAuthPacketHeader, amount: number): boolean => {
+      const limit = this.remoteLimit(header);
+      return limit === 0 || amount <= limit;
+    };
+    return (
+      within(EpAuthPacketHeader.MaximumPacketSize, shared.get().length - 1) &&
+      within(EpAuthPacketHeader.MaximumAllocationSize, shared.elementBytes) &&
+      within(EpAuthPacketHeader.MaximumCollectionItems, shared.argumentCount) &&
+      within(EpAuthPacketHeader.MaximumTypeMetadataDepth, shared.typeMetadataDepth)
+    );
+  }
+
+  /**
+   * Hand a property notification to the transport. Returns false when it was not queued; the
+   * property is then stale. On an encrypted connection the transport gets the record built
+   * from the packet, so a shared packet is never changed.
+   */
+  private queueStatePacket(
+    instanceId: number,
+    index: number,
+    packet: Uint8Array,
+    respectHighMark: boolean,
+    region: boolean,
+  ): boolean {
+    if (respectHighMark && this.outstandingStateBytes + packet.length > this.stateHighMark) {
+      this.markStale(instanceId, index);
+      return false;
+    }
+
+    try {
+      this.send(packet);
+    } catch (error) {
+      // The encrypted record is over the limit the peer advertised, or the transport refused
+      // it. A whole value the peer's limits refuse is not sent again until it changes.
+      this.markStale(
+        instanceId,
+        index,
+        respectHighMark,
+        !region && error instanceof RemoteParserLimitException,
+      );
+      return false;
+    }
+
+    this.runtimeMetrics?.sentNotification(true, false);
+    return true;
+  }
+
+  private markStale(instanceId: number, index: number, count = true, unfit = false): void {
+    // Nothing is stale for a peer that is not attached.
+    if (!this.subscriptions.has(instanceId)) return;
+
+    let stale = this.staleProperties.get(instanceId);
+    if (!stale) {
+      stale = { indexes: new Set(), unfit: new Set() };
+      this.staleProperties.set(instanceId, stale);
+    }
+    if (!stale.indexes.has(index)) {
+      stale.indexes.add(index);
+      this.recoverableStale++;
+    }
+    if (unfit && !stale.unfit.has(index)) {
+      stale.unfit.add(index);
+      this.recoverableStale--;
+    }
+    if (count) this.runtimeMetrics?.conflatedNotification();
+    this.scheduleStaleFlush();
+  }
+
+  private makeLive(instanceId: number, index: number): void {
+    const stale = this.staleProperties.get(instanceId);
+    if (!stale) return;
+    if (stale.indexes.delete(index) && !stale.unfit.delete(index)) this.recoverableStale--;
+    if (stale.indexes.size === 0) this.staleProperties.delete(instanceId);
+  }
+
+  /**
+   * Forget what is stale for a resource and return it. An attach or reattach reply carries
+   * the current values, so the properties are live again once it is queued; a detached
+   * resource has nothing to recover.
+   */
+  private takeStaleProperties(instanceId: number): Set<number> | undefined {
+    const stale = this.staleProperties.get(instanceId);
+    if (!stale) return undefined;
+    this.staleProperties.delete(instanceId);
+    this.recoverableStale -= stale.indexes.size - stale.unfit.size;
+    if (this.recoverableStale === 0) this.cancelStaleFlush();
+    return stale.indexes;
+  }
+
+  private clearStaleProperties(): void {
+    this.staleProperties.clear();
+    this.recoverableStale = 0;
+    this.cancelStaleFlush();
+  }
+
+  private cancelStaleFlush(): void {
+    if (this.staleFlushTimer !== undefined) clearTimeout(this.staleFlushTimer);
+    this.staleFlushTimer = undefined;
+  }
+
+  /**
+   * Arrange for the stale properties to be sent whole: at once when the transport is below the
+   * low mark, otherwise at the next look at it. There is a timer only while a property is
+   * stale that a flush can recover. The flush never runs inline: the caller is in the middle
+   * of raising a modification.
+   */
+  private scheduleStaleFlush(waitForPoll = false): void {
+    if (this.recoverableStale === 0) {
+      this.cancelStaleFlush();
+      return;
+    }
+
+    const immediate = !waitForPoll && this.outstandingStateBytes < this.stateLowMark;
+    if (this.staleFlushTimer !== undefined) {
+      if (!immediate || this.staleFlushImmediate) return;
+      clearTimeout(this.staleFlushTimer);
+    }
+
+    this.staleFlushImmediate = immediate;
+    this.staleFlushTimer = setTimeout(
+      () => {
+        this.staleFlushTimer = undefined;
+        this.flushStaleProperties();
+      },
+      immediate ? 0 : EpConnection.StaleFlushPollMs,
+    );
+  }
+
+  private flushStaleProperties(): void {
+    let refused = false;
+
+    try {
+      flush: for (const [instanceId, stale] of [...this.staleProperties]) {
+        const resource = this.warehouse?.getById(instanceId);
+        const instance = resource?.instance;
+        if (!resource || !instance || instance.isDestroyed || !this.subscriptions.has(instanceId)) {
+          this.takeStaleProperties(instanceId);
+          continue;
+        }
+
+        for (const index of [...stale.indexes]) {
+          if (stale.unfit.has(index)) continue;
+          // One whole value may take the count far above the low mark; the rest wait until
+          // it has drained again.
+          if (this.outstandingStateBytes >= this.stateLowMark) break flush;
+          if (this.recoverStaleProperty(instanceId, resource, instance, index) === "refused") {
+            refused = true;
+            break flush;
+          }
+        }
+      }
+    } finally {
+      // A refusal is not retried at once: nothing says the transport has changed its mind.
+      this.scheduleStaleFlush(refused);
+    }
+  }
+
+  /**
+   * Send a stale property as its whole current value, with its current age as the revision.
+   * Reading the value, composing it and handing it to the transport happen in one synchronous
+   * step, so every later modification is raised, and sent, after it.
+   */
+  private recoverStaleProperty(
+    instanceId: number,
+    resource: IResource,
+    instance: Instance,
+    index: number,
+  ): "sent" | "dropped" | "unfit" | "refused" {
+    const property = instance.definition.getPropertyByIndex(index);
+    if (!property) {
+      this.makeLive(instanceId, index);
+      return "dropped";
+    }
+
+    const value = isDynamicResource(resource)
+      ? resource.getResourceProperty(index)
+      : (resource as unknown as Record<string, unknown>)[property.name];
+    const cursor = new ResourceCursor(
+      instance.generation,
+      BigInt(Math.trunc(instance.getAge(index) ?? 0)),
+    );
+    const recordedAt = instance.getModificationDate(index) ?? new Date();
+
+    let packet: Uint8Array;
+    try {
+      const wire = declaredWireValue(property.valueType, value);
+      if (wire instanceof Tensor) {
+        const whole = new SharedPropertyPacket(
+          instanceId,
+          index,
+          wire,
+          undefined,
+          cursor,
+          recordedAt,
+          0,
+          this.warehouse,
+        );
+        if (!this.fitsPeerLimits(whole)) {
+          this.markStale(instanceId, index, false, true);
+          return "unfit";
+        }
+        packet = whole.get();
+      } else {
+        packet = EpPacket.composeNotification(
+          EpPacketNotification.PropertyModified,
+          this.composeArgs([
+            instanceId,
+            cursor.generation.data,
+            u64(cursor.revision),
+            recordedAt,
+            u16(index),
+            wire,
+          ]),
+        );
+      }
+    } catch {
+      // What cannot be composed for this peer stays stale; it is not retried on a timer.
+      this.markStale(instanceId, index, false, true);
+      return "unfit";
+    }
+
+    // Live first: a refusal by the transport makes it stale again.
+    this.makeLive(instanceId, index);
+    if (this.queueStatePacket(instanceId, index, packet, false, false)) return "sent";
+    return this.staleProperties.get(instanceId)?.unfit.has(index) ? "unfit" : "refused";
   }
 
   /** Server handler: resolve the resource, invoke the function by index, reply with its result. */
@@ -3612,7 +4093,7 @@ export class EpConnection extends NetworkConnection {
     if (!parsed) return;
 
     const resourceId = Number(parsed[0]);
-    const index = Number(parsed[1]);
+    const index = memberIndexFromWire(parsed[1]);
 
     const resource = this.warehouse.getById(resourceId);
     if (!resource?.instance) {
@@ -3639,7 +4120,15 @@ export class EpConnection extends NetworkConnection {
     )
       return;
 
-    const args = toIndexedArguments(parsed[2], ft.args.length);
+    // A tensor that the declared argument does not accept is answered with an execution error
+    // naming the argument (docs/tensor-type.md, "Shape validation").
+    let args: unknown[];
+    try {
+      args = castArguments(ft, toIndexedArguments(parsed[2], ft.args.length), true) as unknown[];
+    } catch (e) {
+      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
+      return;
+    }
 
     let result: unknown;
     try {
@@ -3653,7 +4142,7 @@ export class EpConnection extends NetworkConnection {
               ...args,
             );
     } catch (e) {
-      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, String(e));
+      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
       return;
     }
 
@@ -3668,13 +4157,47 @@ export class EpConnection extends NetworkConnection {
     }
     if (isThenable(result)) {
       result.then(
-        (r) => this.sendReply(EpPacketReply.Completed, callbackId, r),
+        (r) => this.sendFunctionResult(EpPacketReply.Completed, callbackId, ft, r),
         (e) =>
-          this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, String(e)),
+          this.sendError(
+            ErrorType.Exception,
+            callbackId,
+            ExceptionCode.RuntimeException,
+            executionErrorMessage(e),
+          ),
       );
     } else {
-      this.sendReply(EpPacketReply.Completed, callbackId, result);
+      this.sendFunctionResult(EpPacketReply.Completed, callbackId, ft, result);
     }
+  }
+
+  /**
+   * Answers a call with its result (or one item of a streamed result), or with an execution
+   * error when the result is a tensor that the declared return type does not accept
+   * (docs/tensor-type.md, "Shape validation"). Returns false when it sent the error.
+   */
+  private sendFunctionResult(
+    action: EpPacketReply,
+    callbackId: number,
+    ft: FunctionTemplate | undefined,
+    result: unknown,
+  ): boolean {
+    let value = result;
+    if (ft) {
+      try {
+        value = castReturnValue(ft, result);
+      } catch (e) {
+        this.sendError(
+          ErrorType.Exception,
+          callbackId,
+          ExceptionCode.RuntimeException,
+          executionErrorMessage(e),
+        );
+        return false;
+      }
+    }
+    this.sendReply(action, callbackId, value);
+    return true;
   }
 
   /**
@@ -3689,7 +4212,7 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    const context = new ServerInvocationContext(result, ft.streamMode, ft.pausable);
+    const context = new ServerInvocationContext(result, ft.streamMode, ft.pausable, ft);
     this.invocations.set(callbackId, context);
     this.sendReply(EpPacketReply.Stream, callbackId);
 
@@ -3702,7 +4225,12 @@ export class EpConnection extends NetworkConnection {
       for (;;) {
         const r = await context.pullAsync();
         if (r.done) break;
-        this.sendReply(EpPacketReply.Chunk, executionCallbackId, r.value);
+        // An item the declared return type does not accept ends the stream with that error.
+        if (!this.sendFunctionResult(EpPacketReply.Chunk, executionCallbackId, context.definition, r.value)) {
+          this.invocations.delete(executionCallbackId);
+          await context.terminate();
+          return;
+        }
       }
       this.invocations.delete(executionCallbackId);
       this.sendReply(EpPacketReply.Completed, executionCallbackId);
@@ -3743,8 +4271,12 @@ export class EpConnection extends NetworkConnection {
       if (r.done) {
         this.invocations.delete(executionCallbackId);
         this.sendReply(EpPacketReply.Completed, executionCallbackId);
-      } else {
-        this.sendReply(EpPacketReply.Chunk, executionCallbackId, r.value);
+      } else if (
+        !this.sendFunctionResult(EpPacketReply.Chunk, executionCallbackId, context.definition, r.value)
+      ) {
+        // An item the declared return type does not accept ends the stream with that error.
+        this.invocations.delete(executionCallbackId);
+        await context.terminate();
       }
       this.sendReply(EpPacketReply.Completed, callbackId);
     } catch (e) {
@@ -3869,7 +4401,7 @@ export class EpConnection extends NetworkConnection {
     if (!parsed) return;
 
     const typeId = asBigInt(parsed[0]);
-    const index = Number(parsed[1]);
+    const index = memberIndexFromWire(parsed[1]);
     const args = (parsed[2] as unknown[]) ?? [];
 
     let local: ITypeDef;
@@ -3905,9 +4437,9 @@ export class EpConnection extends NetworkConnection {
 
     let result: unknown;
     try {
-      result = local.invokeStaticFunction(ft.name, args);
+      result = local.invokeStaticFunction(ft.name, castArguments(ft, args, true) as unknown[]);
     } catch (e) {
-      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, String(e));
+      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
       return;
     }
 
@@ -3924,7 +4456,7 @@ export class EpConnection extends NetworkConnection {
     const parsed = await this.decodeRequestArguments(callbackId, tdu);
     if (!parsed) return;
     const resourceId = Number(parsed[0]);
-    const index = Number(parsed[1]);
+    const index = memberIndexFromWire(parsed[1]);
     const value = parsed[2];
 
     const resource = this.warehouse.getById(resourceId);
@@ -3952,8 +4484,18 @@ export class EpConnection extends NetworkConnection {
     )
       return;
 
-    if (isDynamicResource(resource)) resource.setResourceProperty(pt.index, value);
-    else (resource as unknown as Record<string, unknown>)[pt.name] = value;
+    // A tensor that the declared property type does not accept is answered with an execution
+    // error naming the property (docs/tensor-type.md, "Shape validation").
+    let cast: unknown;
+    try {
+      cast = castPropertyValue(pt, value, true);
+    } catch (e) {
+      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
+      return;
+    }
+
+    if (isDynamicResource(resource)) resource.setResourceProperty(pt.index, cast);
+    else (resource as unknown as Record<string, unknown>)[pt.name] = cast;
     this.sendReply(EpPacketReply.Completed, callbackId);
   }
 
@@ -3971,7 +4513,7 @@ export class EpConnection extends NetworkConnection {
 
     const parsed = this.decode(tdu) as unknown[];
     const resourceId = Number(parsed[0]);
-    const index = Number(parsed[1]);
+    const index = memberIndexFromWire(parsed[1]);
     const requestedCursor = parsed.length >= 4
       ? cursorFromWire(parsed[2], parsed[3])
       : ResourceCursor.empty();
@@ -4081,8 +4623,8 @@ export class EpConnection extends NetworkConnection {
             entry.cursor.generation.data,
             u64(entry.cursor.revision),
             entry.recordedAt,
-            entry.memberIndex,
-            entry.value,
+            u16(entry.memberIndex),
+            declaredWireValue(et.argType, entry.value),
           );
         }
         if (!page.hasMore) break;
@@ -4117,7 +4659,7 @@ export class EpConnection extends NetworkConnection {
 
     const parsed = this.decode(tdu) as unknown[];
     const resourceId = Number(parsed[0]);
-    const index = Number(parsed[1]);
+    const index = memberIndexFromWire(parsed[1]);
 
     const resource = this.warehouse.getById(resourceId);
     if (!resource?.instance) {
@@ -4208,8 +4750,10 @@ export class EpConnection extends NetworkConnection {
         kind: args[6] == null
           ? undefined
           : asNumber(args[6]) as ResourceJournalEntryKind,
-        memberIndex: args[7] == null ? undefined : asNumber(args[7]),
+        memberIndex: args[7] == null ? undefined : memberIndexFromWire(args[7]),
         limit: asNumber(args[8]),
+        // Absent means false.
+        state: args.length > 9 && args[9] === true,
       };
       // A relayed proxy must ask its authoritative upstream journal. Its
       // process-local journal only contains changes observed since the relay
@@ -4218,20 +4762,24 @@ export class EpConnection extends NetworkConnection {
         ? await resource.queryJournal(query)
         : resource.instance.queryJournal(query);
       const permitted = page.entries.flatMap((entry) => {
-        const member = entry.kind === ResourceJournalEntryKind.PropertyModified
+        // Both property kinds are judged as the property; properties and events are
+        // numbered separately.
+        const ofProperty = entry.kind !== ResourceJournalEntryKind.EventOccurred;
+        const member = ofProperty
           ? resource.instance!.definition.getPropertyByIndex(entry.memberIndex)
           : resource.instance!.definition.getEventByIndex(entry.memberIndex);
-        const action = entry.kind === ResourceJournalEntryKind.PropertyModified
-          ? ActionType.GetProperty
-          : ActionType.ReceiveEvent;
+        const action = ofProperty ? ActionType.GetProperty : ActionType.ReceiveEvent;
         if (!member || !this.isActionAllowed(resource, action, member)) return [];
         return [[
           entry.cursor.generation.data,
           u64(entry.cursor.revision),
           entry.recordedAt,
           u8(entry.kind),
-          u8(entry.memberIndex),
-          entry.value,
+          u16(entry.memberIndex),
+          journalValueToWire(
+            entry,
+            "valueType" in member ? member.valueType : member.argType,
+          ),
         ]];
       });
 
@@ -4249,11 +4797,13 @@ export class EpConnection extends NetworkConnection {
         permitted,
       );
     } catch (error) {
+      // A filter that is not one, a state of a property that keeps no history, or a failure
+      // of the journal: the sentence itself, so both libraries report the same text.
       this.sendError(
         ErrorType.Exception,
         callbackId,
         ExceptionCode.GeneralFailure,
-        String(error),
+        error instanceof Error ? error.message : String(error),
       );
     }
   }
@@ -4295,24 +4845,28 @@ export class EpConnection extends NetworkConnection {
     generation: number,
   ): Promise<void> {
     switch (action) {
-      case EpPacketNotification.PropertyModified: {
+      case EpPacketNotification.PropertyModified:
+      case EpPacketNotification.PropertyRegionModified: {
+        // resourceId, generation, revision, recordedAt, index, value. A region update has the
+        // age it builds on and the offset of the region before the value; the rest is shared,
+        // and so is the place in the ordered queue (docs/tensor-type.md, "Region updates").
         const a = (await this.decodeAsync(tdu) as unknown[]) ?? [];
         if (generation !== this.notificationGeneration) return;
-        this.attachedResources
-          .get(Number(a[0]))
-          ?.updateProperty(
-            Number(a[4]),
-            a[5],
-            cursorFromWire(a[1], a[2]),
-            asDate(a[3]),
-          );
+        const resource = this.attachedResources.get(Number(a[0]));
+        if (!resource) return;
+        const index = memberIndexFromWire(a[4]);
+        const cursor = cursorFromWire(a[1], a[2]);
+        const recordedAt = asDate(a[3]);
+        if (action === EpPacketNotification.PropertyRegionModified)
+          resource.updatePropertyRegion(index, a[5], a[6], a[7], cursor, recordedAt);
+        else resource.updateProperty(index, a[5], cursor, recordedAt);
         return;
       }
       case EpPacketNotification.EventOccurred: {
         const a = (await this.decodeAsync(tdu) as unknown[]) ?? [];
         if (generation !== this.notificationGeneration) return;
         this.attachedResources.get(Number(a[0]))?.applyEvent(
-          Number(a[4]),
+          memberIndexFromWire(a[4]),
           a[5],
           cursorFromWire(a[1], a[2]),
           asDate(a[3]),
@@ -4520,6 +5074,7 @@ export class EpConnection extends NetworkConnection {
     // Drop notification subscriptions and fail any in-flight requests.
     for (const unsubscribe of this.subscriptions.values()) unsubscribe();
     this.subscriptions.clear();
+    this.clearStaleProperties();
     this.peerAttachmentRequests.clear();
     this.eventSubscriptions.clear();
     this.notificationGeneration++;
@@ -4698,6 +5253,17 @@ function collectTypeDefDependencies(local: LocalTypeDef, closure: Map<bigint, Lo
   for (const e of local.template.events) visitTru(e.argType);
 }
 
+/**
+ * A member index as it was received: an integer from 0 to 65535, sent as an integer of any
+ * width. Anything else is -1, the index of no member, so it is handled as an unknown index is.
+ */
+function memberIndexFromWire(value: unknown): number {
+  const index = typeof value === "bigint" ? Number(value) : value;
+  return typeof index === "number" && Number.isInteger(index) && index >= 0 && index <= 0xffff
+    ? index
+    : -1;
+}
+
 function asNumber(value: unknown): number {
   if (typeof value === "number") return value;
   if (typeof value === "bigint") return Number(value);
@@ -4724,6 +5290,64 @@ function cursorFromWire(generation: unknown, revision: unknown): ResourceCursor 
 
 function asDate(value: unknown): Date | undefined {
   return value instanceof Date ? value : undefined;
+}
+
+/**
+ * The value of a journal entry as it is sent. A region entry is `[Offset, Value]`, the two
+ * values the notification carries; any other value has the wire form its member declares.
+ */
+function journalValueToWire(entry: ResourceJournalEntry, declared: Tru | undefined): unknown {
+  return entry.kind === ResourceJournalEntryKind.PropertyRegionModified &&
+    entry.value instanceof TensorRegion
+    ? [typedList(t.u32, [...entry.value.offset]), entry.value.value]
+    : declaredWireValue(declared, entry.value);
+}
+
+/**
+ * The value of a journal entry as it was received.
+ *
+ * @throws a parse error when a region entry is not an offset and a tensor
+ */
+function journalValueFromWire(kind: ResourceJournalEntryKind, value: unknown): unknown {
+  if (kind !== ResourceJournalEntryKind.PropertyRegionModified) return value;
+
+  const offset = Array.isArray(value) && value.length === 2 ? readRegionOffset(value[0]) : null;
+  try {
+    if (offset === null || !((value as unknown[])[1] instanceof Tensor))
+      throw new TypeError("A region entry holds an offset and a tensor.");
+    // An offset no tensor has a region at is refused by the region itself.
+    return new TensorRegion(offset, (value as unknown[])[1] as Tensor);
+  } catch (error) {
+    throw new AsyncException(
+      ErrorType.Management,
+      ExceptionCode.ParseError,
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+/**
+ * The wire form of a property or event value under the declaration of its member: the tensor
+ * casting rules of docs/tensor-type.md (a list of numbers where a tensor is declared travels as
+ * that tensor, a rank-1 tensor where a list is declared as that list). A value the declaration
+ * refuses was stopped where it entered (`Instance`, on modification); one that reaches this point
+ * anyway, such as an initial value, is sent as it is.
+ */
+function declaredWireValue(declared: Tru | undefined, value: unknown): unknown {
+  if (value == null || !isCastDeclaration(declared)) return value;
+  try {
+    return castToDeclared(declared, value, () => "The value");
+  } catch {
+    return value;
+  }
+}
+
+/**
+ * The message of an execution error for something thrown while serving a call. A refusal by a
+ * declaration is sent as the sentence it is, so both libraries report the same text.
+ */
+function executionErrorMessage(error: unknown): string {
+  return error instanceof TensorDeclarationError ? error.message : String(error);
 }
 
 function toIndexedArguments(value: unknown, expectedCount = 0): unknown[] {

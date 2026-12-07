@@ -10,7 +10,8 @@ import { ResourceId } from "./ResourceId.js";
 import { ResourceLink } from "./ResourceLink.js";
 import * as DC from "./DC.js";
 import { parseAsyncTdu, parseAsync, parseSync, parseSyncTdu } from "./Codec.js";
-import { Tru, TruComposite, TruTypeDef, type RemoteTypeDefResolver } from "./Tru.js";
+import { Tru, TruComposite, TruTensor, TruTypeDef, type RemoteTypeDefResolver } from "./Tru.js";
+import { Tensor } from "./Tensor.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import { TypeDefKind, type ITypeDef } from "./types/ITypeDef.js";
 import { fromIndexedMap } from "./IndexedStructureCodec.js";
@@ -220,9 +221,77 @@ export const typedParser: Parser = (tdu, warehouse) => {
         throw new Error("Unsupported type for typed parser.");
     }
   }
+  if (tru instanceof TruTensor) return tensorParser(tdu, tru, warehouse);
   if (tru instanceof TruTypeDef) return typedObjectParser(tdu, tru.typeDef, warehouse);
   throw new Error("Unknown TRU.");
 };
+
+/**
+ * Decode a tensor: the descriptor gives the element type and the shape, the
+ * payload is the elements and nothing else. The descriptor is the value's own,
+ * or the declared one when a container wrote the value as `TypeOfTarget`;
+ * either way it must have a known rank and fixed sizes.
+ *
+ * The byte size is taken from the shape and checked against the allocation
+ * limit before anything is allocated. A tensor is one object and is not
+ * counted against the collection-items limit.
+ */
+function tensorParser(tdu: ParsedTdu, tru: TruTensor, warehouse: unknown): Tensor {
+  if (!tru.isFixed)
+    throw new Error(
+      `A tensor value needs a descriptor with a fixed rank and fixed sizes; received ${tru.toString()}.`,
+    );
+
+  const length = tru.contentLength; // saturated, so a hostile shape cannot overflow it
+  ensureAllocation(warehouse, length, "tensor");
+  if (tdu.payloadLength !== length)
+    throw new Error(
+      `Tensor content is ${tdu.payloadLength} bytes; ${tru.toString()} requires exactly ${length}.`,
+    );
+
+  return Tensor.fromBytes(
+    tru.element.identifier,
+    tru.sizes as number[],
+    tdu.data.subarray(tdu.payloadOffset, tdu.payloadOffset + length),
+  );
+}
+
+/** True for the element types whose typed arrays are raw elements (see `Codec.typedArrayComposer`). */
+function isPackedFloat(element: Tru): boolean {
+  return (
+    !element.nullable &&
+    (element.identifier === TruIdentifier.Float32 || element.identifier === TruIdentifier.Float64)
+  );
+}
+
+const littleEndianHost = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+/**
+ * Decode the content of a packed `Float32`/`Float64` array: raw little-endian
+ * elements, their count being the content length over the element size. The
+ * block is copied into an aligned buffer and returned as a `number[]`, the
+ * runtime type these lists have always had. They count against the
+ * collection-items limit like any other list.
+ */
+function packedFloatParser(tdu: ParsedTdu, element: Tru, warehouse: unknown): number[] {
+  const width = element.identifier === TruIdentifier.Float32 ? 4 : 8;
+  const length = tdu.payloadLength;
+  if (length < 0 || length % width !== 0)
+    throw new Error(
+      `${TruIdentifier[element.identifier]} array content of ${length} bytes is not a multiple of ${width}.`,
+    );
+
+  ensureCollectionCount(warehouse, length / width, pointerSize);
+
+  const buffer = new ArrayBuffer(length);
+  const bytes = new Uint8Array(buffer);
+  bytes.set(tdu.data.subarray(tdu.payloadOffset, tdu.payloadOffset + length));
+  if (!littleEndianHost)
+    for (let offset = 0; offset < length; offset += width)
+      bytes.subarray(offset, offset + width).reverse();
+
+  return Array.from(width === 4 ? new Float32Array(buffer) : new Float64Array(buffer));
+}
 
 /** Dispatch a TypeDef-described typed value to the record/enum parser. */
 function typedObjectParser(tdu: ParsedTdu, typeDef: ITypeDef, warehouse: unknown): unknown {
@@ -280,6 +349,8 @@ function enumParser(tdu: ParsedTdu, typeDef: ITypeDef): unknown {
 function typedArrayParser(tdu: ParsedTdu, element: Tru, warehouse: unknown): unknown[] {
   const start = tdu.payloadOffset;
   const end = start + tdu.payloadLength;
+
+  if (isPackedFloat(element)) return packedFloatParser(tdu, element, warehouse);
 
   switch (element.identifier) {
     case TruIdentifier.Int16:
@@ -536,6 +607,7 @@ export const typedParserAsync: AsyncParser = async (tdu, warehouse, remoteResolv
         throw new Error("Unsupported type for typed parser.");
     }
   }
+  if (tru instanceof TruTensor) return tensorParser(tdu, tru, warehouse);
   if (tru instanceof TruTypeDef)
     return typedObjectParserAsync(tdu, tru.typeDef, warehouse, remoteResolver, requestSequence);
   throw new Error("Unknown TRU.");
@@ -614,6 +686,8 @@ async function typedArrayParserAsync(
 ): Promise<unknown[]> {
   const start = tdu.payloadOffset;
   const end = start + tdu.payloadLength;
+
+  if (isPackedFloat(element)) return packedFloatParser(tdu, element, warehouse);
 
   switch (element.identifier) {
     case TruIdentifier.Int16:

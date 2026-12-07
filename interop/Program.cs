@@ -99,6 +99,11 @@ await wh.Put("sys", new MemoryStore());
 await wh.Put("sys/server", server);
 await wh.Put("sys/hello", new Hello());
 await wh.Put("sys/hello/kid", new Hello());
+await wh.Put("sys/tensor", new TensorProbe());
+// A second store, which keeps four journal entries of a resource: interop/tensor-journal.test.ts
+// reads the state of a tensor before and after the oldest of them.
+await wh.Put("hist", new MemoryStore(new ResourceJournalBuffer(4)));
+await wh.Put("hist/journal", new JournalProbe());
 var flowGraph = FlowGraphFixture.Create();
 await wh.Put("sys/workspace", flowGraph.Workspace);
 foreach (var block in flowGraph.Blocks)

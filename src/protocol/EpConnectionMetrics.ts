@@ -27,6 +27,11 @@ export interface EpConnectionRuntimeMetricsSnapshot {
   receivedEvents: number;
   sentErrors: number;
   receivedErrors: number;
+  /**
+   * Property notifications that were not sent because the peer was not keeping up. Each is
+   * covered by the whole value the property is sent as once the connection has drained.
+   */
+  conflatedNotifications: number;
   bytesPerSecond: number;
   packetsPerSecond: number;
   notificationsPerSecond: number;
@@ -43,6 +48,10 @@ export interface EpConnectionRuntimeMetricsSnapshot {
   neededTypeDefinitions: number;
   activeInvocations: number;
   queuedNotificationWork: number;
+  /** Bytes handed to the transport and not written yet, where the transport can tell. */
+  outstandingStateBytes: number;
+  /** Properties whose notifications are currently being skipped. */
+  staleProperties: number;
   remoteMaximumPacketSize: number;
   remoteMaximumAllocationSize: number;
   remoteMaximumCollectionItems: number;
@@ -58,6 +67,7 @@ export type EpConnectionRuntimeState = Omit<
   | "sentNotifications" | "receivedNotifications"
   | "sentPropertyModifications" | "receivedPropertyModifications"
   | "sentEvents" | "receivedEvents" | "sentErrors" | "receivedErrors"
+  | "conflatedNotifications"
   | "bytesPerSecond" | "packetsPerSecond" | "notificationsPerSecond"
   | "propertyModificationsPerSecond" | "eventsPerSecond"
 >;
@@ -68,6 +78,7 @@ type Counters = {
   sentNotifications: number; receivedNotifications: number;
   sentPropertyModifications: number; receivedPropertyModifications: number;
   sentEvents: number; receivedEvents: number; sentErrors: number; receivedErrors: number;
+  conflatedNotifications: number;
 };
 
 const emptyCounters = (): Counters => ({
@@ -76,6 +87,7 @@ const emptyCounters = (): Counters => ({
   sentNotifications: 0, receivedNotifications: 0,
   sentPropertyModifications: 0, receivedPropertyModifications: 0,
   sentEvents: 0, receivedEvents: 0, sentErrors: 0, receivedErrors: 0,
+  conflatedNotifications: 0,
 });
 
 /** Internal counter store used only while connection monitoring is enabled. */
@@ -97,6 +109,7 @@ export class EpConnectionMetricsCollector {
     if (propertyModified) this.counters.sentPropertyModifications++;
     if (eventOccurred) this.counters.sentEvents++;
   }
+  conflatedNotification(): void { this.counters.conflatedNotifications++; }
   receivedPacket(method: "request" | "reply" | "notification", detail?: "property" | "event" | "error"): void {
     this.counters.receivedPackets++;
     if (method === "request") this.counters.receivedRequests++;

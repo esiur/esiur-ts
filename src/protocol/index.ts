@@ -4,4 +4,6 @@ export * from "./EpProtocol.js";
 export * from "./EpMemberUnavailableError.js";
 export * from "./EpResource.js";
 export * from "./EpServer.js";
+export * from "./EpHost.js";
+export * from "./EpHttpHandler.js";
 export * from "./RemoteTypeDef.js";

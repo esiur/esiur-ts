@@ -6,9 +6,17 @@ import * as D from "./DataDeserializer.js";
 import { Decimal128 } from "./Decimal128.js";
 import { Uuid } from "./Uuid.js";
 import { merge } from "./DC.js";
-import { Tru, TruComposite, type RemoteTypeDefResolver } from "./Tru.js";
+import { Tru, TruComposite, canUseTypeOfTarget, type RemoteTypeDefResolver } from "./Tru.js";
+import { Tensor } from "./Tensor.js";
+import { castContained, isCastDeclaration } from "./TensorCast.js";
 import { TruIdentifier } from "./TruIdentifier.js";
-import { TypedList, TypedMap, TypedTuple, tupleIdentifier } from "./descriptors.js";
+import {
+  TypedList,
+  TypedMap,
+  TypedTuple,
+  tupleIdentifier,
+  type TypedListValues,
+} from "./descriptors.js";
 import { IndexedStructure } from "./IndexedStructure.js";
 import { TypeDefInfo } from "./types/TypeDefInfo.js";
 import {
@@ -88,6 +96,7 @@ export function composeInternal(
   if (value instanceof Uuid) return S.uuidComposer(value);
   if (value instanceof Decimal128) return S.decimal128Composer(value);
   if (value instanceof Uint8Array) return S.rawDataComposer(value, connection);
+  if (value instanceof Tensor) return S.tensorComposer(value, connection);
   if (value instanceof TypedList) return typedListComposer(value, warehouse, connection);
   if (value instanceof TypedMap) return typedMapComposer(value, warehouse, connection);
   if (value instanceof TypedTuple) return tupleComposer(value, warehouse, connection);
@@ -203,18 +212,27 @@ function typedListComposer(value: TypedList, warehouse: unknown, connection: unk
 }
 
 /**
- * Encode the elements of a typed array. Numeric element types use the compact
- * Gvwie group encoding; other element types fall back to a concatenation of
- * self-describing TDUs (matching C# `DataSerializer.TypedArrayComposer` for
- * primitive elements).
+ * Encode the elements of a typed array. The 16/32/64-bit integer element types
+ * use the compact Gvwie group encoding and non-nullable `Float32`/`Float64`
+ * are packed as raw little-endian elements; other element types fall back to a
+ * concatenation of self-describing TDUs (matching C#
+ * `DataSerializer.TypedArrayComposer`). Typed maps compose their key block and
+ * their value block through here as well, so the same forms apply to them.
  */
 function typedArrayComposer(
-  values: readonly unknown[],
+  values: TypedListValues,
   element: Tru,
   warehouse: unknown,
   connection: unknown,
+  container = "a typed list",
 ): Uint8Array {
   ensureRemoteCollectionCount(connection, values.length, typedArrayElementSize(element));
+  if (isPackedFloat(element)) return packedFloatComposer(values, element);
+  if (!Array.isArray(values))
+    throw new TypeError(
+      `A ${describe(values)} can only be the values of a non-nullable Float32 or Float64 typed list.`,
+    );
+
   let composed: Uint8Array;
   switch (element.identifier) {
     case TruIdentifier.Int16:
@@ -238,7 +256,18 @@ function typedArrayComposer(
     default: {
       const parts: Uint8Array[] = [];
       let previous: Tdu | null = null;
-      for (const v of values) {
+      // The tensor casting rules (docs/tensor-type.md, "Casting") apply to an
+      // element declared as a tensor or as a list: a list of numbers becomes
+      // the rank-1 tensor, a rank-1 tensor becomes the list, and a tensor of
+      // another element type is refused.
+      const casts = isCastDeclaration(element);
+      let index = 0;
+      for (let v of values) {
+        if (casts) {
+          const at = index;
+          v = castContained(element, v, () => `Element ${at} of ${container}`);
+        }
+        index++;
         // JavaScript numbers do not retain their declared wire width. A typed
         // collection does, so compose primitive values using the collection's
         // target TRU instead of letting the generic number composer choose a
@@ -246,8 +275,15 @@ function typedArrayComposer(
         // IndexedStructure keys (`TypedMap<u8, dynamic>`): .NET materializes
         // those keys as byte[], and cannot unbox a signed Int8 as a UInt8.
         const tdu = composeTypedPrimitive(v, element, warehouse, connection);
-        if (tdu.tduClass === TduClass.Typed && tdu.metadata && element.match(tdu.metadata as Tru)) {
+        if (
+          tdu.tduClass === TduClass.Typed &&
+          tdu.metadata &&
+          canUseTypeOfTarget(element, tdu.metadata as Tru)
+        ) {
           // Element's type matches the declared element type: strip its metadata.
+          // A tensor qualifies only when the declaration fixes every size
+          // (docs/tensor-type.md, "Inside other values"); `matchType` below
+          // compares tensor descriptors shape included.
           const d = tdu.composed.subarray(tdu.contentOffset);
           parts.push(new Tdu(TduIdentifier.TypeOfTarget, d, d.length).composed);
         } else if (previous && tdu.matchType(previous)) {
@@ -266,6 +302,7 @@ function typedArrayComposer(
 }
 
 function typedArrayElementSize(element: Tru): number {
+  if (isPackedFloat(element)) return element.identifier === TruIdentifier.Float32 ? 4 : 8;
   switch (element.identifier) {
     case TruIdentifier.Int16:
     case TruIdentifier.UInt16:
@@ -279,6 +316,72 @@ function typedArrayElementSize(element: Tru): number {
     default:
       return 8;
   }
+}
+
+/**
+ * True for the element types whose typed arrays are packed: `Float32` and
+ * `Float64`, unless nullable. A nullable element keeps one TDU per element,
+ * since it has to be able to carry `Null`.
+ */
+function isPackedFloat(element: Tru): boolean {
+  return (
+    !element.nullable &&
+    (element.identifier === TruIdentifier.Float32 || element.identifier === TruIdentifier.Float64)
+  );
+}
+
+const littleEndianHost = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+
+/**
+ * Compose a float array as its raw little-endian elements with nothing between
+ * them. A typed array of the element type is copied as one block, bit patterns
+ * included; a plain array is converted first, as a JS `number[]` is not a block.
+ */
+function packedFloatComposer(values: TypedListValues, element: Tru): Uint8Array {
+  const single = element.identifier === TruIdentifier.Float32;
+  let block: Float32Array | Float64Array;
+
+  if (single && values instanceof Float32Array) block = values;
+  else if (!single && values instanceof Float64Array) block = values;
+  else {
+    block = single ? new Float32Array(values.length) : new Float64Array(values.length);
+    // A JS number does not keep a NaN's sign and payload reliably, and which
+    // bits an engine stores for one is its own choice. So every NaN that
+    // arrives as a number is written as the one quiet NaN, bit by bit:
+    // 7FC00000, or 7FF8000000000000. A typed array keeps its bit patterns.
+    const words = new Uint32Array(block.buffer);
+    const high = littleEndianHost ? 1 : 0;
+    for (let i = 0; i < values.length; i++) {
+      const value = requireFloat(values[i], single ? "Float32" : "Float64");
+      if (!Number.isNaN(value)) block[i] = value;
+      else if (single) words[i] = 0x7fc00000;
+      else {
+        words[2 * i + high] = 0x7ff80000;
+        words[2 * i + (1 - high)] = 0;
+      }
+    }
+  }
+
+  // The caller copies the block into the TDU it builds, so a view is enough.
+  const view = new Uint8Array(block.buffer, block.byteOffset, block.byteLength);
+  if (littleEndianHost) return view;
+
+  const swapped = view.slice();
+  const width = single ? 4 : 8;
+  for (let offset = 0; offset < swapped.length; offset += width)
+    swapped.subarray(offset, offset + width).reverse();
+  return swapped;
+}
+
+/** Like {@link requireNumber}, but NaN and the infinities are values a packed float carries. */
+function requireFloat(value: unknown, target: string): number {
+  const candidate =
+    value != null && typeof value === "object" && "value" in value
+      ? (value as { value: unknown }).value
+      : value;
+  if (typeof candidate !== "number")
+    throw new TypeError(`Typed ${target} values must be numbers; received ${describe(value)}.`);
+  return candidate;
 }
 
 function composeTypedPrimitive(
@@ -315,8 +418,20 @@ function requireNumber(value: unknown, target: string): number {
 function typedMapComposer(value: TypedMap, warehouse: unknown, connection: unknown): Tdu {
   const keys = value.entries.map((e) => e[0]);
   const values = value.entries.map((e) => e[1]);
-  const composedKeys = typedArrayComposer(keys, value.keyType, warehouse, connection);
-  const composedValues = typedArrayComposer(values, value.valueType, warehouse, connection);
+  const composedKeys = typedArrayComposer(
+    keys,
+    value.keyType,
+    warehouse,
+    connection,
+    "the keys of a typed map",
+  );
+  const composedValues = typedArrayComposer(
+    values,
+    value.valueType,
+    warehouse,
+    connection,
+    "the values of a typed map",
+  );
 
   const keysTdu = new Tdu(TduIdentifier.TypeOfTarget, composedKeys, composedKeys.length).composed;
   const valuesTdu = new Tdu(TduIdentifier.TypeOfTarget, composedValues, composedValues.length).composed;
@@ -331,8 +446,18 @@ function tupleComposer(value: TypedTuple, warehouse: unknown, connection: unknow
   const parts: Uint8Array[] = [];
   for (let i = 0; i < value.values.length; i++) {
     const target = value.elements[i];
-    const tdu = composeInternal(value.values[i], warehouse, connection);
-    if (tdu.tduClass === TduClass.Typed && tdu.metadata && target.match(tdu.metadata as Tru)) {
+    const tdu = composeInternal(
+      isCastDeclaration(target)
+        ? castContained(target, value.values[i], () => `Element ${i} of a tuple`)
+        : value.values[i],
+      warehouse,
+      connection,
+    );
+    if (
+      tdu.tduClass === TduClass.Typed &&
+      tdu.metadata &&
+      canUseTypeOfTarget(target, tdu.metadata as Tru)
+    ) {
       const d = tdu.composed.subarray(tdu.contentOffset);
       parts.push(new Tdu(TduIdentifier.TypeOfTarget, d, d.length).composed);
     } else {

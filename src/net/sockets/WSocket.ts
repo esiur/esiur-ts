@@ -121,6 +121,12 @@ export class WSocket implements ISocket {
     ws.send(message);
   }
 
+  /** Bytes queued by `send` that the WebSocket has not written yet. */
+  get bufferedAmount(): number {
+    const amount = this.ws?.bufferedAmount;
+    return typeof amount === "number" && amount > 0 ? amount : 0;
+  }
+
   close(): void {
     this.state = SocketState.Closed;
     this.ws?.close();

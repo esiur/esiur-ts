@@ -1,18 +1,22 @@
 import { EventHandler } from "../core/EventHandler.js";
-import type { IResource, IStore } from "./IResource.js";
+import { isRegionStore, type IResource, type IStore } from "./IResource.js";
 import type { Warehouse } from "./Warehouse.js";
 import type { TypeDef, PropertyTemplate, EventTemplate } from "./template.js";
 import { EventSource } from "./decorators.js";
 import { isDynamicResource } from "./IDynamicResource.js";
 import { ResourceCursor } from "./ResourceCursor.js";
+import { castEventValue, castPropertyValue } from "./declaredValues.js";
 import {
   ResourceJournalEntryKind,
+  ensureValidJournalQuery,
   isResourceJournalStore,
   type ResourceJournalEntry,
   type ResourceJournalPage,
   type ResourceJournalQuery,
 } from "./ResourceJournal.js";
 import type { Uuid } from "../data/Uuid.js";
+import { Tensor } from "../data/Tensor.js";
+import { TensorRegion, describeMissingRegion, regionFits } from "../data/TensorRegion.js";
 
 /** Payload for {@link Instance.propertyModified}. */
 export interface PropertyModificationInfo {
@@ -22,6 +26,20 @@ export interface PropertyModificationInfo {
   age: number;
   cursor: ResourceCursor;
   recordedAt: Date;
+  /**
+   * The part of the tensor that changed, when the modification is a region
+   * update (docs/tensor-type.md, "Region updates"); absent for a whole-value
+   * modification. `value` is the whole value in both cases, so a consumer that
+   * does not know regions stays correct.
+   */
+  region?: TensorRegion;
+  /**
+   * For a region update, the age the property had immediately before it: the
+   * revision the region builds on, 0 when the property was never modified. A
+   * receiver whose copy is at another revision has missed something and asks
+   * for the whole value. 0 for a whole-value modification.
+   */
+  baseAge: number;
 }
 
 /** Payload for {@link Instance.eventOccurred}. */
@@ -57,6 +75,13 @@ export class Instance {
   private readonly modificationDates: Array<Date | undefined> = [];
   private streamCursor: ResourceCursor;
   private loading = false;
+  /**
+   * Properties of a relayed resource whose last value arrived at a revision the
+   * stream had already passed, so the journal could not take it. Their next
+   * change is journaled as a whole value: the journal holds nothing a region of
+   * it could apply to.
+   */
+  private readonly unjournaled = new Set<number>();
 
   constructor(
     warehouse: Warehouse,
@@ -161,6 +186,11 @@ export class Instance {
   private emitModification(property: PropertyTemplate, value: unknown): void {
     const res = this.resource;
     if (!res) return;
+    // A tensor that the declaration does not accept is refused before it is
+    // stored, journaled or sent (docs/tensor-type.md, "Shape validation").
+    // The value itself is passed on as it was given; a connection gives it
+    // its wire form when it composes the notification.
+    castPropertyValue(property, value);
     const cursor = this.nextCursor();
     const now = new Date();
     const age = Number(cursor.revision);
@@ -178,7 +208,104 @@ export class Instance {
       },
       property.historical,
     );
-    this.propertyModified.emit({ resource: res, property, value, age, cursor, recordedAt: now });
+    this.propertyModified.emit({
+      resource: res,
+      property,
+      value,
+      age,
+      cursor,
+      recordedAt: now,
+      baseAge: 0,
+    });
+  }
+
+  /**
+   * Notify that part of a tensor property was changed in place
+   * (docs/tensor-type.md, "Region updates"). The attached peers receive only
+   * the region: `offset` is where it starts and `size` its extent, one entry
+   * per dimension.
+   *
+   * ```ts
+   * weights.data.fill(0, row * cols, (row + 1) * cols); // change in place
+   * this.instance!.modifiedRegion("weights", [row, 0], [1, cols]);
+   * ```
+   *
+   * The region is copied out of the tensor once, here, and that copy is what
+   * the peers receive; nothing downstream keeps a reference into the live
+   * tensor. The modification takes the next revision exactly like a whole
+   * value. The shape of the tensor must not have changed: a change of shape is
+   * published with {@link modified}.
+   *
+   * @throws when the type has no such property, the property holds no tensor,
+   *   or the tensor has no such region
+   */
+  modifiedRegion(name: string, offset: readonly number[], size: readonly number[]): void {
+    if (this.loading) return;
+    const property = this.definition.getPropertyByName(name);
+    if (!property)
+      throw new Error(`\`${this.definition.className}\` has no property \`${name}\`.`);
+    const res = this.resource;
+    if (!res) return;
+    const value = isDynamicResource(res)
+      ? res.getResourceProperty(property.index)
+      : (res as unknown as Record<string, unknown>)[name];
+    this.emitRegionModification(property, value, offset, size);
+  }
+
+  private emitRegionModification(
+    property: PropertyTemplate,
+    value: unknown,
+    offset: readonly number[],
+    size: readonly number[],
+  ): void {
+    const res = this.resource;
+    if (!res) return;
+    // As for a whole value: a tensor the declaration does not accept is refused.
+    castPropertyValue(property, value);
+    if (!(value instanceof Tensor))
+      throw new TypeError(`Property \`${property.name}\` holds no tensor to take a region of.`);
+    if (!regionFits(value.shape, offset, size))
+      throw new RangeError(
+        `Property \`${property.name}\` is ${value.toString()} and ${describeMissingRegion(offset, size)}.`,
+      );
+
+    // Everything from here to the end of the emit is synchronous, which is what
+    // orders two region updates of the same elements for every receiver.
+    const region = new TensorRegion(offset, value.copyRegion(offset, size));
+    // The revision this region builds on, read before the new one replaces it.
+    const baseAge = this.ages[property.index] ?? 0;
+    const cursor = this.nextCursor();
+    const now = new Date();
+    const age = Number(cursor.revision);
+    this.ages[property.index] = age;
+    this.modificationDates[property.index] = now;
+    // A store that can use the region is given it; any other writes the whole value.
+    if (isRegionStore(this.store_)) this.store_.modifyRegion(res, property, region, value, age, now);
+    else this.store_.modify(res, property, value, age, now);
+    // The journal keeps the region. The whole value goes with it for a journal
+    // that holds nothing the region applies to, and is valid only during the call.
+    this.commitJournal(
+      res,
+      {
+        cursor,
+        recordedAt: now,
+        kind: ResourceJournalEntryKind.PropertyRegionModified,
+        memberIndex: property.index,
+        value: region,
+        wholeValue: value,
+      },
+      property.historical,
+    );
+    this.propertyModified.emit({
+      resource: res,
+      property,
+      value,
+      age,
+      cursor,
+      recordedAt: now,
+      region,
+      baseAge,
+    });
   }
 
   /** Raise an exported event by its TypeDef index. */
@@ -187,6 +314,8 @@ export class Instance {
     if (!res) return;
     const def = this.definition.getEventByIndex(index);
     if (!def) return;
+    // As for a property: refused before it is journaled or sent.
+    castEventValue(def, value);
     const cursor = this.nextCursor();
     const recordedAt = new Date();
     this.commitJournal(
@@ -203,7 +332,30 @@ export class Instance {
     this.eventOccurred.emit({ resource: res, event: def, value, cursor, recordedAt });
   }
 
+  /**
+   * Read retained changes from this resource's owning store.
+   *
+   * @throws for a query a journal does not answer (see {@link ensureValidJournalQuery}), and
+   *   for the state of a member that is not a historical property
+   */
   queryJournal(query: ResourceJournalQuery = {}): ResourceJournalPage {
+    ensureValidJournalQuery(query);
+
+    if (query.state) {
+      // Only a historical property has a retained history to build a state
+      // from; for any other the answer would be an empty page that reads as
+      // "never modified".
+      const property = this.definition.getPropertyByIndex(query.memberIndex!);
+      if (!property)
+        throw new RangeError(
+          `\`${this.definition.className}\` has no property with index ${query.memberIndex}.`,
+        );
+      if (!property.historical)
+        throw new Error(
+          `Property \`${property.name}\` is not historical, so the journal holds no state of it.`,
+        );
+    }
+
     const res = this.resource;
     if (res && isResourceJournalStore(this.store_))
       return this.store_.queryJournal(res, query);
@@ -222,26 +374,66 @@ export class Instance {
     value: unknown,
     cursor: ResourceCursor,
     recordedAt: Date,
+    region?: TensorRegion,
   ): void {
     const res = this.resource;
     if (!res) return;
+    // A journal takes revisions in order. A value merged at a revision the
+    // stream has passed (the answer to a resynchronization) is not one of them.
+    const inOrder =
+      !this.streamCursor.generation.equals(cursor.generation) ||
+      cursor.revision > this.streamCursor.revision;
     this.observeRemoteCursor(cursor);
     const age = Number(cursor.revision);
+    // What a relayed region builds on is the age this copy had: the region was
+    // applied only because that is the age the node named.
+    const baseAge = region ? (this.ages[property.index] ?? 0) : 0;
     this.ages[property.index] = age;
     this.modificationDates[property.index] = recordedAt;
-    this.store_.modify(res, property, value, age, recordedAt);
-    this.commitJournal(
-      res,
-      {
-        cursor,
-        recordedAt,
-        kind: ResourceJournalEntryKind.PropertyModified,
-        memberIndex: property.index,
-        value,
-      },
-      property.historical,
-    );
-    this.propertyModified.emit({ resource: res, property, value, age, cursor, recordedAt });
+    // As for a region published here: a store that can use it is given it.
+    if (region && isRegionStore(this.store_))
+      this.store_.modifyRegion(res, property, region, value, age, recordedAt);
+    else this.store_.modify(res, property, value, age, recordedAt);
+    if (!inOrder) this.unjournaled.add(property.index);
+    else if (region && !this.unjournaled.has(property.index))
+      // A relayed region is journaled as the region it is, with the proxy's
+      // whole tensor for a journal that holds nothing the region applies to.
+      this.commitJournal(
+        res,
+        {
+          cursor,
+          recordedAt,
+          kind: ResourceJournalEntryKind.PropertyRegionModified,
+          memberIndex: property.index,
+          value: region,
+          wholeValue: value,
+        },
+        property.historical,
+      );
+    else {
+      this.unjournaled.delete(property.index);
+      this.commitJournal(
+        res,
+        {
+          cursor,
+          recordedAt,
+          kind: ResourceJournalEntryKind.PropertyModified,
+          memberIndex: property.index,
+          value,
+        },
+        property.historical,
+      );
+    }
+    this.propertyModified.emit({
+      resource: res,
+      property,
+      value,
+      age,
+      cursor,
+      recordedAt,
+      region,
+      baseAge,
+    });
   }
 
   applyRemoteEvent(

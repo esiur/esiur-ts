@@ -1,4 +1,4 @@
-import { Tru, TruPrimitive, TruComposite } from "./Tru.js";
+import { Tru, TruPrimitive, TruComposite, TruTensor, type TensorSize } from "./Tru.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 
 /**
@@ -37,6 +37,8 @@ export const t = {
   i128: new TruPrimitive(TruIdentifier.Int128),
   f32: new TruPrimitive(TruIdentifier.Float32),
   f64: new TruPrimitive(TruIdentifier.Float64),
+  /** IEEE-754 binary16. Valid only as a tensor element: `t.tensor(t.f16, ...)`. */
+  f16: new TruPrimitive(TruIdentifier.Float16),
   decimal: new TruPrimitive(TruIdentifier.Decimal),
   string: new TruPrimitive(TruIdentifier.String),
   rawData: new TruPrimitive(TruIdentifier.RawData),
@@ -50,23 +52,38 @@ export const t = {
     new TruComposite(TruIdentifier.TypedMap, false, [key, value]),
   tuple: (...subTypes: Tru[]): TruComposite =>
     new TruComposite(tupleIdentifier(subTypes.length), false, subTypes),
+  /**
+   * A tensor of `element`. `shape` lists the sizes, with `null` for a free
+   * one: `t.tensor(t.f32, [null, 768])` is `Tensor<Float32>[*,768]`. Leave
+   * `shape` out to accept any rank.
+   */
+  tensor: (element: Tru, shape?: readonly TensorSize[]): TruTensor =>
+    new TruTensor(element, false, shape ?? null),
   nullable: (type: Tru): Tru => type.toNullable(),
 } as const;
 
 /**
+ * The values of a {@link TypedList}. A `Float32Array` or `Float64Array` is
+ * accepted for a non-nullable `Float32`/`Float64` list, whose content is the
+ * raw elements: it is copied as one block and keeps every bit pattern, which a
+ * `number[]` cannot do for a NaN payload. Decoding returns a `number[]` either way.
+ */
+export type TypedListValues = readonly unknown[] | Float32Array | Float64Array;
+
+/**
  * An explicitly-typed array value. Composing it produces a Typed TDU whose
- * metadata is `TypedList<element>`; numeric element types use the compact Gvwie
- * group encoding.
+ * metadata is `TypedList<element>`; the 16/32/64-bit integer element types use
+ * the compact Gvwie group encoding and non-nullable floats are packed.
  */
 export class TypedList {
   constructor(
     readonly element: Tru,
-    readonly values: readonly unknown[],
+    readonly values: TypedListValues,
   ) {}
 }
 
 /** Construct a {@link TypedList} value, e.g. `typedList(t.i32, [1, 2, 3])`. */
-export function typedList(element: Tru, values: readonly unknown[]): TypedList {
+export function typedList(element: Tru, values: TypedListValues): TypedList {
   return new TypedList(element, values);
 }
 

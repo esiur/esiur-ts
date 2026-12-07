@@ -1,8 +1,14 @@
 import { Tdu } from "../data/Tdu.js";
 import { TduClass } from "../data/TduClass.js";
 import { TduIdentifier } from "../data/TduIdentifier.js";
-import { TruTypeDef, type Tru, registerTypeDefResolver } from "../data/Tru.js";
+import {
+  TruTypeDef,
+  canUseTypeOfTarget,
+  type Tru,
+  registerTypeDefResolver,
+} from "../data/Tru.js";
 import { composeInternal, registerComposer } from "../data/Codec.js";
+import { castContained, isCastDeclaration } from "../data/TensorCast.js";
 import { merge } from "../data/DC.js";
 import type { ITypeDef } from "../data/types/ITypeDef.js";
 import type { LocalTypeDef } from "./typedef.js";
@@ -29,12 +35,21 @@ export function recordCompose(value: object, warehouse: Warehouse, connection: u
   const parts: Uint8Array[] = [];
 
   for (const pt of typeDef.template.properties) {
-    const tdu = composeInternal(bag[pt.name], warehouse, connection);
+    // A field declared as a tensor or as a list follows the tensor casting
+    // rules (docs/tensor-type.md, "Casting").
+    const field = isCastDeclaration(pt.valueType)
+      ? castContained(
+          pt.valueType,
+          bag[pt.name],
+          () => `Property \`${pt.name}\` of record \`${typeDef.name}\``,
+        )
+      : bag[pt.name];
+    const tdu = composeInternal(field, warehouse, connection);
     if (
       tdu.tduClass === TduClass.Typed &&
       pt.valueType &&
       tdu.metadata &&
-      pt.valueType.match(tdu.metadata as Tru)
+      canUseTypeOfTarget(pt.valueType, tdu.metadata as Tru)
     ) {
       const d = tdu.composed.subarray(tdu.contentOffset);
       parts.push(new Tdu(TduIdentifier.TypeOfTarget, d, d.length).composed);

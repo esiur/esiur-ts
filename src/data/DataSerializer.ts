@@ -8,6 +8,7 @@ import { composeInternal } from "./Codec.js";
 import { IndexedStructure } from "./IndexedStructure.js";
 import { toIndexedMap } from "./IndexedStructureCodec.js";
 import type { Tru } from "./Tru.js";
+import type { Tensor } from "./Tensor.js";
 
 /**
  * Primitive value composers (port of the primitive parts of C#
@@ -144,6 +145,18 @@ export function uuidComposer(value: Uuid): Tdu {
 export function rawDataComposer(value: Uint8Array, connection: unknown = null): Tdu {
   ensureRemoteAllocation(connection, value.length, "raw data");
   return new Tdu(TduIdentifier.RawData, value, value.length);
+}
+
+/**
+ * Compose a {@link Tensor} as a `Typed` TDU: its own descriptor, every size
+ * fixed, then the elements and nothing else. The elements are copied as one
+ * block. A tensor is one object, so it is checked against the peer's
+ * allocation limit and not against its collection-items limit.
+ */
+export function tensorComposer(value: Tensor, connection: unknown = null): Tdu {
+  const elements = value.toBytes();
+  ensureRemoteAllocation(connection, elements.length, "tensor");
+  return new Tdu(TduIdentifier.Typed, elements, elements.length, value.descriptor, connection);
 }
 
 /** Compose an {@link IndexedStructure} as a sparse `TypedMap<u8, dynamic>` (`Typed`, 0x80). */

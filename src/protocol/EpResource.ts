@@ -1,6 +1,7 @@
 import { EventHandler } from "../core/EventHandler.js";
 import { AsyncReply } from "../core/AsyncReply.js";
 import { AsyncException } from "../core/AsyncException.js";
+import { ExceptionCode } from "../core/ExceptionCode.js";
 import type { DestroyedEvent } from "../core/IDestructible.js";
 import { TypeDef } from "../resource/template.js";
 import type { Instance } from "../resource/Instance.js";
@@ -11,8 +12,12 @@ import { ResourceCursor } from "../resource/ResourceCursor.js";
 import type { TypeDefLayout } from "./TypeDefSync.js";
 import { EpMemberUnavailableError } from "./EpMemberUnavailableError.js";
 import { adaptContract } from "./contractBinding.js";
+import { castArguments, castPropertyValue } from "../resource/declaredValues.js";
 import type { ResourceJournalPage, ResourceJournalQuery } from "../resource/ResourceJournal.js";
 import type { EpConnection } from "./EpConnection.js";
+import { Tensor } from "../data/Tensor.js";
+import { describeTensorMismatch } from "../data/TensorCast.js";
+import { TensorRegion, readRegionOffset, regionFits } from "../data/TensorRegion.js";
 
 /** Notification payload for a remote property change. */
 export interface RemotePropertyChange {
@@ -23,6 +28,12 @@ export interface RemotePropertyChange {
   cursor?: ResourceCursor;
   date?: Date;
   recordedAt?: Date;
+  /**
+   * The part of the tensor that changed, when the node published a region update
+   * (docs/tensor-type.md, "Region updates"). `value` is the whole tensor either way: a new
+   * tensor object over the buffer the proxy already held.
+   */
+  region?: TensorRegion;
 }
 
 /** Snapshot metadata for one remote property value. */
@@ -96,6 +107,22 @@ export class EpResource implements IResource, IDynamicResource {
   /** Event indices with a subscription-reconciliation loop currently running. */
   private readonly reconciling = new Set<number>();
   private readonly subscriptionWaiters = new Map<number, AsyncReply<this>[]>();
+  /**
+   * Counts the times the node replaced this attachment in answer to a resynchronization. A
+   * subscription request that was in flight across one may or may not have survived it.
+   */
+  private subscriptionEpoch = 0;
+  /** Event indices whose subscription request was in flight across a resynchronization. */
+  private readonly subscriptionRaced = new Set<number>();
+
+  /**
+   * Properties whose value here cannot be trusted until the node sends it whole: a region
+   * could not be applied to it, or a value arrived that its declaration does not accept. The
+   * number is the newest revision discarded for the property.
+   */
+  private readonly unsynchronized = new Map<number, bigint>();
+  /** A request for the whole state is in flight. */
+  private resynchronizing = false;
 
   /**
    * The contract compiled client code was built against (a generated stub's definition, or the
@@ -265,6 +292,7 @@ export class EpResource implements IResource, IDynamicResource {
           this.completeSubscriptionReconciliation(index);
           return;
         }
+        const epoch = this.subscriptionEpoch;
         try {
           if (desired) {
             await this.connection.subscribe(
@@ -272,12 +300,31 @@ export class EpResource implements IResource, IDynamicResource {
               index,
               this.eventCursors.get(index) ?? this.cursor,
             );
+            if (epoch !== this.subscriptionEpoch) {
+              // The node replaced the attachment while the request was on its way, and the
+              // subscription may have gone with it: ask again.
+              this.subscriptionRaced.add(index);
+              continue;
+            }
+            this.subscriptionRaced.delete(index);
             this.subscribedEvents.add(index);
           } else {
             await this.connection.unsubscribe(this.instanceId, index);
+            if (epoch !== this.subscriptionEpoch) continue;
             this.subscribedEvents.delete(index);
           }
         } catch (error) {
+          // Settled against the attachment the node has now.
+          if (epoch !== this.subscriptionEpoch) continue;
+          if (
+            desired &&
+            this.subscriptionRaced.delete(index) &&
+            AsyncException.from(error).code === ExceptionCode.AlreadyListened
+          ) {
+            // The request that was in flight reached the node after the new attachment.
+            this.subscribedEvents.add(index);
+            continue;
+          }
           // Leave `subscribedEvents` as-is; the next on()/off() call that
           // changes the listener count re-triggers reconciliation, so a
           // transient failure here just needs another transition to retry.
@@ -310,6 +357,22 @@ export class EpResource implements IResource, IDynamicResource {
   resubscribeAfterReconnect(): void {
     this.subscribedEvents.clear();
     this.reconciling.clear();
+    for (const index of this.eventListeners.keys()) {
+      if ((this.eventListeners.get(index)?.size ?? 0) === 0) continue;
+      const event = this.typeDef.getEventByIndex(index);
+      if (event?.subscribable || event?.historical) this.reconcileSubscription(index);
+    }
+  }
+
+  /**
+   * After a resynchronization the node has replaced the attachment on this same connection,
+   * which dropped its event subscriptions. Clear that belief and settle every event that
+   * still has listeners again. A loop that is already running for an event notices the
+   * change when its request returns.
+   */
+  private reconcileSubscriptionsAfterResynchronization(): void {
+    this.subscriptionEpoch++;
+    this.subscribedEvents.clear();
     for (const index of this.eventListeners.keys()) {
       if ((this.eventListeners.get(index)?.size ?? 0) === 0) continue;
       const event = this.typeDef.getEventByIndex(index);
@@ -377,6 +440,8 @@ export class EpResource implements IResource, IDynamicResource {
     this.propertyAges.clear();
     this.propertyModificationDates.clear();
     this.propertyCursors.clear();
+    // The full reattach that follows brings every value whole.
+    this.unsynchronized.clear();
 
     for (const property of template.properties) {
       const oldIndex = previous.properties.get(property.name);
@@ -474,14 +539,95 @@ export class EpResource implements IResource, IDynamicResource {
     return this.requireConnection().queryResourceJournal(this.instanceId, query);
   }
 
-  /** @internal Apply a property value pushed by the server. */
-  updateProperty(index: number, value: unknown, cursor?: ResourceCursor, date?: Date): void {
+  /** Whether a notification at `cursor` is one this proxy has not applied to property `index` yet. */
+  private isNewerPropertyRevision(index: number, cursor: ResourceCursor | undefined): boolean {
     const previous = this.propertyCursors.get(index);
-    if (
+    return !(
       cursor && previous && previous.generation.equals(cursor.generation) &&
       previous.revision >= cursor.revision
-    ) return;
-    const recordedAt = date ?? new Date();
+    );
+  }
+
+  /** @internal Apply a property value pushed by the server. */
+  updateProperty(index: number, value: unknown, cursor?: ResourceCursor, date?: Date): void {
+    if (!this.isNewerPropertyRevision(index, cursor)) return;
+
+    // The node validates before it sends, so this is a peer that broke its own declaration.
+    // The update is dropped, the copy keeps its last valid value and revision, and the node
+    // is asked for the whole state.
+    const declared = this.declaredTypeDef.getPropertyByIndex(index);
+    if (describeTensorMismatch(declared?.valueType, value) !== null) {
+      this.requestResynchronization(index, cursor?.revision ?? 0n);
+      return;
+    }
+
+    // A whole value is something later regions can build on again.
+    this.unsynchronized.delete(index);
+    this.applyPropertyValue(index, value, cursor, date ?? new Date());
+  }
+
+  /**
+   * @internal Apply a region update pushed by the server: the elements are copied into the
+   * buffer this proxy holds, and the tensor object is replaced with a new one over that
+   * buffer, so that code comparing references sees a change and no element outside the region
+   * is copied. An update that does not fit the value held is never guessed at: it is
+   * discarded and the node is asked for the whole state.
+   *
+   * A region is a change to one revision of the tensor. A copy at another revision has
+   * missed an update, whatever lost it, and the elements would land on old content; so an
+   * update that builds on another revision than the one held is discarded too.
+   *
+   * @param baseAge the age the property had on the node before the update, as it was
+   *   parsed: a number
+   * @param offset where the region starts, as it was parsed: a list of numbers
+   * @param value the elements of the region, as they were parsed: a tensor
+   */
+  updatePropertyRegion(
+    index: number,
+    baseAge: unknown,
+    offset: unknown,
+    value: unknown,
+    cursor: ResourceCursor,
+    date?: Date,
+  ): void {
+    if (!this.typeDef.getPropertyByIndex(index) || !this.isNewerPropertyRevision(index, cursor)) return;
+
+    // The whole value is on its way; this region may or may not be in it.
+    if (this.unsynchronized.has(index)) {
+      this.requestResynchronization(index, cursor.revision);
+      return;
+    }
+
+    const current = this.properties[index];
+    const start = readRegionOffset(offset);
+    if (
+      // The update belongs to another generation than this copy.
+      !this.cursor.generation.equals(cursor.generation) ||
+      // This copy is at another revision than the one the update builds on.
+      this.getAge(index) !== readRegionBase(baseAge) ||
+      !(current instanceof Tensor) ||
+      !(value instanceof Tensor) ||
+      start === null ||
+      value.element !== current.element ||
+      !regionFits(current.shape, start, value.shape)
+    ) {
+      this.requestResynchronization(index, cursor.revision);
+      return;
+    }
+
+    const region = new TensorRegion(start, value);
+    current.assignRegion(region);
+    this.applyPropertyValue(index, current.withSameBuffer(), cursor, date ?? new Date(), region);
+  }
+
+  /** Record a value of property `index` and tell everything that listens. */
+  private applyPropertyValue(
+    index: number,
+    value: unknown,
+    cursor: ResourceCursor | undefined,
+    recordedAt: Date,
+    region?: TensorRegion,
+  ): void {
     if (cursor) {
       this.propertyCursors.set(index, cursor);
       this.observeCursor(cursor);
@@ -494,7 +640,7 @@ export class EpResource implements IResource, IDynamicResource {
     this.propertyModificationDates.set(index, recordedAt);
     const pt = this.typeDef.getPropertyByIndex(index);
     if (pt) {
-      this.propertyModified.emit({
+      const change: RemotePropertyChange = {
         name: pt.name,
         index,
         value,
@@ -502,9 +648,84 @@ export class EpResource implements IResource, IDynamicResource {
         cursor,
         date: recordedAt,
         recordedAt,
-      });
-      if (cursor) this.instance?.applyRemotePropertyModification(pt, value, cursor, recordedAt);
+      };
+      if (region) change.region = region;
+      this.propertyModified.emit(change);
+      if (cursor)
+        this.instance?.applyRemotePropertyModification(pt, value, cursor, recordedAt, region);
       else this.instance?.modified(pt.name, value);
+    }
+  }
+
+  /**
+   * Mark a property as not trustworthy and ask the node for the whole state, once for any
+   * number of properties that fail while the request is in flight.
+   */
+  private requestResynchronization(index: number, discardedRevision: bigint): void {
+    const newest = this.unsynchronized.get(index);
+    if (newest === undefined || discardedRevision > newest)
+      this.unsynchronized.set(index, discardedRevision);
+
+    if (this.resynchronizing || !this.connection) return;
+    this.resynchronizing = true;
+
+    this.connection.resynchronize(this).error(() => {
+      // The properties stay marked, so the next update that cannot be applied asks again.
+      this.resynchronizing = false;
+    });
+  }
+
+  /**
+   * @internal Merge the whole state the node sent in answer to a resynchronization. A
+   * property this proxy already holds at a newer revision is kept, and so is the last valid
+   * value of a property whose new value breaks its declaration.
+   */
+  mergeResynchronization(state: readonly RemotePropertyValue[], cursor: ResourceCursor): void {
+    const sameGeneration = !this.cursor.isEmpty && this.cursor.generation.equals(cursor.generation);
+    // A new generation discards the cursors of the old one, so every property is taken.
+    if (!sameGeneration) this.setRemoteIdentity({ cursor });
+    else this.observeCursor(cursor);
+
+    let again = false;
+
+    for (const pv of state) {
+      const index = pv.index;
+      if (!this.typeDef.getPropertyByIndex(index)) continue;
+
+      const age = BigInt(Math.trunc(pv.age));
+      const discarded = this.unsynchronized.get(index);
+      const marked = discarded !== undefined;
+
+      // An update newer than this snapshot was discarded while it was on its way.
+      if (marked && sameGeneration && discarded > age) {
+        again = true;
+        continue;
+      }
+
+      this.unsynchronized.delete(index);
+
+      // Not applied, and not asked for again: the node would send the same value.
+      const declared = this.declaredTypeDef.getPropertyByIndex(index);
+      if (describeTensorMismatch(declared?.valueType, pv.value) !== null) continue;
+
+      // A marked property takes the snapshot even at the revision already recorded: the
+      // revision is right and the content is what could not be trusted.
+      const propertyCursor = new ResourceCursor(cursor.generation, age);
+      if (!marked && sameGeneration && !this.isNewerPropertyRevision(index, propertyCursor)) continue;
+
+      this.applyPropertyValue(index, pv.value, propertyCursor, pv.date ?? new Date());
+    }
+
+    this.resynchronizing = false;
+
+    // The node replaced the attachment, which dropped its event subscriptions.
+    this.reconcileSubscriptionsAfterResynchronization();
+
+    if (again) {
+      for (const [index, revision] of this.unsynchronized) {
+        this.requestResynchronization(index, revision);
+        break;
+      }
     }
   }
 
@@ -604,9 +825,37 @@ export class EpResource implements IResource, IDynamicResource {
     return undefined;
   }
 
+  /**
+   * The definition whose declared types a value sent to the node is checked against: the node's
+   * own, when this resource has it, since that is what the node enforces and names in its errors.
+   */
+  private get declaredTypeDef(): TypeDef {
+    return this.remoteTemplate ?? this.typeDef;
+  }
+
+  /**
+   * The arguments of a call to function `index` under the tensor casting rules
+   * (docs/tensor-type.md, "Casting"). A tensor the declared argument does not accept is refused
+   * here, before anything is sent, with a `TensorDeclarationError` naming the argument.
+   */
+  private castArguments(index: number, args: unknown): unknown {
+    const fn = this.declaredTypeDef.getFunctionByIndex(index);
+    return fn ? castArguments(fn, args) : args;
+  }
+
+  /** As {@link castArguments}, for a value written to property `index`. */
+  private castPropertyValue(index: number, value: unknown): unknown {
+    const property = this.declaredTypeDef.getPropertyByIndex(index);
+    return property ? castPropertyValue(property, value) : value;
+  }
+
   /** Invoke a remote function by index. Used by generated EpResource stubs. */
   protected _Invoke(index: number, args: unknown = []): AsyncReply {
-    return this.requireConnection().invokeWithArguments(this.instanceId, index, normalizeArguments(args));
+    return this.requireConnection().invokeWithArguments(
+      this.instanceId,
+      index,
+      this.castArguments(index, normalizeArguments(args)),
+    );
   }
 
   /** Older generated-stub alias for invoking by positional argument array. */
@@ -621,7 +870,8 @@ export class EpResource implements IResource, IDynamicResource {
 
   /** Set a remote property asynchronously by index. */
   protected SetResourcePropertyAsync(index: number, value: unknown): AsyncReply<void> {
-    return this.requireConnection().set(this.instanceId, index, value).then(() => {
+    const wire = this.castPropertyValue(index, value);
+    return this.requireConnection().set(this.instanceId, index, wire).then(() => {
       this.setLocalProperty(index, value);
     }) as AsyncReply<void>;
   }
@@ -633,7 +883,8 @@ export class EpResource implements IResource, IDynamicResource {
 
   /** Set a remote property by index and update the local cache optimistically. */
   protected SetResourceProperty(index: number, value: unknown): AsyncReply<void> {
-    const reply = this.requireConnection().set(this.instanceId, index, value).then(() => undefined);
+    const wire = this.castPropertyValue(index, value);
+    const reply = this.requireConnection().set(this.instanceId, index, wire).then(() => undefined);
     this.setLocalProperty(index, value);
     return reply as AsyncReply<void>;
   }
@@ -722,7 +973,11 @@ export class EpResource implements IResource, IDynamicResource {
 
   /** Invoke a remote function by index — the same path the ergonomic proxy's function-call trap uses. */
   invoke(index: number, args: unknown[]): AsyncReply {
-    return this.connection.invoke(this.instanceId, index, ...args);
+    return this.connection.invoke(
+      this.instanceId,
+      index,
+      ...(this.castArguments(index, args) as unknown[]),
+    );
   }
 }
 
@@ -767,6 +1022,20 @@ const proxyHandler: ProxyHandler<EpResource> = {
     return Reflect.set(target, prop, value, receiver);
   },
 };
+
+/**
+ * The age a region builds on, in the form ages are held in. A base that is not a number is
+ * `null`, which is the age of no property, so the update is discarded like one that builds on
+ * another revision.
+ */
+function readRegionBase(value: unknown): number | null {
+  const base =
+    value != null && typeof value === "object" && "value" in value
+      ? (value as { value: unknown }).value
+      : value;
+  if (typeof base === "bigint") return base >= 0n ? Number(base) : null;
+  return typeof base === "number" && Number.isInteger(base) && base >= 0 ? base : null;
+}
 
 function isTypeDef(value: unknown): value is TypeDef {
   return value instanceof TypeDef ||

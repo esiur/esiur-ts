@@ -1,3 +1,13 @@
+/**
+ * Protocol version a peer states in {@link EpAuthPacketHeader.Version}. Version 2
+ * adds tensors and packed float lists (docs/tensor-type.md) and has no fallback
+ * encoding, so both ends of a connection must state the same version.
+ */
+export const EP_PROTOCOL_VERSION = 2;
+
+/** Version of a peer that sends no `Version` header (every release before version 2). */
+export const EP_PROTOCOL_VERSION_UNSTATED = 1;
+
 /** Header keys carried in an auth packet's TypedMap (port of C# `EpAuthPacketHeader`). */
 export enum EpAuthPacketHeader {
   Version = 0,

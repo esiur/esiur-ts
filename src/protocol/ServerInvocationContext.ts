@@ -1,4 +1,5 @@
 import { StreamMode } from "../data/types/StreamMode.js";
+import type { FunctionTemplate } from "../resource/template.js";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -40,6 +41,8 @@ export class ServerInvocationContext {
     source: AsyncIterable<unknown> | Iterable<unknown>,
     readonly streamMode: StreamMode,
     readonly pausable: boolean,
+    /** The function whose result this is; its declared return type is the type of each item. */
+    readonly definition?: FunctionTemplate,
   ) {
     this.iterator =
       Symbol.asyncIterator in source

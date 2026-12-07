@@ -78,6 +78,9 @@ export abstract class Tru implements ComposableTru {
         return { value: new TruTypeDef(nullable, typeDef), size: 1 + ref.size };
       }
 
+      if (identifier === TruIdentifier.Tensor)
+        return parseTensor(data, start, nullable, warehouse, depth);
+
       const subTypes: Tru[] = [];
       for (let i = 0; i < subsCount; i++) {
         const pr = Tru.parseSync(data, offset, warehouse, depth + 1);
@@ -87,6 +90,7 @@ export abstract class Tru implements ComposableTru {
       return { value: new TruComposite(identifier, nullable, subTypes), size: offset - start };
     }
 
+    rejectFloat16OutsideTensor(identifier);
     return { value: new TruPrimitive(identifier, nullable), size: 1 };
   }
 
@@ -115,6 +119,9 @@ export abstract class Tru implements ComposableTru {
         return { value: new TruTypeDef(nullable, typeDef), size: 1 + ref.size };
       }
 
+      if (identifier === TruIdentifier.Tensor)
+        return parseTensor(data, start, nullable, warehouse, depth);
+
       const subTypes: Tru[] = [];
       for (let i = 0; i < subsCount; i++) {
         const pr = await Tru.parseAsync(
@@ -131,6 +138,7 @@ export abstract class Tru implements ComposableTru {
       return { value: new TruComposite(identifier, nullable, subTypes), size: offset - start };
     }
 
+    rejectFloat16OutsideTensor(identifier);
     return { value: new TruPrimitive(identifier, nullable), size: 1 };
   }
 }
@@ -142,6 +150,9 @@ export class TruPrimitive extends Tru {
   }
 
   override compose(): Uint8Array {
+    // A tensor writes its element byte itself, so this is only reached for a
+    // Float16 used as a type of its own, which no parser accepts.
+    rejectFloat16OutsideTensor(this.identifier);
     return Uint8Array.of(this.headerByte);
   }
 
@@ -190,6 +201,233 @@ export class TruComposite extends Tru {
   override toString(): string {
     return `${TruIdentifier[this.identifier]}<${this.subTypes.map((s) => s.toString()).join(",")}>${this.nullable ? "?" : ""}`;
   }
+}
+
+/** Width in bytes of a tensor element type, or 0 when `identifier` is not one. */
+export function tensorElementSize(identifier: TruIdentifier): number {
+  switch (identifier) {
+    case TruIdentifier.Bool:
+    case TruIdentifier.UInt8:
+    case TruIdentifier.Int8:
+      return 1;
+    case TruIdentifier.UInt16:
+    case TruIdentifier.Int16:
+    case TruIdentifier.Float16:
+      return 2;
+    case TruIdentifier.UInt32:
+    case TruIdentifier.Int32:
+    case TruIdentifier.Float32:
+      return 4;
+    case TruIdentifier.UInt64:
+    case TruIdentifier.Int64:
+    case TruIdentifier.Float64:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+function rejectFloat16OutsideTensor(identifier: TruIdentifier): void {
+  if (identifier === TruIdentifier.Float16)
+    throw new Error("Float16 is valid only as the element type of a tensor.");
+}
+
+/** A declared tensor size: a fixed number of elements, or `null` for a free (`*`) size. */
+export type TensorSize = number | null;
+
+/**
+ * The Tru of a tensor: an element type and a shape (docs/tensor-type.md).
+ *
+ * Wire encoding: `header | element | rank | size[rank]`. The header is `0x49`
+ * (`0xC9` when nullable), the element is one byte and never nullable, the rank
+ * is 0 to 8 or `0xFF` for "any rank" with no sizes after it, and each size is
+ * a little-endian UInt32 where `0xFFFFFFFF` means free.
+ *
+ * A free size and a free rank belong to a declaration. The descriptor of a
+ * value always has a known rank and fixed sizes ({@link isFixed}).
+ */
+export class TruTensor extends Tru {
+  /** Highest rank a tensor can have. */
+  static readonly maximumRank = 8;
+  /** Rank byte of a declaration that accepts any rank. */
+  static readonly anyRank = 0xff;
+  /** Wire value of a free size. Sizes therefore go up to `0xFFFFFFFE`. */
+  static readonly freeSize = 0xffff_ffff;
+
+  readonly element: TruPrimitive;
+  /** Number of dimensions, or `null` when the declaration accepts any rank. */
+  readonly rank: number | null;
+  /** One entry per dimension, `null` for a free size. Empty when {@link rank} is `null`. */
+  readonly sizes: readonly TensorSize[];
+
+  /**
+   * @param element one of the element types in docs/tensor-type.md, not nullable
+   * @param sizes the shape with `null` for a free size, or `null` for any rank
+   */
+  constructor(
+    element: Tru | TruIdentifier,
+    nullable = false,
+    sizes: readonly TensorSize[] | null = null,
+  ) {
+    super(TruIdentifier.Tensor, nullable);
+
+    if (typeof element !== "number" && !(element instanceof TruPrimitive))
+      throw new RangeError(`${element.toString()} is not a tensor element type.`);
+    const identifier = typeof element === "number" ? element : element.identifier;
+    if (tensorElementSize(identifier) === 0)
+      throw new RangeError(
+        `${TruIdentifier[identifier] ?? "0x" + identifier.toString(16)} is not a tensor element type.`,
+      );
+    if (typeof element !== "number" && element.nullable)
+      throw new RangeError("A tensor element type cannot be nullable.");
+
+    if (sizes !== null) {
+      if (sizes.length > TruTensor.maximumRank)
+        throw new RangeError(
+          `A tensor has at most ${TruTensor.maximumRank} dimensions; received ${sizes.length}.`,
+        );
+      for (const size of sizes)
+        if (size !== null && !(Number.isInteger(size) && size >= 0 && size < TruTensor.freeSize))
+          throw new RangeError(`Invalid tensor size ${String(size)}.`);
+    }
+
+    this.element = new TruPrimitive(identifier);
+    this.rank = sizes === null ? null : sizes.length;
+    this.sizes = sizes === null ? [] : [...sizes];
+  }
+
+  /** The element type as the single sub-type, as the identifier's bits 3-5 state. */
+  get subTypes(): Tru[] {
+    return [this.element];
+  }
+
+  /** Bytes per element. */
+  get elementSize(): number {
+    return tensorElementSize(this.element.identifier);
+  }
+
+  /** True when the rank is known and no size is free, as in the descriptor of a value. */
+  get isFixed(): boolean {
+    return this.rank !== null && this.sizes.every((size) => size !== null);
+  }
+
+  /**
+   * Byte length of the elements of a value with this descriptor: the product
+   * of the sizes times the element width. Computed without overflow and
+   * saturated at `Number.MAX_SAFE_INTEGER`, so a hostile shape yields a number
+   * no real content length can equal. Only a fixed descriptor has one.
+   */
+  get contentLength(): number {
+    if (!this.isFixed)
+      throw new Error(`${this.toString()} has a free size or rank and no content length.`);
+    let total = BigInt(this.elementSize);
+    for (const size of this.sizes) total *= BigInt(size as number);
+    return total > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(total);
+  }
+
+  override compose(): Uint8Array {
+    const out = new Uint8Array(3 + this.sizes.length * 4);
+    out[0] = this.headerByte;
+    out[1] = this.element.identifier;
+    out[2] = this.rank === null ? TruTensor.anyRank : this.rank;
+    const view = new DataView(out.buffer);
+    for (let i = 0; i < this.sizes.length; i++)
+      view.setUint32(3 + i * 4, this.sizes[i] ?? TruTensor.freeSize, true);
+    return out;
+  }
+
+  /**
+   * Exact structural comparison: same element, same rank, same sizes, a free
+   * size equal only to a free size. Like every other `match` it ignores
+   * nullability. Whether a declaration admits a value is {@link accepts}.
+   */
+  override match(other: Tru): boolean {
+    if (!(other instanceof TruTensor)) return false;
+    if (other.element.identifier !== this.element.identifier) return false;
+    if (other.rank !== this.rank) return false;
+    for (let i = 0; i < this.sizes.length; i++)
+      if (other.sizes[i] !== this.sizes[i]) return false;
+    return true;
+  }
+
+  /**
+   * Whether this declaration accepts a value with the descriptor `value`: the
+   * element types are equal, the rank is equal or this rank is free, and every
+   * size of this declaration is equal to the value's or free.
+   */
+  accepts(value: Tru): boolean {
+    if (!(value instanceof TruTensor)) return false;
+    if (value.element.identifier !== this.element.identifier) return false;
+    if (this.rank === null) return true;
+    if (value.rank !== this.rank) return false;
+    for (let i = 0; i < this.sizes.length; i++)
+      if (this.sizes[i] !== null && this.sizes[i] !== value.sizes[i]) return false;
+    return true;
+  }
+
+  override toNullable(): TruTensor {
+    return new TruTensor(this.element, true, this.rank === null ? null : this.sizes);
+  }
+
+  /** `Tensor<Float32>[*,768]`; no brackets for any rank; `?` when nullable. */
+  override toString(): string {
+    const shape =
+      this.rank === null
+        ? ""
+        : `[${this.sizes.map((size) => (size === null ? "*" : String(size))).join(",")}]`;
+    return `Tensor<${TruIdentifier[this.element.identifier]}>${shape}${this.nullable ? "?" : ""}`;
+  }
+}
+
+/** Parse a tensor Tru whose header byte is at `start`. */
+function parseTensor(
+  data: Uint8Array,
+  start: number,
+  nullable: boolean,
+  warehouse: unknown,
+  depth: number,
+): { value: TruTensor; size: number } {
+  // The element is a sub-type, one level below the tensor.
+  ensureTypeMetadataDepth(warehouse, depth + 1);
+  if (data.length - start < 3) throw new Error("Truncated tensor type descriptor.");
+
+  const element = data[start + 1];
+  if ((element & 0x80) > 0) throw new Error("A tensor element type cannot be nullable.");
+  if (tensorElementSize(element as TruIdentifier) === 0)
+    throw new Error(`TRU 0x${element.toString(16)} is not a tensor element type.`);
+
+  const rank = data[start + 2];
+  if (rank === TruTensor.anyRank)
+    return { value: new TruTensor(element as TruIdentifier, nullable, null), size: 3 };
+  if (rank > TruTensor.maximumRank)
+    throw new Error(`Tensor rank ${rank} exceeds the maximum of ${TruTensor.maximumRank}.`);
+  if (data.length - (start + 3) < rank * 4) throw new Error("Truncated tensor type descriptor.");
+
+  const sizes: TensorSize[] = [];
+  for (let i = 0; i < rank; i++) {
+    const size = DC.getUint32(data, start + 3 + i * 4);
+    sizes.push(size === TruTensor.freeSize ? null : size);
+  }
+  return { value: new TruTensor(element as TruIdentifier, nullable, sizes), size: 3 + rank * 4 };
+}
+
+/**
+ * Whether a container may leave out a value's descriptor and write the value
+ * as `TypeOfTarget`, given the descriptor the container declares for it.
+ *
+ * For every type but a tensor the declared descriptor is the whole type. A
+ * tensor's shape lives in the value's descriptor, so the declaration can stand
+ * in for it only when it has every size fixed and equals the value's.
+ */
+export function canUseTypeOfTarget(declared: Tru, value: Tru): boolean {
+  if (declared instanceof TruTensor || value instanceof TruTensor)
+    return (
+      declared instanceof TruTensor &&
+      value instanceof TruTensor &&
+      declared.isFixed &&
+      declared.match(value)
+    );
+  return declared.match(value);
 }
 
 /** Smallest local-typedef identifier that can carry `id`. */

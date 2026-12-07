@@ -7,7 +7,9 @@ import {
   ResourceJournalEntryKind,
   type ResourceJournalPage,
   type ResourceJournalQuery,
+  ensureValidJournalQuery,
 } from "../src/resource/ResourceJournal.js";
+import { Tensor } from "../src/data/Tensor.js";
 import { Uuid } from "../src/data/Uuid.js";
 import * as DC from "../src/data/DC.js";
 
@@ -17,6 +19,14 @@ import * as DC from "../src/data/DC.js";
  * cursor stays valid after a restart. Entries are deleted when the reader
  * acknowledges them, or when the retention cap is exceeded (the reader then
  * sees CursorExpired).
+ *
+ * It keeps no regions (docs/tensor-type.md, "Journaling region updates"): a
+ * region entry is recorded as the whole value that comes with it, which a store
+ * may do at any time. So every property entry it holds is a whole value, and
+ * the state of a property as of a revision is the last of them up to there.
+ * The last whole value it removed of each property stays as the state the
+ * oldest entries start from; before the last revision it removed, discarded or
+ * acknowledged, a state query is answered CursorExpired.
  */
 export class FileJournalStore implements IResourceJournalStore {
   private readonly keys = new Map<IResource, string>();
@@ -40,7 +50,13 @@ export class FileJournalStore implements IResourceJournalStore {
     const head = proposedCursor.generation.data.every((value) => value === 0)
       ? ResourceCursor.create(proposedCursor.revision)
       : proposedCursor;
-    this.states.set(resourceKey, { head, discardedThroughRevision: 0n, entries: [] });
+    this.states.set(resourceKey, {
+      head,
+      discardedThroughRevision: 0n,
+      removedThroughRevision: 0n,
+      bases: new Map(),
+      entries: [],
+    });
     this.save();
     return head;
   }
@@ -49,15 +65,21 @@ export class FileJournalStore implements IResourceJournalStore {
     const state = this.state(resource);
     if (!state.head.generation.equals(entry.cursor.generation) || entry.cursor.revision <= state.head.revision)
       return false;
+    // Before the head moves: an entry that cannot be kept leaves the journal as it was.
+    const kept = retain ? stored(entry) : undefined;
     state.head = entry.cursor;
-    if (retain) state.entries.push(entry);
+    if (kept) state.entries.push(kept);
     while (state.entries.length > this.maximumEntries) this.discard(state, state.entries.shift()!);
     this.save();
     return true;
   }
 
   queryJournal(resource: IResource, query: ResourceJournalQuery = {}): ResourceJournalPage {
+    ensureValidJournalQuery(query);
     const state = this.state(resource);
+    if (query.state) return queryState(state, query);
+    // Only whole values and events are held, so `PropertyModified` selects every change of
+    // a property as it is.
     const requestedAfter = query.after ?? ResourceCursor.empty();
     const generationMismatch =
       !requestedAfter.isEmpty && !requestedAfter.generation.equals(state.head.generation);
@@ -94,7 +116,7 @@ export class FileJournalStore implements IResourceJournalStore {
     if (!state.head.generation.equals(generation) || revision > state.head.revision) return 0;
     let removed = 0;
     while (state.entries.length > 0 && state.entries[0].cursor.revision <= revision) {
-      state.entries.shift();
+      remove(state, state.entries.shift()!);
       removed++;
     }
     // Acknowledged entries are not lost, so this does not move discardedThroughRevision.
@@ -109,6 +131,7 @@ export class FileJournalStore implements IResourceJournalStore {
   private discard(state: StoredJournal, entry: ResourceJournalEntry): void {
     if (entry.cursor.revision > state.discardedThroughRevision)
       state.discardedThroughRevision = entry.cursor.revision;
+    remove(state, entry);
   }
 
   private state(resource: IResource): StoredJournal {
@@ -125,13 +148,9 @@ export class FileJournalStore implements IResourceJournalStore {
         generation: DC.toHex(state.head.generation.data, 0, 16),
         head: state.head.revision.toString(),
         discardedThroughRevision: state.discardedThroughRevision.toString(),
-        entries: state.entries.map((entry) => ({
-          revision: entry.cursor.revision.toString(),
-          recordedAt: entry.recordedAt.toISOString(),
-          kind: entry.kind,
-          memberIndex: entry.memberIndex,
-          value: plain(entry.value),
-        })),
+        removedThroughRevision: state.removedThroughRevision.toString(),
+        bases: [...state.bases.values()].map(savedEntry),
+        entries: state.entries.map(savedEntry),
       };
     }
     // Write then rename, so a crash never leaves half a journal behind.
@@ -143,39 +162,125 @@ export class FileJournalStore implements IResourceJournalStore {
 interface StoredJournal {
   head: ResourceCursor;
   discardedThroughRevision: bigint;
+  /** The last revision removed, discarded or acknowledged: no state before it can be given. */
+  removedThroughRevision: bigint;
+  /** The last whole value removed of each property, by its index. */
+  bases: Map<number, ResourceJournalEntry>;
   entries: ResourceJournalEntry[];
+}
+
+interface SavedEntry {
+  revision: string;
+  recordedAt: string;
+  kind: ResourceJournalEntryKind;
+  memberIndex: number;
+  value: unknown;
 }
 
 interface SavedJournal {
   generation: string;
   head: string;
   discardedThroughRevision: string;
-  entries: {
-    revision: string;
-    recordedAt: string;
-    kind: ResourceJournalEntryKind;
-    memberIndex: number;
-    value: unknown;
-  }[];
+  /** Absent in a file written before state queries: nothing is known to have been acknowledged. */
+  removedThroughRevision?: string;
+  bases?: SavedEntry[];
+  entries: SavedEntry[];
+}
+
+function copyOf(tensor: Tensor): Tensor {
+  return tensor.copyRegion(new Array<number>(tensor.rank).fill(0), tensor.shape);
+}
+
+/**
+ * The entry as this store keeps it. A region is recorded as the whole value that comes
+ * with it; a tensor is copied, since the live one is changed in place afterwards.
+ */
+function stored(entry: ResourceJournalEntry): ResourceJournalEntry {
+  const { cursor, recordedAt, memberIndex } = entry;
+  if (entry.kind === ResourceJournalEntryKind.PropertyRegionModified) {
+    if (!(entry.wholeValue instanceof Tensor))
+      throw new TypeError(
+        "A region entry is appended with the whole value of the property, which this store records.",
+      );
+    return {
+      cursor,
+      recordedAt,
+      kind: ResourceJournalEntryKind.PropertyModified,
+      memberIndex,
+      value: copyOf(entry.wholeValue),
+    };
+  }
+  return entry.value instanceof Tensor
+    ? { cursor, recordedAt, kind: entry.kind, memberIndex, value: copyOf(entry.value) }
+    : entry;
+}
+
+/** An entry leaves the journal: its whole value is what the state of its property starts from. */
+function remove(state: StoredJournal, entry: ResourceJournalEntry): void {
+  if (entry.cursor.revision > state.removedThroughRevision) state.removedThroughRevision = entry.cursor.revision;
+  if (entry.kind !== ResourceJournalEntryKind.EventOccurred) state.bases.set(entry.memberIndex, entry);
+}
+
+/** The whole value of one property as of a revision: the last one recorded up to there. */
+function queryState(state: StoredJournal, query: ResourceJournalQuery): ResourceJournalPage {
+  const head = state.head.revision;
+  const through = query.throughRevision != null && query.throughRevision < head ? query.throughRevision : head;
+  const page = (cursorExpired: boolean, entries: ResourceJournalEntry[]): ResourceJournalPage => ({
+    oldestAvailable: state.entries[0]?.cursor ?? state.head,
+    highWatermark: state.head,
+    next: new ResourceCursor(state.head.generation, through),
+    cursorExpired,
+    hasMore: false,
+    entries,
+  });
+  if (through < state.removedThroughRevision) return page(true, []);
+
+  let last = state.bases.get(query.memberIndex!);
+  for (const entry of state.entries) {
+    if (entry.cursor.revision > through) break;
+    if (entry.memberIndex === query.memberIndex && entry.kind !== ResourceJournalEntryKind.EventOccurred)
+      last = entry;
+  }
+  // No entry and not expired: no change of the property is recorded up to there.
+  return page(false, last ? [last] : []);
+}
+
+function savedEntry(entry: ResourceJournalEntry): SavedEntry {
+  return {
+    revision: entry.cursor.revision.toString(),
+    recordedAt: entry.recordedAt.toISOString(),
+    kind: entry.kind,
+    memberIndex: entry.memberIndex,
+    value: plain(entry.value),
+  };
 }
 
 function load(saved: SavedJournal, restoreValue: (value: unknown) => unknown): StoredJournal {
   const generation = new Uuid(Uint8Array.from(Buffer.from(saved.generation.replace(/[^0-9a-f]/gi, ""), "hex")));
+  const entry = (item: SavedEntry): ResourceJournalEntry => ({
+    cursor: new ResourceCursor(generation, BigInt(item.revision)),
+    recordedAt: new Date(item.recordedAt),
+    kind: item.kind,
+    memberIndex: item.memberIndex,
+    value: isSavedTensor(item.value) ? Tensor.fromJSON(item.value.$tensor) : restoreValue(item.value),
+  });
   return {
     head: new ResourceCursor(generation, BigInt(saved.head)),
     discardedThroughRevision: BigInt(saved.discardedThroughRevision),
-    entries: saved.entries.map((entry) => ({
-      cursor: new ResourceCursor(generation, BigInt(entry.revision)),
-      recordedAt: new Date(entry.recordedAt),
-      kind: entry.kind,
-      memberIndex: entry.memberIndex,
-      value: restoreValue(entry.value),
-    })),
+    removedThroughRevision: BigInt(saved.removedThroughRevision ?? saved.discardedThroughRevision),
+    bases: new Map((saved.bases ?? []).map((item) => [item.memberIndex, entry(item)])),
+    entries: saved.entries.map(entry),
   };
+}
+
+function isSavedTensor(value: unknown): value is { $tensor: unknown } {
+  return value != null && typeof value === "object" && "$tensor" in value;
 }
 
 function plain(value: unknown): unknown {
   if (value == null || typeof value !== "object") return value;
+  // The JSON form of a tensor, which `Tensor.fromJSON` reads back.
+  if (value instanceof Tensor) return { $tensor: value.toJSON() };
   const result: Record<string, unknown> = {};
   let prototype = Object.getPrototypeOf(value) as object | null;
   // Exported record properties are accessors on the class prototype.

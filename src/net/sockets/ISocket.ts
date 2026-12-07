@@ -12,6 +12,14 @@ export interface ISocket extends IDestructible {
   readonly state: SocketState;
   receiver?: INetworkReceiver<ISocket>;
 
+  /**
+   * Bytes handed to {@link send} that the transport has not written yet, where
+   * the transport can tell. A connection reads it to keep property
+   * notifications from piling up for a slow peer (docs/tensor-type.md, "Slow
+   * subscribers"); a transport without it counts as having nothing unsent.
+   */
+  readonly bufferedAmount?: number;
+
   /** Send bytes to the peer. */
   send(message: Uint8Array): void;
   /** Close the connection. */

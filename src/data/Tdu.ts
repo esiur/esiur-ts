@@ -97,6 +97,17 @@ export class Tdu {
     }
   }
 
+  /**
+   * The framing of a length-prefixed TDU whose content is `contentLength` bytes: the
+   * identifier with the count of length bytes, then the length. What a composer that
+   * writes a value straight into a packet of its final size puts before the content.
+   *
+   * @internal
+   */
+  static header(identifier: TduIdentifier, contentLength: number): Uint8Array {
+    return framedHeader(identifier & 0xff, contentLength);
+  }
+
   /** True if both are typed TDUs of the same identifier and matching metadata. */
   matchType(other: Tdu): boolean {
     if (this.identifier !== other.identifier) return false;

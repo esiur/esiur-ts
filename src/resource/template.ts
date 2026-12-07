@@ -194,6 +194,10 @@ export type MemberTemplate =
   | EventTemplate
   | ConstantTemplate;
 
+/** Members of one kind a type can have: their indexes are 0 to 65535. */
+const MAXIMUM_MEMBERS = 65536;
+const MAXIMUM_CONSTANTS = 256;
+
 /** Describes the exported surface of a resource type. */
 export class TypeDef {
   version = 0;
@@ -212,6 +216,18 @@ export class TypeDef {
     metadata?: TypeDefMetadata,
   ) {
     if (metadata) Object.assign(this, metadata);
+
+    // A member index is 16 bits wide on the wire, and members are numbered per kind. A constant
+    // is named by one byte, the form an enum value has on the wire.
+    const kinds: Array<[MemberType, string, number]> = [
+      [MemberType.Property, "properties", MAXIMUM_MEMBERS],
+      [MemberType.Function, "functions", MAXIMUM_MEMBERS],
+      [MemberType.Event, "events", MAXIMUM_MEMBERS],
+      [MemberType.Constant, "constants", MAXIMUM_CONSTANTS],
+    ];
+    for (const [kind, name, limit] of kinds)
+      if (members.reduce((count, member) => count + (member.memberType === kind ? 1 : 0), 0) > limit)
+        throw new RangeError(`${className} has more than ${limit} ${name}.`);
   }
 
   get properties(): PropertyTemplate[] {

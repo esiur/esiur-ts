@@ -3,6 +3,8 @@ export enum EpPacketNotification {
   // Invoke
   PropertyModified = 0x0,
   EventOccurred = 0x1,
+  /** A part of a tensor property (docs/tensor-type.md, "Region updates"). */
+  PropertyRegionModified = 0x2,
   // Manage
   ResourceDestroyed = 0x8,
   ResourceReassigned = 0x9,

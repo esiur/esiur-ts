@@ -57,6 +57,13 @@ const resource = await Warehouse.default.get(
 );
 ```
 
+## Host behind HTTP (shared hosting, Cloudflare)
+
+`EpHttpHandler` serves a warehouse from an ordinary HTTP endpoint, over WebSocket or plain
+HTTP long polling, so Esiur runs on Plesk/cPanel Node.js apps, behind reverse proxies and on
+Cloudflare Workers. Connect with an `https://` endpoint to use long polling. See
+[docs/http-hosting.md](docs/http-hosting.md).
+
 ## Host resources
 
 Define a resource by extending `Resource` and exporting properties, events,

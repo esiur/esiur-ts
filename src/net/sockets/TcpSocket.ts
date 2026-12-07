@@ -84,6 +84,11 @@ export class TcpSocket implements ISocket {
     this.sock?.write(message);
   }
 
+  /** Bytes written to the socket that the operating system has not taken yet. */
+  get bufferedAmount(): number {
+    return this.sock?.writableLength ?? 0;
+  }
+
   close(): void {
     this.state = SocketState.Closed;
     this.sock?.end();

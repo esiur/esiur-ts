@@ -1,5 +1,6 @@
 import "../internal/metadata.js";
 import type { Tru } from "../data/Tru.js";
+import { castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import { StreamMode } from "../data/types/StreamMode.js";
 import type { IPermissionsManager } from "../security/permissions/IPermissionsManager.js";
 import type { IRateControlManager } from "../security/management/IRateControlManager.js";
@@ -88,6 +89,8 @@ export function Export(type?: Tru, args?: Tru[], functionOptions?: ExportFunctio
       case "accessor": {
         members.push({ kind: MemberType.Property, name, type });
         const target = value as ClassAccessorDecoratorTarget<unknown, unknown>;
+        // Only a tensor or a list declaration has casting rules to apply.
+        const checked = isCastDeclaration(type);
         return {
           get(this: { instance?: { modified(n: string, v: unknown): void } }) {
             return target.get.call(this);
@@ -96,6 +99,12 @@ export function Export(type?: Tru, args?: Tru[], functionOptions?: ExportFunctio
             this: { instance?: { modified(n: string, v: unknown): void } },
             v: unknown,
           ) {
+            // A tensor its declaration does not accept is refused before the
+            // resource holds it (docs/tensor-type.md, "Shape validation"). A
+            // resource that is not in a warehouse yet announces nothing, so
+            // its values are not judged.
+            if (checked && this.instance)
+              castToDeclared(type, v, () => declaredMember.property(name));
             target.set.call(this, v);
             this.instance?.modified(name, v);
           },

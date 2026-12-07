@@ -1,5 +1,6 @@
 import { IndexedStructure } from "../IndexedStructure.js";
 import { Index } from "../IndexAttribute.js";
+import { t } from "../descriptors.js";
 
 /**
  * Base wire-format shape shared by every member kind (property/function/
@@ -9,7 +10,8 @@ import { Index } from "../IndexAttribute.js";
  * `IndexedStructure`.
  */
 export class MemberDefInfo extends IndexedStructure {
-  @Index(0x00) index = 0;
+  /** 0 to 65535 for a member of a type; sent as an unsigned integer of the smallest width. */
+  @Index(0x00, t.u16) index = 0;
   @Index(0x01) name = "";
   /** Raw flags byte; interpret via the subclass's own `*DefFlags` enum. */
   @Index(0x02) flags = 0;

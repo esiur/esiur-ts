@@ -16,6 +16,9 @@ export function normalizeEsiurEndpoint(value: string): string {
 
   if (!url.hostname) throw new Error(`Invalid EP endpoint: ${value}`);
 
+  // EP over HTTP rides a web server, which has its own scheme-defined port (80/443).
+  if (url.protocol === "http:" || url.protocol === "https:") return value;
+
   const portText = explicitPortText(value);
   if (portText !== undefined) {
     const port = Number(portText);

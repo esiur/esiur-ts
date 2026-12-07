@@ -3,7 +3,8 @@
  *
  * Values < 0x40 are primitives. Values ≥ 0x40 set bit 6 (the "composite/ref"
  * flag); their bits 3-5 encode the sub-type count, so `TypedList` (0x48) implies
- * one sub-type and `TypedMap`/`Tuple2` (0x50/0x51) imply two.
+ * one sub-type and `TypedMap`/`Tuple2` (0x50/0x51) imply two. `Tensor` (0x49) has
+ * one sub-type as well, and is the only composite with bytes after its sub-types.
  */
 export enum TruIdentifier {
   Void = 0x0,
@@ -30,6 +31,8 @@ export enum TruIdentifier {
   Record = 0x15,
   List = 0x16,
   Map = 0x17,
+  /** IEEE-754 binary16. Valid only as the element type of a {@link TruIdentifier.Tensor}. */
+  Float16 = 0x18,
 
   LocalType8 = 0x40,
   RemoteType8 = 0x41,
@@ -41,6 +44,8 @@ export enum TruIdentifier {
   RemoteType64 = 0x47,
 
   TypedList = 0x48,
+  /** One sub-type (the element), followed by a rank byte and the sizes (see `TruTensor`). */
+  Tensor = 0x49,
 
   Tuple2 = 0x50,
   TypedMap = 0x51,
