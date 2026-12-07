@@ -28,6 +28,13 @@
 // regions at all: it knows the whole value after every step, because the
 // script says it, and the journal has to arrive at the same tensors by
 // folding regions into whole values.
+//
+// The sections for tensors beyond one packet (heads, headRejects, chunkPlans,
+// regionReads: docs/tensor-large.md), for region writes (regionWrites:
+// docs/tensor-region-writes.md) and for regions on reattach (regionLogs,
+// reattach: docs/tensor-reattach.md) hold arguments as bytes, and two rules
+// that are no bytes at all: how a box is cut into chunks, and what a change
+// log holds and answers. Both rules are written a second time in this file.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -2516,6 +2523,1351 @@ addJournalReject("state-without-a-member-with-the-region-kind", true, 2, null, S
 addJournalReject("region-kind-as-a-filter", false, 2, null, REGION_FILTER);
 addJournalReject("region-kind-as-a-filter-of-one-member", false, 2, 0, REGION_FILTER);
 
+// ---- heads --------------------------------------------------------------------
+//
+// docs/tensor-large.md, "Head". A head is a tensor without its elements: the
+// Typed TDU of the tensor with every size fixed, whose content is the
+// descriptor and nothing else. It is valid in four positions, and an entry
+// names the one it shows in `position`:
+//
+//   value                   `hex` is the head alone, as it stands in each of
+//                           the other positions. `byteLength` is the size of
+//                           the elements it stands for.
+//   propertyModified        `packet` is a PropertyModified whose value is the
+//                           head: the arguments of `notifications`.
+//   propertyRegionModified  `packet` is a PropertyRegionModified whose value is
+//                           the head of the region: `shape` is the size of the
+//                           region, and `base` and `offset` are as for a region
+//                           with elements.
+//   attach                  `payload` is the six arguments of the reply to
+//                           AttachResource as one list: TypeDefId (UInt64),
+//                           Generation, Revision (UInt64), Link, Hops (UInt8)
+//                           and the property values as raw data. The raw data
+//                           holds, for each property in index order, the TDUs
+//                           of Age (UInt64), Date and Value.
+//   reattach                `payload` is the first eight arguments of the reply
+//                           to ReattachResource: ResourceId (UInt32),
+//                           TypeDefId, Generation, Revision, Link, Hops, Reset
+//                           (Bool) and the property values as raw data: for
+//                           each property the TDUs of Index (UInt16), Age, Date
+//                           and Value.
+//
+// The value of a property in `properties` is tagged like a journal value, and
+// may also be { head: { dtype, shape } }. Unsigned integers are written in the
+// narrowest form that holds them, as everywhere.
+
+const { TensorHead, TensorChunks, RegionLog, EpConnection, EpAuthPacketHeader, Warehouse } = lib;
+
+/** Reference encoding of a head: the Typed TDU of the tensor, without content after the descriptor. */
+const referenceHead = (element, shape) => tdu(TYPED, descriptor(element, false, shape.length, shape));
+const headV = (element, shape) => ({ head: { dtype: DTYPES[element], shape } });
+const referenceDate = (text) => [DATE_TIME, ...littleEndian(BigInt(Date.parse(text)) * 10000n + UNIX_EPOCH_TICKS, 8)];
+/** TypedList<UInt32>. `continued` is the form of an item whose type is that of the item before it. */
+const referenceUInt32List = (values, continued = false) =>
+  continued
+    ? tdu(TYPE_CONTINUATION, groupUInt32(values))
+    : tdu(TYPED, concat([LIST_DESCRIPTOR, UINT32_ELEMENT], groupUInt32(values)));
+
+const referenceState = (value) =>
+  "head" in value ? referenceHead(ELEMENT_OF_DTYPE[value.head.dtype], value.head.shape) : referenceValue(value);
+const libHead = ({ dtype, shape }) => new TensorHead(TruIdentifier[ELEMENT_OF_DTYPE[dtype]], shape);
+const libState = (value) => ("head" in value ? libHead(value.head) : libValue(value));
+const taggedState = (value) =>
+  value instanceof TensorHead ? headV(TruIdentifier[value.element], [...value.shape]) : taggedValue(value);
+
+/** Whether the library refuses the bytes. */
+async function refuses(read) {
+  try {
+    await read();
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+const heads = [];
+async function addHead(name, element, shape) {
+  const reference = referenceHead(element, shape);
+  const head = new TensorHead(TruIdentifier[element], shape);
+  const encoded = agree(`heads/${name}`, reference, Codec.compose(head));
+  const byteLength = product(shape) * ELEMENTS[element][1];
+
+  const data = Uint8Array.from(reference);
+  const state = (await Codec.parseStateAsync(data, 0, null, undefined, null)).value;
+  if (!(state instanceof TensorHead) || !same(taggedState(state), headV(element, shape)))
+    throw new Error(`heads/${name}: does not read back.`);
+  if (state.byteLength !== byteLength) throw new Error(`heads/${name}: the library counts ${state.byteLength} bytes.`);
+  // Where a value is expected the same bytes are refused.
+  if (!(await refuses(() => Codec.parse(data))) || !(await refuses(() => Codec.parseAsync(data, 0, null, undefined, null))))
+    throw new Error(`heads/${name}: the library read a head as a value.`);
+  checked++;
+
+  heads.push({ name, position: "value", dtype: DTYPES[element], shape, byteLength, hex: encoded });
+}
+
+async function addHeadNotification(name, entry, element, shape) {
+  const { action, resourceId, generation, revision, recordedAt, index, base, offset } = entry;
+  if ((action === 2) !== (offset !== null) || (action === 2) !== (base !== null))
+    throw new Error(`heads/${name}: only a region has a base and an offset.`);
+  if (!isoTime(recordedAt)) throw new Error(`heads/${name}: ${recordedAt} is not the form used here.`);
+  const generationBytes = bytesOf(generation);
+
+  const reference = concat(
+    [0x20 | action],
+    tdu(
+      LIST,
+      concat(
+        unsigned(BigInt(resourceId)),
+        tdu(RAW_DATA, generationBytes),
+        unsigned(BigInt(revision)),
+        referenceDate(recordedAt),
+        unsigned(BigInt(index)),
+        base === null ? [] : unsigned(BigInt(base)),
+        offset === null ? [] : referenceUInt32List(offset),
+        referenceHead(element, shape),
+      ),
+    ),
+  );
+
+  const args = [uint32(resourceId), Uint8Array.from(generationBytes), u64(BigInt(revision)), new Date(recordedAt), u16(index)];
+  if (offset !== null) args.push(u64(BigInt(base)), typedList(t.u32, offset));
+  args.push(new TensorHead(TruIdentifier[element], shape));
+  const body = Codec.compose(args);
+  const composed = new Uint8Array(1 + body.length);
+  composed[0] = 0x20 | action;
+  composed.set(body, 1);
+  const packet = agree(`heads/${name}`, reference, composed);
+
+  // The value is the last argument, and the only one that may be a head.
+  const data = Uint8Array.from(reference);
+  const stateIndex = offset === null ? 5 : 7;
+  const parsed = await Codec.parseNotificationAsync(data, 1, stateIndex, null, undefined, null);
+  if (
+    parsed.length !== stateIndex + 1 ||
+    Number(parsed[0]) !== resourceId ||
+    hex(parsed[1]) !== generation ||
+    BigInt(parsed[2]) !== BigInt(revision) ||
+    parsed[3].toISOString() !== recordedAt ||
+    Number(parsed[4]) !== index ||
+    (base !== null && BigInt(parsed[5]) !== BigInt(base)) ||
+    (offset !== null && (parsed[6].length !== offset.length || parsed[6].join() !== offset.join())) ||
+    !(parsed[stateIndex] instanceof TensorHead) ||
+    !same(taggedState(parsed[stateIndex]), headV(element, shape))
+  )
+    throw new Error(`heads/${name}: does not parse back.`);
+  if (!(await refuses(() => Codec.parse(data, 1)))) throw new Error(`heads/${name}: a value parser read the packet.`);
+  checked++;
+
+  heads.push({
+    name,
+    position: action === 2 ? "propertyRegionModified" : "propertyModified",
+    action,
+    resourceId,
+    generation,
+    revision,
+    recordedAt,
+    index,
+    base,
+    offset,
+    dtype: DTYPES[element],
+    shape,
+    packet,
+  });
+}
+
+/** The property values of an attach or reattach reply: with `indexed`, each is preceded by its index. */
+function referenceStates(properties, indexed) {
+  return concat(
+    ...properties.map((property) =>
+      concat(
+        indexed ? unsigned(BigInt(property.index)) : [],
+        unsigned(BigInt(property.age)),
+        referenceDate(property.recordedAt),
+        referenceState(property.value),
+      ),
+    ),
+  );
+}
+
+function libStates(properties, indexed) {
+  return Uint8Array.from(
+    concat(
+      ...properties.map((property) =>
+        concat(
+          indexed ? Codec.compose(u16(property.index)) : [],
+          Codec.compose(u64(BigInt(property.age))),
+          Codec.compose(new Date(property.recordedAt)),
+          Codec.compose(libState(property.value)),
+        ),
+      ),
+    ),
+  );
+}
+
+/** Reads the property values back, as a proxy does: the value is where a head may be. */
+async function readStates(raw, indexed) {
+  const properties = [];
+  for (let at = 0; at < raw.length; ) {
+    const next = async (state = false) => {
+      const item = state
+        ? await Codec.parseStateAsync(raw, at, null, undefined, null)
+        : await Codec.parseAsync(raw, at, null, undefined, null);
+      at += item.length;
+      return item.value;
+    };
+    const property = {};
+    if (indexed) property.index = Number(await next());
+    property.age = String(BigInt(await next()));
+    property.recordedAt = (await next()).toISOString();
+    property.value = taggedState(await next(true));
+    properties.push(property);
+  }
+  return properties;
+}
+
+async function addHeadAttach(name, reply) {
+  const { typeDefId, generation, revision, link, hops, properties } = reply;
+  const reference = tdu(
+    LIST,
+    concat(
+      unsigned(BigInt(typeDefId)),
+      tdu(RAW_DATA, bytesOf(generation)),
+      unsigned(BigInt(revision)),
+      tdu(STRING, [...Buffer.from(link, "utf8")]),
+      [UINT8, hops],
+      tdu(RAW_DATA, referenceStates(properties, false)),
+    ),
+  );
+  const composed = Codec.compose([
+    u64(BigInt(typeDefId)),
+    Uint8Array.from(bytesOf(generation)),
+    u64(BigInt(revision)),
+    link,
+    u8(hops),
+    libStates(properties, false),
+  ]);
+  const payload = agree(`heads/${name}`, reference, composed);
+
+  const parsed = Codec.parse(Uint8Array.from(reference));
+  const read = {
+    typeDefId: String(BigInt(parsed[0])),
+    generation: hex(parsed[1]),
+    revision: String(BigInt(parsed[2])),
+    link: parsed[3],
+    hops: Number(parsed[4]),
+    properties: await readStates(parsed[5], false),
+  };
+  if (parsed.length !== 6 || !same(read, reply)) throw new Error(`heads/${name}: does not parse back.`);
+  checked++;
+
+  heads.push({ name, position: "attach", ...reply, payload });
+}
+
+/** The first eight arguments of a reattach reply, by the reference encoder. */
+function referenceReattachHead(reply) {
+  return concat(
+    unsigned(BigInt(reply.resourceId)),
+    unsigned(BigInt(reply.typeDefId)),
+    tdu(RAW_DATA, bytesOf(reply.generation)),
+    unsigned(BigInt(reply.revision)),
+    tdu(STRING, [...Buffer.from(reply.link, "utf8")]),
+    [UINT8, reply.hops],
+    [reply.reset ? TRUE : FALSE],
+    tdu(RAW_DATA, referenceStates(reply.properties, true)),
+  );
+}
+
+function libReattachHead(reply) {
+  return [
+    uint32(reply.resourceId),
+    u64(BigInt(reply.typeDefId)),
+    Uint8Array.from(bytesOf(reply.generation)),
+    u64(BigInt(reply.revision)),
+    reply.link,
+    u8(reply.hops),
+    reply.reset,
+    libStates(reply.properties, true),
+  ];
+}
+
+async function readReattachHead(parsed) {
+  return {
+    resourceId: Number(parsed[0]),
+    typeDefId: String(BigInt(parsed[1])),
+    generation: hex(parsed[2]),
+    revision: String(BigInt(parsed[3])),
+    link: parsed[4],
+    hops: Number(parsed[5]),
+    reset: parsed[6],
+    properties: await readStates(parsed[7], true),
+  };
+}
+
+async function addHeadReattach(name, reply) {
+  const payload = agree(`heads/${name}`, tdu(LIST, referenceReattachHead(reply)), Codec.compose(libReattachHead(reply)));
+  const parsed = Codec.parse(Uint8Array.from(bytesOf(payload)));
+  if (parsed.length !== 8 || !same(await readReattachHead(parsed), reply))
+    throw new Error(`heads/${name}: does not parse back.`);
+  checked++;
+  heads.push({ name, position: "reattach", ...reply, payload });
+}
+
+await addHead("float32-2x3", "Float32", [2, 3]);
+await addHead("int16-4", "Int16", [4]);
+await addHead("float64-1000x768", "Float64", [1000, 768]);
+await addHead("uint8-70000x3x2", "UInt8", [70000, 3, 2]);
+for (const element of ELEMENT_NAMES) {
+  const lower = element.toLowerCase();
+  await addHead(`${lower}-3x4`, element, [3, 4]);
+  // A tensor of rank 0 has one element, so it has a head.
+  await addHead(`${lower}-rank0`, element, []);
+}
+await addHead("uint8-rank8", "UInt8", [1, 2, 1, 2, 1, 2, 1, 2]);
+// 16 GiB of elements and more: no length field of a TDU has to hold them.
+await addHead("float32-65536x65536", "Float32", [65536, 65536]);
+await addHead("float64-1048576x1024x1024", "Float64", [1048576, 1024, 1024]);
+
+await addHeadNotification("modified-float32-64x256", whole(7, "3", 0), "Float32", [64, 256]);
+await addHeadNotification("modified-float64-1000x768", whole(70000, "300", 5), "Float64", [1000, 768]);
+await addHeadNotification("modified-uint8-rank0", whole(7, "4", 1), "UInt8", []);
+await addHeadNotification("region-float32-40-rows", part(7, "5", "3", 0, [8, 0]), "Float32", [40, 256]);
+await addHeadNotification("region-float32-whole", part(7, "6", "5", 0, [0, 0]), "Float32", [64, 256]);
+await addHeadNotification("region-int16-rank1", part(300, "70000", "65535", 2, [1000]), "Int16", [100000]);
+await addHeadNotification("region-first-update", part(7, "1", "0", 0, [0, 0, 0]), "Float32", [16, 32, 32]);
+
+const stateOf = (age, value) => ({ age: String(age), recordedAt: AT, value });
+const indexedState = (index, age, value) => ({ index, ...stateOf(age, value) });
+await addHeadAttach("attach-one-head", {
+  typeDefId: "1234605616436508552",
+  generation: GENERATION,
+  revision: "9",
+  link: "sys/large",
+  hops: 0,
+  properties: [stateOf(9, headV("Float32", [64, 256]))],
+});
+await addHeadAttach("attach-head-between-values", {
+  typeDefId: "1",
+  generation: GENERATION,
+  revision: "300",
+  link: "sys/large",
+  hops: 1,
+  properties: [
+    stateOf(0, sixFloatsV),
+    stateOf(300, headV("Float64", [1000, 768])),
+    stateOf(2, textV("layer")),
+    stateOf(7, headV("UInt8", [70000, 3, 2])),
+  ],
+});
+// A relay reports no type and no link of its own.
+await addHeadAttach("attach-through-a-relay", {
+  typeDefId: "0",
+  generation: OTHER_GENERATION,
+  revision: "70000",
+  link: "",
+  hops: 2,
+  properties: [stateOf(70000, headV("Float32", [64, 256])), stateOf(0, headV("Int16", [4]))],
+});
+
+const reattachReply = (revision, reset, properties, more = {}) => ({
+  resourceId: 7,
+  typeDefId: "1234605616436508552",
+  generation: GENERATION,
+  revision: String(revision),
+  link: "sys/large",
+  hops: 0,
+  reset,
+  properties,
+  ...more,
+});
+await addHeadReattach("reattach-one-head", reattachReply(12, false, [indexedState(0, 12, headV("Float32", [64, 256]))]));
+await addHeadReattach(
+  "reattach-head-and-values",
+  reattachReply(300, false, [
+    indexedState(1, 300, headV("Float64", [1000, 768])),
+    indexedState(3, 299, sixFloatsV),
+    indexedState(4, 298, textV("layer")),
+  ]),
+);
+await addHeadReattach(
+  "reattach-reset",
+  reattachReply(2, true, [indexedState(0, 2, headV("Float32", [64, 256])), indexedState(1, 0, sixFloatsV)], {
+    generation: OTHER_GENERATION,
+    resourceId: 70000,
+  }),
+);
+await addHeadReattach("reattach-far-index", reattachReply(12, false, [indexedState(300, 12, headV("Int16", [4]))]));
+await addHeadReattach("reattach-nothing-changed", reattachReply(12, false, []));
+
+// ---- headRejects --------------------------------------------------------------
+//
+// A head anywhere but in the four positions is the parse error it always was:
+// a tensor whose content disagrees with its shape. `hex` is one complete TDU.
+// With `stateIndex` null a value parser that is handed the bytes must fail.
+// Otherwise the bytes are the arguments of a property notification whose value
+// is item `stateIndex`, and the reader of that notification must fail: the
+// head is in another item, or inside the value.
+
+const headRejects = [];
+async function addHeadReject(name, bytes, reason, stateIndex = null) {
+  const data = Uint8Array.from(bytes);
+  const refused =
+    stateIndex === null
+      ? (await refuses(() => Codec.parse(data))) && (await refuses(() => Codec.parseAsync(data, 0, null, undefined, null)))
+      : await refuses(() => Codec.parseNotificationAsync(data, 0, stateIndex, null, undefined, null));
+  if (!refused) throw new Error(`headRejects/${name}: the library accepted it.`);
+  checked++;
+  headRejects.push({ name, hex: hex(data), stateIndex, reason });
+}
+
+const HEAD_2X3 = referenceHead("Float32", [2, 3]);
+const NOT_A_VALUE = "Tensor<Float32>[2,3] requires 24 content bytes; none follow the descriptor.";
+const notificationStart = concat(unsigned(7n), tdu(RAW_DATA, bytesOf(GENERATION)), unsigned(2n), referenceDate(AT));
+const journalCursorBytes = concat(tdu(RAW_DATA, bytesOf(GENERATION)), unsigned(2n));
+const journalReplyWith = (kind, value) =>
+  tdu(
+    LIST,
+    concat(
+      journalCursorBytes,
+      journalCursorBytes,
+      journalCursorBytes,
+      [FALSE],
+      [FALSE],
+      tdu(LIST, tdu(LIST, concat(journalCursorBytes, referenceDate(AT), [UINT8, kind], unsigned(0n), value))),
+    ),
+  );
+
+await addHeadReject("as-a-value", HEAD_2X3, NOT_A_VALUE);
+await addHeadReject("in-a-list", tdu(LIST, concat(unsigned(1n), HEAD_2X3)), NOT_A_VALUE);
+await addHeadReject("alone-in-a-list", tdu(LIST, HEAD_2X3), NOT_A_VALUE);
+await addHeadReject(
+  "after-its-tensor-in-a-list",
+  tdu(LIST, concat(tensorValue("Float32", [2, 3], sixFloats), HEAD_2X3)),
+  NOT_A_VALUE,
+);
+// InvokeFunction: ResourceId, Index, Arguments.
+await addHeadReject("as-an-argument", tdu(LIST, concat(unsigned(7n), unsigned(0n), tdu(LIST, HEAD_2X3))), NOT_A_VALUE);
+// SetProperty: ResourceId, Index, Value. A client never sends a head.
+await addHeadReject("as-a-written-value", tdu(LIST, concat(unsigned(7n), unsigned(0n), HEAD_2X3)), NOT_A_VALUE);
+// SetPropertyRegion: ResourceId, Index, Base, Offset, Value.
+await addHeadReject(
+  "as-a-written-region",
+  tdu(LIST, concat(unsigned(7n), unsigned(0n), [0x00], referenceUInt32List([1, 0]), HEAD_2X3)),
+  NOT_A_VALUE,
+);
+// The reply to GetPropertyRegion: Age, Value.
+await addHeadReject("as-a-region-that-was-read", tdu(LIST, concat(unsigned(12n), HEAD_2X3)), NOT_A_VALUE);
+await addHeadReject("in-a-journal-entry", journalReplyWith(0, HEAD_2X3), NOT_A_VALUE);
+await addHeadReject(
+  "in-a-region-journal-entry",
+  journalReplyWith(2, tdu(LIST, concat(referenceUInt32List([1, 0]), HEAD_2X3))),
+  NOT_A_VALUE,
+);
+await addHeadReject(
+  "inside-the-value-of-a-notification",
+  tdu(LIST, concat(notificationStart, unsigned(0n), tdu(LIST, HEAD_2X3))),
+  NOT_A_VALUE,
+  5,
+);
+await addHeadReject(
+  "before-the-value-of-a-notification",
+  tdu(LIST, concat(notificationStart, HEAD_2X3, unsigned(0n))),
+  NOT_A_VALUE,
+  5,
+);
+await addHeadReject(
+  "after-the-value-of-a-notification",
+  tdu(LIST, concat(notificationStart, unsigned(0n), unsigned(1n), HEAD_2X3)),
+  NOT_A_VALUE,
+  5,
+);
+await addHeadReject(
+  "where-a-region-notification-has-its-offset",
+  tdu(LIST, concat(notificationStart, unsigned(0n), unsigned(1n), HEAD_2X3, tensorValue("Float32", [2, 3], sixFloats))),
+  NOT_A_VALUE,
+  7,
+);
+// Not a head at all: content that is short but not absent.
+await addHeadReject(
+  "content-short-but-not-absent",
+  tdu(TYPED, concat(float32([2, 3]), ONE)),
+  "Tensor<Float32>[2,3] requires 24 content bytes; 4 follow the descriptor.",
+);
+await addHeadReject(
+  "content-short-but-not-absent-as-the-value-of-a-notification",
+  tdu(LIST, concat(notificationStart, unsigned(0n), tdu(TYPED, concat(float32([2, 3]), ONE)))),
+  "Tensor<Float32>[2,3] requires 24 content bytes; 4 follow the descriptor.",
+  5,
+);
+
+// ---- chunkPlans ---------------------------------------------------------------
+//
+// docs/tensor-large.md, "Chunks". The box of `size` at `offset` (the whole
+// tensor when `offset` is all zeros and `size` is its shape) is cut into
+// `chunks` of at most `maximumBytes`, in row-major order: along the first
+// dimension into slabs of whole rows; a single row that is still too large
+// along the next dimension, and so on. An element larger than `maximumBytes` is
+// a chunk of its own, and a box without elements has no chunks.
+//
+// `limits`, when not null, says where `maximumBytes` comes from: the chunk size
+// the proxy is configured with, never more than what either peer allocates for
+// one value or half of what it accepts in one packet. A limit of 0 is no limit.
+
+/** Reference rule, by the sentence above. */
+function referenceChunks(offset, size, elementSize, maximumBytes) {
+  const chunks = [];
+  if (size.some((extent) => extent === 0)) return chunks;
+  const most = Math.max(1, Math.floor(maximumBytes / elementSize));
+  const at = (values, dimension, value) => values.map((old, i) => (i === dimension ? value : old));
+
+  const cut = (boxOffset, boxSize, dimension) => {
+    if (product(boxSize) <= most || dimension === boxSize.length) {
+      chunks.push({ offset: boxOffset, size: boxSize });
+      return;
+    }
+    const row = product(boxSize.slice(dimension + 1));
+    if (row > most) {
+      for (let i = 0; i < boxSize[dimension]; i++)
+        cut(at(boxOffset, dimension, boxOffset[dimension] + i), at(boxSize, dimension, 1), dimension + 1);
+      return;
+    }
+    const rows = Math.floor(most / row);
+    for (let done = 0; done < boxSize[dimension]; done += rows)
+      chunks.push({
+        offset: at(boxOffset, dimension, boxOffset[dimension] + done),
+        size: at(boxSize, dimension, Math.min(rows, boxSize[dimension] - done)),
+      });
+  };
+  cut([...offset], [...size], 0);
+  return chunks;
+}
+
+function referenceChunkBytes(limits) {
+  let bytes = Math.max(limits.chunkSize, 1);
+  for (const [limit, divisor] of [
+    [limits.localAllocation, 1],
+    [limits.localPacket, 2],
+    [limits.remoteAllocation, 1],
+    [limits.remotePacket, 2],
+  ])
+    if (limit > 0) bytes = Math.min(bytes, Math.floor(limit / divisor));
+  return Math.max(bytes, 1);
+}
+
+function libChunkBytes(limits) {
+  const connection = new EpConnection();
+  connection.warehouse = new Warehouse();
+  connection.warehouse.configuration.parser.maximumAllocationSize = limits.localAllocation;
+  connection.warehouse.configuration.parser.maximumPacketSize = limits.localPacket;
+  connection.remoteHeaders.set(EpAuthPacketHeader.MaximumAllocationSize, limits.remoteAllocation);
+  connection.remoteHeaders.set(EpAuthPacketHeader.MaximumPacketSize, limits.remotePacket);
+  connection.tensorChunkSize = limits.chunkSize;
+  return connection.chunkBytes;
+}
+
+const chunkPlans = [];
+function addChunkPlan(name, offset, size, elementSize, maximumBytes, limits = null) {
+  if (limits !== null) {
+    if (referenceChunkBytes(limits) !== maximumBytes) throw new Error(`chunkPlans/${name}: the limits give another size.`);
+    if (libChunkBytes(limits) !== maximumBytes)
+      throw new Error(`chunkPlans/${name}: the library takes chunks of ${libChunkBytes(limits)} bytes.`);
+    checked++;
+  }
+  const chunks = referenceChunks(offset, size, elementSize, maximumBytes);
+
+  // The chunks are the box: each element once, and none of them too large.
+  const shape = size.map((extent, i) => offset[i] + extent);
+  const expected = size.includes(0) ? [] : referencePositions(shape, offset, size);
+  const covered = chunks.flatMap((chunk) => referencePositions(shape, chunk.offset, chunk.size));
+  if ([...covered].sort((a, b) => a - b).join() !== expected.join())
+    throw new Error(`chunkPlans/${name}: the chunks are not the box.`);
+  const most = Math.max(1, Math.floor(maximumBytes / elementSize));
+  if (chunks.some((chunk) => product(chunk.size) > most)) throw new Error(`chunkPlans/${name}: a chunk is too large.`);
+
+  const planned = TensorChunks.planBox(offset, size, elementSize, maximumBytes);
+  if (!same(planned, chunks)) throw new Error(`chunkPlans/${name}: the library plans ${JSON.stringify(planned)}.`);
+  if (offset.every((start) => start === 0) && !same(TensorChunks.plan(size, elementSize, maximumBytes), chunks))
+    throw new Error(`chunkPlans/${name}: the library plans the whole tensor otherwise.`);
+  checked++;
+
+  chunkPlans.push({ name, offset, size, elementSize, maximumBytes, limits, chunks });
+}
+
+const MIB = 1024 * 1024;
+const limitsOf = (chunkSize, localAllocation, localPacket, remoteAllocation, remotePacket) => ({
+  chunkSize,
+  localAllocation,
+  localPacket,
+  remoteAllocation,
+  remotePacket,
+});
+addChunkPlan("slabs-of-whole-rows", [0, 0], [64, 256], 4, 16 * 1024);
+addChunkPlan("last-slab-takes-what-is-left", [0, 0], [7, 4], 2, 24);
+addChunkPlan("one-chunk-when-it-fits", [0, 0], [7, 4], 2, 56);
+addChunkPlan("one-chunk-with-room-to-spare", [0, 0], [7, 4], 2, 1000);
+addChunkPlan("one-row-each", [0, 0], [5, 4], 4, 16);
+addChunkPlan("rows-that-do-not-fill-a-chunk", [0, 0], [5, 4], 4, 23);
+addChunkPlan("row-too-large", [0, 0], [2, 10], 4, 16);
+addChunkPlan("plane-too-large-row-not", [0, 0, 0], [2, 2, 3], 1, 4);
+addChunkPlan("cut-in-every-dimension", [0, 0, 0], [2, 3, 5], 8, 16);
+addChunkPlan("element-larger-than-the-bound", [0], [2], 8, 4);
+addChunkPlan("bound-of-zero", [0, 0], [2, 2], 4, 0);
+addChunkPlan("rank1", [0], [10], 2, 8);
+addChunkPlan("rank0", [], [], 8, 4);
+addChunkPlan("rank0-with-room", [], [], 8, 64);
+addChunkPlan("no-elements", [0, 0], [0, 3], 4, 24);
+addChunkPlan("no-elements-in-the-last-dimension", [0, 0], [3, 0], 4, 24);
+addChunkPlan("bytes-that-are-no-whole-element", [0, 0], [4, 3], 8, 50);
+addChunkPlan("box-keeps-its-offset", [8, 2], [5, 3], 4, 24);
+addChunkPlan("box-whose-row-is-too-large", [3, 1], [2, 7], 4, 12);
+addChunkPlan("box-rank3", [1, 2, 3], [2, 2, 4], 2, 12);
+addChunkPlan("box-without-elements", [4, 0], [0, 3], 4, 24);
+addChunkPlan("rank8", [0, 0, 0, 0, 0, 0, 0, 0], [1, 2, 1, 2, 1, 2, 1, 2], 1, 3);
+// The limits of the two peers.
+addChunkPlan("limits-none", [0, 0], [3, 1024], 4, 4096, limitsOf(4096, 0, 0, 0, 0));
+addChunkPlan("limits-local-allocation", [0, 0], [64, 256], 4, 16384, limitsOf(MIB, 16384, 8 * MIB, 4 * MIB, 8 * MIB));
+addChunkPlan("limits-remote-allocation", [0, 0], [64, 256], 4, 8192, limitsOf(MIB, 16384, 8 * MIB, 8192, 8 * MIB));
+addChunkPlan("limits-half-a-local-packet", [0, 0], [64, 256], 4, 32768, limitsOf(MIB, 4 * MIB, 65536, 4 * MIB, 8 * MIB));
+addChunkPlan("limits-half-a-remote-packet", [0, 0], [64, 256], 4, 20000, limitsOf(MIB, 4 * MIB, 65536, 4 * MIB, 40001));
+addChunkPlan("limits-chunk-size", [0, 0], [64, 256], 4, 4096, limitsOf(4096, 16384, 65536, 8192, 65536));
+addChunkPlan("limits-chunk-size-of-zero", [0], [3], 4, 1, limitsOf(0, 0, 0, 0, 0));
+
+// ---- regionLogs ---------------------------------------------------------------
+//
+// docs/tensor-reattach.md, "The change log". A script of modifications of one
+// tensor property of `shape`, each at the next revision, the first at revision
+// 1: a whole value (`op` "whole") or a region (`op` "region", with `offset`
+// and `size`). The log holds at most `maximumEntries` boxes and a reattach
+// answers with at most `maximumBoxes`.
+//
+// After each step: `floor` is the revision from which the log is complete, or
+// null when the property has no log; `log` is its boxes, oldest first; and
+// `answers` says what a reattach answers a proxy that names `age` for the
+// property: "nothing" (the proxy is current), "whole" (the whole value) or the
+// boxes whose elements it is sent. Revisions and ages are decimal strings.
+
+const NO_NODE_HAS_THIS_AGE = 0xffffffffffffffffn;
+
+const boxContains = (outer, inner) =>
+  outer.offset.every((start, i) => start <= inner.offset[i] && inner.offset[i] + inner.size[i] <= start + outer.size[i]);
+function boundingBox(a, b) {
+  const offset = a.offset.map((start, i) => Math.min(start, b.offset[i]));
+  return {
+    offset,
+    size: a.offset.map((start, i) => Math.max(start + a.size[i], b.offset[i] + b.size[i]) - offset[i]),
+  };
+}
+
+/** Reference log, by the rules of the document. Entries are { revision, offset, size }. */
+function referenceLogAdd(entries, revision, box, maximum) {
+  // A box that contains another replaces it, keeping the later revision.
+  let added = { revision, ...box };
+  let kept = entries.filter((entry) => !boxContains(added, entry));
+  const outer = kept.find((entry) => boxContains(entry, added));
+  if (outer) {
+    kept = kept.filter((entry) => entry !== outer);
+    added = { revision, offset: outer.offset, size: outer.size };
+  }
+  kept.push(added);
+
+  // One more than the log holds: the two oldest become their bounding box.
+  while (kept.length > Math.max(maximum, 1)) {
+    const [first, second, ...rest] = kept;
+    const merged = { revision: second.revision, ...boundingBox(first, second) };
+    for (const entry of rest) if (boxContains(merged, entry)) merged.revision = Math.max(merged.revision, entry.revision);
+    kept = rest.filter((entry) => !boxContains(merged, entry));
+    let place = 0;
+    while (place < kept.length && kept[place].revision < merged.revision) place++;
+    kept.splice(place, 0, merged);
+  }
+  return kept;
+}
+
+/** Reference answer to a proxy at `age`, by the node's rules 2 to 5. */
+function referenceAnswer(state, shape, age, maximumBoxes) {
+  if (age === BigInt(state.age)) return "nothing";
+  if (age > BigInt(state.age) || state.floor === null || age < BigInt(state.floor)) return "whole";
+
+  let boxes = state.log.filter((entry) => BigInt(entry.revision) > age).map(({ offset, size }) => ({ offset, size }));
+  if (boxes.length === 0) return "whole";
+  // Merged, nearest first: the pair whose bounding box is the smallest.
+  while (boxes.length > Math.max(maximumBoxes, 1)) {
+    let best = null;
+    for (let i = 0; i < boxes.length; i++)
+      for (let j = i + 1; j < boxes.length; j++) {
+        const volume = product(boundingBox(boxes[i], boxes[j]).size);
+        if (best === null || volume < best.volume) best = { i, j, volume };
+      }
+    const merged = boundingBox(boxes[best.i], boxes[best.j]);
+    boxes = boxes
+      .map((box, at) => (at === best.i ? merged : box))
+      .filter((box, at) => at !== best.j && (box === merged || !boxContains(merged, box)));
+  }
+  // A delta is never larger than the value it replaces.
+  const covered = boxes.reduce((sum, box) => sum + product(box.size), 0);
+  return covered * 2 > product(shape) ? "whole" : boxes;
+}
+
+const regionLogs = [];
+function addRegionLog(name, shape, maximumEntries, maximumBoxes, script) {
+  const reference = { age: 0, floor: null, log: [] };
+  let libLog = null;
+  let libAge = 0;
+  const libAnswer = (age) => {
+    if (age === BigInt(libAge)) return "nothing";
+    if (age > BigInt(libAge) || libLog === null) return "whole";
+    return libLog.since(Number(age), shape, maximumBoxes) ?? "whole";
+  };
+
+  const steps = script.map((step, at) => {
+    const revision = at + 1;
+    if (step === null) {
+      // A whole value ends the log.
+      reference.floor = null;
+      reference.log = [];
+      libLog = null;
+    } else {
+      const [offset, size] = step;
+      if (!referenceFits(shape, offset, size)) throw new Error(`regionLogs/${name}: step ${revision} is no region of the tensor.`);
+      // The floor of a new log is the age the property had before its first region.
+      if (reference.floor === null) reference.floor = reference.age;
+      reference.log = referenceLogAdd(reference.log, revision, { offset, size }, maximumEntries);
+      libLog ??= new RegionLog(libAge);
+      libLog.add(revision, offset, size, maximumEntries);
+    }
+    reference.age = revision;
+    libAge = revision;
+
+    const log = reference.log.map((entry) => ({ revision: String(entry.revision), offset: entry.offset, size: entry.size }));
+    const produced = (libLog?.entries ?? []).map((entry) => ({
+      revision: String(entry.revision),
+      offset: [...entry.offset],
+      size: [...entry.size],
+    }));
+    if (!same(produced, log) || (libLog?.floor ?? null) !== reference.floor)
+      throw new Error(`regionLogs/${name}: after step ${revision} the library holds ${JSON.stringify(produced)}, not ${JSON.stringify(log)}.`);
+    checked++;
+
+    const ages = [...Array.from({ length: revision + 2 }, (_, age) => BigInt(age)), NO_NODE_HAS_THIS_AGE];
+    const answers = ages.map((age) => {
+      const answer = referenceAnswer(reference, shape, age, maximumBoxes);
+      if (!same(libAnswer(age), answer))
+        throw new Error(
+          `regionLogs/${name}: after step ${revision} the library answers age ${age} with ${JSON.stringify(libAnswer(age))}, not ${JSON.stringify(answer)}.`,
+        );
+      checked++;
+      return { age: String(age), answer };
+    });
+
+    return {
+      op: step === null ? "whole" : "region",
+      revision: String(revision),
+      offset: step === null ? null : step[0],
+      size: step === null ? null : step[1],
+      floor: reference.floor === null ? null : String(reference.floor),
+      log,
+      answers,
+    };
+  });
+
+  regionLogs.push({ name, shape, maximumEntries, maximumBoxes, steps });
+}
+
+const rowBox = (row, count = 1, columns = 4) => [
+  [row, 0],
+  [count, columns],
+];
+addRegionLog("rows-one-after-another", [100, 4], 64, 16, [rowBox(0), rowBox(20, 2), rowBox(40)]);
+addRegionLog("log-starts-after-a-whole-value", [100, 4], 64, 16, [null, null, rowBox(3), rowBox(5)]);
+addRegionLog("whole-value-ends-the-log", [100, 4], 64, 16, [rowBox(3), rowBox(5), null, rowBox(7), null]);
+addRegionLog("no-box-inside-another", [3, 4], 64, 16, [
+  rowBox(0),
+  rowBox(2),
+  // The same row again: one box, at the later revision.
+  rowBox(0),
+  // A part of a box that is there: the box stays, and is newer.
+  [
+    [2, 1],
+    [1, 2],
+  ],
+  // A box that covers both replaces both.
+  rowBox(0, 3),
+]);
+// Rows 0 and 5 become rows 0 to 5; that box holds row 2, so it is the newest.
+addRegionLog("two-oldest-become-one", [100, 4], 3, 16, [rowBox(0), rowBox(5), rowBox(9), rowBox(2)]);
+addRegionLog("two-oldest-become-one-again", [100, 4], 2, 16, [rowBox(0), rowBox(50), rowBox(10), rowBox(90), rowBox(5)]);
+addRegionLog("log-of-one-box", [100, 4], 1, 16, [
+  rowBox(0),
+  rowBox(9),
+  [
+    [4, 1],
+    [1, 2],
+  ],
+  rowBox(30),
+]);
+// Rows 0 and 2 are the nearest pair; one box of rows 0 to 40 is still a delta.
+addRegionLog("answer-merges-the-nearest", [100, 4], 64, 2, [rowBox(0), rowBox(2), rowBox(40)]);
+addRegionLog("answer-of-one-box", [100, 4], 64, 1, [rowBox(0), rowBox(2), rowBox(40)]);
+// Of 80 rows the one box is more than half.
+addRegionLog("answer-above-half-is-the-whole-value", [80, 4], 64, 1, [rowBox(0), rowBox(2), rowBox(40)]);
+addRegionLog("exactly-half-is-a-delta", [4, 4], 64, 16, [rowBox(0), rowBox(1), rowBox(3)]);
+addRegionLog("columns-and-cells", [6, 6], 64, 2, [
+  [
+    [0, 0],
+    [6, 1],
+  ],
+  [
+    [2, 2],
+    [1, 1],
+  ],
+  [
+    [5, 5],
+    [1, 1],
+  ],
+  [
+    [2, 3],
+    [1, 1],
+  ],
+]);
+addRegionLog("rank1", [50], 4, 2, [
+  [[0], [2]],
+  [[10], [5]],
+  [[40], [1]],
+  [[12], [1]],
+  [[30], [3]],
+  [[45], [5]],
+]);
+addRegionLog("rank3", [4, 4, 4], 3, 2, [
+  [
+    [0, 0, 0],
+    [1, 1, 4],
+  ],
+  [
+    [3, 3, 0],
+    [1, 1, 4],
+  ],
+  [
+    [0, 1, 0],
+    [1, 1, 2],
+  ],
+  [
+    [1, 1, 1],
+    [1, 1, 1],
+  ],
+]);
+
+// ---- regionReads --------------------------------------------------------------
+//
+// docs/tensor-large.md, "GetPropertyRegion". `request` is the four arguments
+// as one list: ResourceId (UInt32), Index (UInt16), Offset and Size
+// (TypedList<UInt32> each; the second is written as a continuation of the
+// first, having its type). `reply` is the two arguments of the answer as one
+// list: Age (UInt64) and the region as a tensor. `whole` is the tensor the
+// property holds and `region` the elements of the answer, raw little-endian
+// elements in hex.
+
+const regionReads = [];
+function addRegionRead(name, { resourceId, index, age }, element, shape, offset, size) {
+  if (!referenceFits(shape, offset, size)) throw new Error(`regionReads/${name}: the region does not exist.`);
+  const width = ELEMENTS[element][1];
+  const wholeData = elements(element, distinct(element, product(shape)));
+  const positions = referencePositions(shape, offset, size);
+  const region = new Uint8Array(positions.length * width);
+  positions.forEach((position, at) => region.set(wholeData.subarray(position * width, (position + 1) * width), at * width));
+
+  const request = agree(
+    `regionReads/${name} (request)`,
+    tdu(
+      LIST,
+      concat(unsigned(BigInt(resourceId)), unsigned(BigInt(index)), referenceUInt32List(offset), referenceUInt32List(size, true)),
+    ),
+    Codec.compose([uint32(resourceId), u16(index), typedList(t.u32, offset), typedList(t.u32, size)]),
+  );
+  const reply = agree(
+    `regionReads/${name} (reply)`,
+    tdu(LIST, concat(unsigned(BigInt(age)), tensorValue(element, size, region))),
+    Codec.compose([u64(BigInt(age)), libTensor(element, shape, wholeData).copyRegion(offset, size)]),
+  );
+
+  const asked = Codec.parse(Uint8Array.from(bytesOf(request)));
+  const answered = Codec.parse(Uint8Array.from(bytesOf(reply)));
+  if (
+    asked.length !== 4 ||
+    Number(asked[0]) !== resourceId ||
+    Number(asked[1]) !== index ||
+    asked[2].length !== offset.length ||
+    asked[3].length !== size.length ||
+    asked[2].join() !== offset.join() ||
+    asked[3].join() !== size.join() ||
+    answered.length !== 2 ||
+    BigInt(answered[0]) !== BigInt(age) ||
+    !same(taggedValue(answered[1]), tensorV(element, size, region))
+  )
+    throw new Error(`regionReads/${name}: does not parse back.`);
+  checked++;
+
+  regionReads.push({
+    name,
+    resourceId,
+    index,
+    dtype: DTYPES[element],
+    shape,
+    whole: hex(wholeData),
+    offset,
+    size,
+    age: String(age),
+    request,
+    region: hex(region),
+    reply,
+  });
+}
+
+const readOf = (resourceId, index, age) => ({ resourceId, index, age });
+addRegionRead("float32-one-row", readOf(7, 2, 12), "Float32", [3, 3], [1, 0], [1, 3]);
+addRegionRead("float32-interior", readOf(7, 0, 1), "Float32", [4, 5], [1, 1], [2, 3]);
+addRegionRead("float32-whole", readOf(7, 0, 0), "Float32", [2, 3], [0, 0], [2, 3]);
+addRegionRead("float32-one-element", readOf(7, 1, 255), "Float32", [4, 5], [3, 4], [1, 1]);
+addRegionRead("float32-no-elements", readOf(7, 1, 256), "Float32", [4, 5], [1, 2], [0, 3]);
+addRegionRead("float64-rank3", readOf(70000, 300, 65536), "Float64", [3, 4, 5], [1, 1, 1], [1, 2, 3]);
+addRegionRead("uint8-far-rows", readOf(7, 0, 4294967296), "UInt8", [300, 2], [200, 0], [100, 2]);
+addRegionRead("int16-rank1", readOf(255, 255, 3), "Int16", [1000], [130], [200]);
+addRegionRead("uint8-rank8", readOf(7, 0, 3), "UInt8", [1, 2, 1, 2, 1, 2, 1, 2], [0, 1, 0, 0, 0, 1, 0, 0], [1, 1, 1, 2, 1, 1, 1, 2]);
+for (const element of ELEMENT_NAMES) {
+  const lower = element.toLowerCase();
+  addRegionRead(`${lower}-3x4-interior`, readOf(7, 0, 5), element, [3, 4], [1, 1], [2, 2]);
+  // A tensor of rank 0 has one region: itself. Two empty lists ask for it.
+  addRegionRead(`${lower}-rank0`, readOf(7, 0, 5), element, [], [], []);
+}
+
+// ---- regionWrites -------------------------------------------------------------
+//
+// docs/tensor-region-writes.md. `request` is the five arguments of
+// SetPropertyRegion as one list: ResourceId (UInt32), Index (UInt16), Base
+// (UInt64, or null for a write that depends on no revision), Offset
+// (TypedList<UInt32>) and the elements as a tensor. `base` is null or the
+// revision the write builds on; the write is applied because that is the `age`
+// the property has. `reply` is the one argument of the answer: the revision the
+// write was given. `whole` is the tensor before the write, `patch` the elements
+// that are written and `after` the tensor after it. `notification` is the
+// PropertyRegionModified every subscriber receives, the writer included: its
+// Base is `age`, whatever the request named.
+
+const regionWrites = [];
+function addRegionWrite(name, entry, element, shape, offset, size) {
+  const { resourceId, index, base, age, revision, generation, recordedAt } = entry;
+  if (!referenceFits(shape, offset, size)) throw new Error(`regionWrites/${name}: the region does not exist.`);
+  if (base !== null && base !== age) throw new Error(`regionWrites/${name}: a write that builds on another revision is refused.`);
+  if (BigInt(revision) <= BigInt(age)) throw new Error(`regionWrites/${name}: a write takes a later revision.`);
+  if (!isoTime(recordedAt)) throw new Error(`regionWrites/${name}: ${recordedAt} is not the form used here.`);
+
+  const width = ELEMENTS[element][1];
+  const wholeData = elements(element, distinct(element, product(shape)));
+  const positions = referencePositions(shape, offset, size);
+  const patch = elements(element, distinct(element, positions.length, 100));
+  const after = Uint8Array.from(wholeData);
+  positions.forEach((position, at) => after.set(patch.subarray(at * width, (at + 1) * width), position * width));
+
+  const request = agree(
+    `regionWrites/${name} (request)`,
+    tdu(
+      LIST,
+      concat(
+        unsigned(BigInt(resourceId)),
+        unsigned(BigInt(index)),
+        base === null ? [0x00] : unsigned(BigInt(base)),
+        referenceUInt32List(offset),
+        tensorValue(element, size, patch),
+      ),
+    ),
+    Codec.compose([
+      uint32(resourceId),
+      u16(index),
+      base === null ? null : u64(BigInt(base)),
+      typedList(t.u32, offset),
+      libTensor(element, size, patch),
+    ]),
+  );
+  const reply = agree(`regionWrites/${name} (reply)`, unsigned(BigInt(revision)), Codec.compose(u64(BigInt(revision))));
+
+  // The node applies what the request holds.
+  const asked = Codec.parse(Uint8Array.from(bytesOf(request)));
+  if (
+    asked.length !== 5 ||
+    Number(asked[0]) !== resourceId ||
+    Number(asked[1]) !== index ||
+    (base === null ? asked[2] !== null : BigInt(asked[2]) !== BigInt(base)) ||
+    asked[3].length !== offset.length ||
+    asked[3].join() !== offset.join() ||
+    !(asked[4] instanceof Tensor) ||
+    BigInt(Codec.parse(Uint8Array.from(bytesOf(reply)))) !== BigInt(revision)
+  )
+    throw new Error(`regionWrites/${name}: does not parse back.`);
+  const tensor = libTensor(element, shape, wholeData);
+  tensor.assignRegion(new TensorRegion(asked[3].map(Number), asked[4]));
+  agree(`regionWrites/${name} (after)`, after, tensor.toBytes());
+
+  const generationBytes = bytesOf(generation);
+  const referenceNotification = concat(
+    [0x22],
+    tdu(
+      LIST,
+      concat(
+        unsigned(BigInt(resourceId)),
+        tdu(RAW_DATA, generationBytes),
+        unsigned(BigInt(revision)),
+        referenceDate(recordedAt),
+        unsigned(BigInt(index)),
+        unsigned(BigInt(age)),
+        referenceUInt32List(offset),
+        tensorValue(element, size, patch),
+      ),
+    ),
+  );
+  const body = Codec.compose([
+    uint32(resourceId),
+    Uint8Array.from(generationBytes),
+    u64(BigInt(revision)),
+    new Date(recordedAt),
+    u16(index),
+    u64(BigInt(age)),
+    typedList(t.u32, offset),
+    asked[4],
+  ]);
+  const composed = new Uint8Array(1 + body.length);
+  composed[0] = 0x22;
+  composed.set(body, 1);
+  const notification = agree(`regionWrites/${name} (notification)`, referenceNotification, composed);
+
+  regionWrites.push({
+    name,
+    resourceId,
+    index,
+    dtype: DTYPES[element],
+    shape,
+    whole: hex(wholeData),
+    offset,
+    size,
+    patch: hex(patch),
+    base,
+    age,
+    generation,
+    revision,
+    recordedAt,
+    request,
+    reply,
+    after: hex(after),
+    notification,
+  });
+}
+
+const writeOf = (resourceId, index, base, age, revision, more = {}) => ({
+  resourceId,
+  index,
+  base: base === null ? null : String(base),
+  age: String(age),
+  revision: String(revision),
+  generation: GENERATION,
+  recordedAt: AT,
+  ...more,
+});
+addRegionWrite("float32-one-row", writeOf(7, 2, null, 12, 13), "Float32", [3, 3], [1, 0], [1, 3]);
+addRegionWrite("float32-one-row-on-a-base", writeOf(7, 2, 9, 9, 10), "Float32", [3, 3], [1, 0], [1, 3]);
+addRegionWrite("float32-first-modification", writeOf(7, 0, null, 0, 1), "Float32", [4, 5], [1, 1], [2, 3]);
+addRegionWrite("float32-on-base-zero", writeOf(7, 0, 0, 0, 1), "Float32", [4, 5], [1, 1], [2, 3]);
+addRegionWrite("float32-whole", writeOf(7, 0, 300, 300, 301), "Float32", [2, 3], [0, 0], [2, 3]);
+addRegionWrite("float32-no-elements", writeOf(7, 0, null, 4, 5), "Float32", [4, 5], [1, 2], [0, 3]);
+addRegionWrite(
+  "float64-rank3-wide-numbers",
+  writeOf(70000, 300, 4294967296, 4294967296, 4294967297),
+  "Float64",
+  [3, 4, 5],
+  [1, 1, 1],
+  [1, 2, 3],
+);
+addRegionWrite("revisions-apart", writeOf(7, 1, null, 3, 70000, { generation: OTHER_GENERATION }), "Int16", [1000], [130], [200]);
+for (const element of ELEMENT_NAMES) {
+  const lower = element.toLowerCase();
+  addRegionWrite(`${lower}-3x4-one-row`, writeOf(7, 0, 5, 5, 6), element, [3, 4], [2, 0], [1, 4]);
+  addRegionWrite(`${lower}-rank0`, writeOf(7, 0, null, 5, 6), element, [], [], []);
+}
+
+// ---- reattach -----------------------------------------------------------------
+//
+// docs/tensor-reattach.md, "Wire". An entry is a request or a reply (`kind`).
+//
+// request  `payload` is the arguments of ReattachResource as one list: the
+//          link (`link`) or the id (`resourceId`, UInt32) of the resource, the
+//          other being null; Generation; Revision (UInt64); and, when `ages`
+//          is not null, Ages: TypedMap<UInt16, UInt64> from the index of a
+//          property to the age of the proxy's copy, here as [index, age] pairs.
+// reply    `payload` is the arguments of the answer as one list: the eight of
+//          `heads`, position "reattach", and, when `regions` is not null,
+//          Regions: TypedMap<UInt16, dynamic> from the index of a property to
+//          the list [Age (UInt64), Date, Base (UInt64), Boxes]. Boxes is a list
+//          of [Offset, Value]: a TypedList<UInt32> and a tensor, as in a
+//          PropertyRegionModified.
+//
+// In a typed map the keys and the values are each one TDU that takes its type
+// from the map: the keys and UInt64 values in the group-varint form, values of
+// no fixed type as the TDUs of a list.
+
+const MAP_UINT16 = 0x06;
+const MAP_UINT64 = 0x0b;
+const MAP_DYNAMIC = 0x01;
+
+/** Group-varint of unsigned integers: `widthBits` of the header say how wide the values of a run are. */
+function groupUnsigned(values, widthBits) {
+  const widthOf = (value) => {
+    let width = 1;
+    while (value >> BigInt(8 * width) > 0n) width++;
+    return width;
+  };
+  const longest = 1 << (7 - widthBits);
+  const out = [];
+  for (let i = 0; i < values.length; ) {
+    if (values[i] <= 0x7fn) {
+      out.push(Number(values[i++]));
+      continue;
+    }
+    const width = widthOf(values[i]);
+    let count = 1;
+    while (i + count < values.length && values[i + count] > 0x7fn && widthOf(values[i + count]) === width) count++;
+    if (count >= longest) throw new Error("The reference encoder writes short runs only.");
+    out.push(0x80 | ((count - 1) << widthBits) | (width - 1));
+    for (let k = 0; k < count; k++) out.push(...littleEndian(values[i + k], width));
+    i += count;
+  }
+  return out;
+}
+
+const referenceIndexKeys = (indexes) => tdu(TYPE_OF_TARGET, groupUnsigned(indexes.map(BigInt), 1));
+
+const reattach = [];
+function addReattachRequest(name, request) {
+  const { link, resourceId, generation, revision, ages } = request;
+  if ((link === null) === (resourceId === null)) throw new Error(`reattach/${name}: a resource is named by its link or by its id.`);
+
+  const reference = tdu(
+    LIST,
+    concat(
+      link === null ? unsigned(BigInt(resourceId)) : tdu(STRING, [...Buffer.from(link, "utf8")]),
+      tdu(RAW_DATA, bytesOf(generation)),
+      unsigned(BigInt(revision)),
+      ages === null
+        ? []
+        : tdu(
+            TYPED,
+            concat(
+              [MAP_DESCRIPTOR, MAP_UINT16, MAP_UINT64],
+              referenceIndexKeys(ages.map(([index]) => index)),
+              tdu(
+                TYPE_OF_TARGET,
+                groupUnsigned(
+                  ages.map(([, age]) => BigInt(age)),
+                  3,
+                ),
+              ),
+            ),
+          ),
+    ),
+  );
+  const args = [link === null ? uint32(resourceId) : link, Uint8Array.from(bytesOf(generation)), u64(BigInt(revision))];
+  if (ages !== null) args.push(typedMap(t.u16, t.u64, new Map(ages.map(([index, age]) => [index, BigInt(age)]))));
+  const payload = agree(`reattach/${name}`, reference, Codec.compose(args));
+
+  const parsed = Codec.parse(Uint8Array.from(reference));
+  const read = {
+    link: typeof parsed[0] === "string" ? parsed[0] : null,
+    resourceId: typeof parsed[0] === "string" ? null : Number(parsed[0]),
+    generation: hex(parsed[1]),
+    revision: String(BigInt(parsed[2])),
+    ages: parsed.length > 3 ? [...parsed[3]].map(([index, age]) => [Number(index), String(BigInt(age))]) : null,
+  };
+  if (parsed.length !== (ages === null ? 3 : 4) || !same(read, request)) throw new Error(`reattach/${name}: does not parse back.`);
+  checked++;
+
+  reattach.push({ name, kind: "request", ...request, payload });
+}
+
+async function addReattachReply(name, reply) {
+  const { regions, ...head } = reply;
+  for (const region of regions ?? [])
+    if (BigInt(region.base) >= BigInt(region.age) || !isoTime(region.recordedAt) || region.boxes.length === 0)
+      throw new Error(`reattach/${name}: a delta has boxes and builds on an earlier age.`);
+
+  const referenceBox = (box) =>
+    tdu(LIST, concat(referenceUInt32List(box.offset), tensorValue(ELEMENT_OF_DTYPE[box.dtype], box.shape, bytesOf(box.data))));
+  const reference = tdu(
+    LIST,
+    concat(
+      referenceReattachHead(head),
+      regions === null
+        ? []
+        : tdu(
+            TYPED,
+            concat(
+              [MAP_DESCRIPTOR, MAP_UINT16, MAP_DYNAMIC],
+              referenceIndexKeys(regions.map((region) => region.index)),
+              tdu(
+                TYPE_OF_TARGET,
+                concat(
+                  ...regions.map((region) =>
+                    tdu(
+                      LIST,
+                      concat(
+                        unsigned(BigInt(region.age)),
+                        referenceDate(region.recordedAt),
+                        unsigned(BigInt(region.base)),
+                        tdu(LIST, concat(...region.boxes.map(referenceBox))),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+    ),
+  );
+
+  const args = libReattachHead(head);
+  if (regions !== null)
+    args.push(
+      typedMap(
+        t.u16,
+        t.dynamic,
+        new Map(
+          regions.map((region) => [
+            region.index,
+            [
+              u64(BigInt(region.age)),
+              new Date(region.recordedAt),
+              u64(BigInt(region.base)),
+              region.boxes.map((box) => [typedList(t.u32, box.offset), tensorOfV(box)]),
+            ],
+          ]),
+        ),
+      ),
+    );
+  const payload = agree(`reattach/${name}`, reference, Codec.compose(args));
+
+  const parsed = Codec.parse(Uint8Array.from(reference));
+  const read = {
+    ...(await readReattachHead(parsed)),
+    regions:
+      parsed.length > 8
+        ? [...parsed[8]].map(([index, delta]) => ({
+            index: Number(index),
+            age: String(BigInt(delta[0])),
+            recordedAt: delta[1].toISOString(),
+            base: String(BigInt(delta[2])),
+            boxes: delta[3].map(([offset, value]) => ({ offset: offset.map(Number), ...taggedValue(value).tensor })),
+          }))
+        : null,
+  };
+  if (parsed.length !== (regions === null ? 8 : 9) || !same(read, reply)) throw new Error(`reattach/${name}: does not parse back.`);
+  checked++;
+
+  reattach.push({ name, kind: "reply", ...reply, payload });
+}
+
+const reattachRequest = (target, revision, ages, more = {}) => ({
+  link: typeof target === "string" ? target : null,
+  resourceId: typeof target === "string" ? null : target,
+  generation: GENERATION,
+  revision: String(revision),
+  ages: ages === null ? null : ages.map(([index, age]) => [index, String(age)]),
+  ...more,
+});
+addReattachRequest("request-without-ages", reattachRequest("sys/large", 12, null));
+addReattachRequest("request-by-id-without-ages", reattachRequest(7, 12, null));
+addReattachRequest("request-one-tensor", reattachRequest("sys/large", 12, [[0, 9]]));
+// A copy the proxy does not trust is named with the largest UInt64.
+addReattachRequest(
+  "request-an-untrusted-copy",
+  reattachRequest("sys/large", 12, [
+    [0, 5],
+    [3, NO_NODE_HAS_THIS_AGE],
+  ]),
+);
+addReattachRequest(
+  "request-every-property",
+  reattachRequest("sys/large", 300, [
+    [0, 0],
+    [1, 127],
+    [2, 128],
+    [3, 300],
+    [4, 70000],
+    [5, 4294967296],
+  ]),
+);
+addReattachRequest("request-by-id", reattachRequest(70000, 65536, [[2, 65535]]));
+addReattachRequest(
+  "request-far-indexes",
+  reattachRequest("sys/large", 12, [
+    [127, 1],
+    [128, 2],
+    [300, 3],
+    [65535, 4],
+  ]),
+);
+addReattachRequest("request-a-proxy-that-held-nothing", reattachRequest("sys/large", 0, [[0, 0]], { generation: OTHER_GENERATION }));
+
+const boxOf = (element, offset, shape, seed = 0) => ({
+  offset,
+  dtype: DTYPES[element],
+  shape,
+  data: hex(filled(element, shape, seed)),
+});
+const deltaOf = (index, age, base, boxes) => ({ index, age: String(age), recordedAt: AT, base: String(base), boxes });
+// The reply esiur-dotnet composes for one row of a tensor; its Regions are typed in below.
+await addReattachReply(
+  "reply-one-box",
+  reattachReply(13, false, [], {
+    regions: [
+      {
+        index: 2,
+        age: "13",
+        recordedAt: "2026-01-02T03:04:05.000Z",
+        base: "9",
+        boxes: [{ offset: [1, 0], dtype: "float32", shape: [1, 3], data: hex(elements("Float32", [7, 8, 9])) }],
+      },
+    ],
+  }),
+);
+await addReattachReply(
+  "reply-two-boxes",
+  reattachReply(15, false, [], {
+    regions: [deltaOf(0, 15, 12, [boxOf("Float32", [30, 0], [1, 4]), boxOf("Float32", [50, 0], [2, 4], 10)])],
+  }),
+);
+await addReattachReply(
+  "reply-boxes-and-whole-values",
+  reattachReply(300, false, [indexedState(1, 300, sixFloatsV), indexedState(4, 298, textV("layer"))], {
+    regions: [
+      deltaOf(0, 299, 255, [boxOf("Float64", [1, 1, 1], [1, 2, 3])]),
+      deltaOf(3, 297, 0, [boxOf("UInt8", [200, 0], [2, 2]), boxOf("UInt8", [0, 1], [1, 1], 5), boxOf("UInt8", [299, 0], [1, 2], 9)]),
+    ],
+  }),
+);
+await addReattachReply(
+  "reply-boxes-and-a-head",
+  reattachReply(70000, false, [indexedState(0, 70000, headV("Float32", [64, 256]))], {
+    regions: [deltaOf(2, 65536, 65535, [boxOf("Int16", [130], [3])])],
+    resourceId: 70000,
+  }),
+);
+// One box that is a tensor of rank 0, and one that is the whole of a small tensor.
+await addReattachReply(
+  "reply-rank0-and-whole",
+  reattachReply(9, false, [], {
+    regions: [deltaOf(5, 9, 8, [boxOf("Float64", [], [])]), deltaOf(6, 7, 6, [boxOf("Float32", [0, 0], [2, 3])])],
+  }),
+);
+await addReattachReply("reply-without-regions", reattachReply(12, false, [indexedState(1, 12, sixFloatsV)], { regions: null }));
+await addReattachReply(
+  "reply-reset-has-no-regions",
+  reattachReply(2, true, [indexedState(0, 2, sixFloatsV)], { regions: null, generation: OTHER_GENERATION }),
+);
+
 // ---- write --------------------------------------------------------------------
 
 // The two examples of docs/tensor-type.md, typed in from the document.
@@ -2568,6 +3920,36 @@ const REGION_PACKET =
 if (notifications[0].packet !== WHOLE_PACKET) throw new Error("The packet of a whole tensor changed.");
 if (notifications[1].packet !== REGION_PACKET) throw new Error("The packet of a region changed.");
 
+
+// What esiur-dotnet composes for the same values, typed in from its output.
+const named = (section, name) => {
+  const entry = section.find((candidate) => candidate.name === name);
+  if (!entry) throw new Error(`There is no vector named ${name}.`);
+  return entry;
+};
+const DOTNET_ROW = "8817490a0201000000030000000000e0400000004100001041"; // one row: 7 8 9
+const DOTNET = [
+  [named(heads, "float32-2x3").hex, "880b490a020200000003000000"],
+  [named(heads, "int16-4").hex, "880749070104000000"],
+  [named(heads, "float64-1000x768").hex, "880b490d02e803000000030000"],
+  [named(heads, "uint8-70000x3x2").hex, "880f490303701101000300000002000000"],
+  [named(regionReads, "float32-one-row").request, "4a0e08070802880448080100c8020103"],
+  [named(regionWrites, "float32-one-row").request.slice(0, 52), "4a2408070802008804480801008817490a020100000003000000"],
+  [named(regionWrites, "float32-one-row").reply, "080d"],
+  [
+    named(regionWrites, "float32-one-row-on-a-base").request.slice(0, 54),
+    "4a250807080208098804480801008817490a020100000003000000",
+  ],
+  [named(reattach, "request-an-untrusted-copy").payload.slice(-42), "881351060bc9020003c90a0587ffffffffffffffff"],
+  [
+    named(reattach, "reply-one-box").payload.slice(-120),
+    "883a510601c90102c9324a30080d238000b796ab49de0808094a214a1f880448080100" + DOTNET_ROW,
+  ],
+];
+DOTNET.forEach(([produced, expected], at) => {
+  if (produced !== expected) throw new Error(`Vector ${at} is not what esiur-dotnet composes: ${produced}, not ${expected}.`);
+});
+
 const sections = {
   descriptors,
   tensors,
@@ -2585,6 +3967,13 @@ const sections = {
   journalReplies,
   journalScripts,
   journalRejects,
+  heads,
+  headRejects,
+  chunkPlans,
+  regionLogs,
+  regionReads,
+  regionWrites,
+  reattach,
 };
 for (const [section, entries] of Object.entries(sections))
   if (new Set(entries.map((entry) => entry.name)).size !== entries.length)

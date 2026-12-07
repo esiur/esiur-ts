@@ -21,6 +21,7 @@ const RATE_CONTROL_POLICIES = Symbol.for("esiur.ratePolicies");
 const RESOURCE_MANAGER_TYPES = Symbol.for("esiur.resourceManagerTypes");
 const AUTO_DELIVERED_EVENTS = Symbol.for("esiur.autoDeliveredEvents");
 const HISTORICAL_MEMBERS = Symbol.for("esiur.historicalMembers");
+const REGION_WRITABLE_MEMBERS = Symbol.for("esiur.regionWritableMembers");
 const REMOTE = Symbol.for("esiur.remote");
 
 interface PendingMember {
@@ -188,6 +189,31 @@ export function Historical() {
 }
 
 /**
+ * Lets a client change a part of an exported tensor property by sending that part
+ * (docs/tensor-region-writes.md; port of C#'s `[RegionWritable]`). A region write goes around
+ * the setter, so it is off unless the resource turns it on:
+ *
+ * ```ts
+ * @Export(t.tensor(t.f32, [null, 768])) @RegionWritable() accessor weights: Tensor | null = null;
+ * ```
+ *
+ * A resource that wants a say implements `onRegionWriting(name, region, sender)`
+ * ({@link IRegionWriteHandler}). Whether a property is region writable is local to the node:
+ * it is not in the type definition, and a client finds out by the refusal.
+ */
+export function RegionWritable() {
+  return function (_value: unknown, context: ClassMemberDecoratorContext): void {
+    if (context.kind !== "accessor")
+      throw new Error(
+        `@RegionWritable cannot be applied to a ${context.kind} ('${String(context.name)}').`,
+      );
+    ownArray<string>(context.metadata as MetaBag, REGION_WRITABLE_MEMBERS).push(
+      String(context.name),
+    );
+  };
+}
+
+/**
  * Associates a registered manager implementation with a resource type (port
  * of C#'s `[PermissionsManager<T>]`/`[RateControlManager<T>]`/
  * `[AuditingManager<T>]`). The manager type itself must be registered with
@@ -237,6 +263,9 @@ export function getTypeDef(ctor: Function): TypeDef {
   const ratePolicies = meta[RATE_CONTROL_POLICIES] as Map<string, string> | undefined;
   const autoDeliveredEvents = new Set((meta[AUTO_DELIVERED_EVENTS] as string[] | undefined) ?? []);
   const historicalMembers = new Set((meta[HISTORICAL_MEMBERS] as string[] | undefined) ?? []);
+  const regionWritableMembers = new Set(
+    (meta[REGION_WRITABLE_MEMBERS] as string[] | undefined) ?? [],
+  );
   let propertyIndex = 0;
   let functionIndex = 0;
   let eventIndex = 0;
@@ -252,6 +281,7 @@ export function getTypeDef(ctor: Function): TypeDef {
         historicalMembers.has(m.name),
       );
       t.ratePolicyName = ratePolicies?.get(m.name);
+      t.regionWritable = regionWritableMembers.has(m.name);
       return t;
     }
     if (m.kind === MemberType.Function) {

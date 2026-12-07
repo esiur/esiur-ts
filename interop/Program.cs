@@ -17,6 +17,10 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
 {
     var uri = new Uri(clientEndpoint);
     var clientWarehouse = new Warehouse();
+    // interop/tensor-large.test.ts: a client that cannot take the node's tensor in one value.
+    var largeTensors = Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "large";
+    if (largeTensors)
+        clientWarehouse.Configuration.Parser.MaximumAllocationSize = LargeTensorClient.AllocationLimit;
     var context = new EpConnectionContext
     {
         AutoReconnect = false,
@@ -26,6 +30,14 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
     var connection = await clientWarehouse.Get<EpConnection>($"ep://{uri.Authority}", context);
     if (connection is null)
         throw new InvalidOperationException("The dotnet client could not connect to esiur-ts.");
+
+    if (largeTensors)
+    {
+        await LargeTensorClient.RunAsync(connection);
+        connection.Destroy();
+        await clientWarehouse.Close();
+        return;
+    }
 
     Console.WriteLine("ESIUR-DOTNET-CLIENT-QUERYING sys/parent");
     var children = await connection.Query("sys/parent");
@@ -100,6 +112,12 @@ await wh.Put("sys/server", server);
 await wh.Put("sys/hello", new Hello());
 await wh.Put("sys/hello/kid", new Hello());
 await wh.Put("sys/tensor", new TensorProbe());
+// A tensor above the limits of the client of interop/tensor-large.test.ts, which also writes
+// regions of it: a region write needs the permission to set the property.
+var large = await wh.Put("sys/large", new LargeTensorProbe());
+var allowPropertySet = new AllowPropertySetPermissions();
+wh.RegisterManager(allowPropertySet);
+large.Instance.Managers.Add(allowPropertySet);
 // A second store, which keeps four journal entries of a resource: interop/tensor-journal.test.ts
 // reads the state of a tensor before and after the oldest of them.
 await wh.Put("hist", new MemoryStore(new ResourceJournalBuffer(4)));

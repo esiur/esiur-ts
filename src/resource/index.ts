@@ -5,6 +5,8 @@ export * from "./template.js";
 export * from "./decorators.js";
 export * from "./IResource.js";
 export * from "./Instance.js";
+export * from "./RegionLog.js";
+export * from "./IDynamicResource.js";
 export * from "./Resource.js";
 export * from "./typedef.js";
 export * from "./records.js";

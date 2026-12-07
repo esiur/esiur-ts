@@ -750,6 +750,16 @@ export class Tensor {
     return new Tensor(identifier, [values.length], writer.data);
   }
 
+  /** A tensor of `shape` whose elements are all zero. */
+  static zeros(element: TruIdentifier | Tru, shape: readonly number[]): Tensor {
+    const identifier = identifierOf(element);
+    if (tensorElementSize(identifier) === 0)
+      throw new RangeError(`${TruIdentifier[identifier] ?? identifier} is not a tensor element type.`);
+    let length = 1;
+    for (const size of shape) length *= size;
+    return new Tensor(identifier, shape, new (dataConstructor(identifier))(new ArrayBuffer(length * tensorElementSize(identifier))));
+  }
+
   /**
    * Build a tensor from wire bytes. The bytes are copied into a fresh buffer,
    * so the typed array is aligned and does not keep the source alive.

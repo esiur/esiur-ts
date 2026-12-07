@@ -96,6 +96,12 @@ export class PropertyTemplate extends MetadataMemberTemplate {
   orderingControl: OrderingControl = OrderingControl.Strict;
   historyControl = 0;
   defaultValue?: unknown;
+  /**
+   * Whether a client may change a part of this property's tensor with a region write
+   * (docs/tensor-region-writes.md). It is local to the node and not part of the definition a
+   * peer receives.
+   */
+  regionWritable = false;
   constructor(
     public name: string,
     public index: number,

@@ -9,6 +9,7 @@ import { IndexedStructure } from "./IndexedStructure.js";
 import { toIndexedMap } from "./IndexedStructureCodec.js";
 import type { Tru } from "./Tru.js";
 import type { Tensor } from "./Tensor.js";
+import type { TensorHead } from "./TensorHead.js";
 
 /**
  * Primitive value composers (port of the primitive parts of C#
@@ -157,6 +158,13 @@ export function tensorComposer(value: Tensor, connection: unknown = null): Tdu {
   const elements = value.toBytes();
   ensureRemoteAllocation(connection, elements.length, "tensor");
   return new Tdu(TduIdentifier.Typed, elements, elements.length, value.descriptor, connection);
+}
+
+/**
+ * Compose a tensor head: the tensor's descriptor and no elements (docs/tensor-large.md).
+ */
+export function tensorHeadComposer(value: TensorHead, connection: unknown = null): Tdu {
+  return new Tdu(TduIdentifier.Typed, new Uint8Array(0), 0, value.descriptor, connection);
 }
 
 /** Compose an {@link IndexedStructure} as a sparse `TypedMap<u8, dynamic>` (`Typed`, 0x80). */

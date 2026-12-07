@@ -2,6 +2,7 @@ import { composeInternal } from "../data/Codec.js";
 import { Tdu } from "../data/Tdu.js";
 import { TduIdentifier } from "../data/TduIdentifier.js";
 import { Tensor } from "../data/Tensor.js";
+import { TensorHead } from "../data/TensorHead.js";
 import { t, typedList } from "../data/descriptors.js";
 import { u16, u32, u64 } from "../data/widths.js";
 import { EpPacketNotification } from "../net/packets/EpPacketNotification.js";
@@ -17,20 +18,27 @@ import type { ResourceCursor } from "../resource/ResourceCursor.js";
  * straight into a buffer of its final size, and every connection queues that
  * same buffer. The buffer is never changed after it is composed.
  *
+ * A peer whose limits the elements pass is sent the same notification with a head in place of
+ * the elements (docs/tensor-large.md, "Node: head or inline"). That packet has the same bytes
+ * on every connection too, so a modification has at most two shared packets, each composed on
+ * first use.
+ *
  * @internal
  */
 export class SharedPropertyPacket {
   private packet?: Uint8Array;
+  private headPacket?: Uint8Array;
 
   /**
-   * @param tensor the whole value, or the elements of the region
+   * @param tensor the whole value, or the elements of the region; a head when this node holds
+   *   no elements itself, as a relay of an unloaded tensor does
    * @param offset where the region starts; `undefined` for a whole value
    * @param baseAge the age the property had before a region update; not sent with a whole value
    */
   constructor(
     private readonly resourceId: number,
     private readonly index: number,
-    private readonly tensor: Tensor,
+    private readonly tensor: Tensor | TensorHead,
     private readonly offset: readonly number[] | undefined,
     private readonly cursor: ResourceCursor,
     private readonly recordedAt: Date,
@@ -43,9 +51,76 @@ export class SharedPropertyPacket {
     return this.offset !== undefined;
   }
 
+  /** Whether there are no elements to send: this node holds a head itself. */
+  get headOnly(): boolean {
+    return this.tensor instanceof TensorHead;
+  }
+
   /** Bytes the receiver allocates for the elements. */
   get elementBytes(): number {
-    return this.tensor.data.byteLength;
+    return this.tensor instanceof TensorHead ? this.tensor.byteLength : this.tensor.data.byteLength;
+  }
+
+  /**
+   * Whether a connection receives the head and not the elements: this node holds no elements,
+   * or the elements pass the node's inline limit or what the peer advertised
+   * (docs/tensor-large.md, "Node: head or inline"). Zero means no limit.
+   *
+   * @param inlineLimit the node's own bound on a tensor sent with its elements
+   * @param allocationLimit what the peer accepts in one value
+   * @param packetLimit what the peer accepts in one packet
+   */
+  needsHead(inlineLimit: number, allocationLimit: number, packetLimit: number): boolean {
+    if (this.tensor instanceof TensorHead) return true;
+
+    const bytes = this.tensor.data.byteLength;
+    // A tensor without elements has no head, and always fits.
+    if (bytes === 0) return false;
+    if (inlineLimit > 0 && bytes > inlineLimit) return true;
+    if (bytes > 0x7fffffff - 4096) return true;
+    if (allocationLimit > 0 && bytes > allocationLimit) return true;
+    if (packetLimit > 0 && bytes + 4096 > packetLimit) return this.get().length - 1 > packetLimit;
+    return false;
+  }
+
+  /**
+   * The same notification with a head in place of the elements, for a peer whose limits the
+   * elements pass. Composed on first use; the same on every connection.
+   */
+  getHead(): Uint8Array {
+    if (this.headPacket) return this.headPacket;
+
+    const head = this.tensor instanceof TensorHead ? this.tensor : TensorHead.of(this.tensor);
+    const parts = SharedPropertyPacket.head(
+      this.resourceId,
+      this.cursor,
+      this.recordedAt,
+      this.index,
+      this.offset,
+      this.baseAge,
+    ).map((argument) => composeInternal(argument, this.warehouse, null).composed);
+    parts.push(head.compose());
+
+    let listLength = 0;
+    for (const part of parts) listLength += part.length;
+    const listHeader = Tdu.header(TduIdentifier.List, listLength);
+
+    const packet = new Uint8Array(1 + listHeader.length + listLength);
+    let position = 0;
+    packet[position++] =
+      0x20 |
+      ((this.offset !== undefined
+        ? EpPacketNotification.PropertyRegionModified
+        : EpPacketNotification.PropertyModified) &
+        0x1f);
+    packet.set(listHeader, position);
+    position += listHeader.length;
+    for (const part of parts) {
+      packet.set(part, position);
+      position += part.length;
+    }
+
+    return (this.headPacket = packet);
   }
 
   /** Arguments of the notification: what a peer counts against its limit on the items of a list. */
@@ -64,6 +139,8 @@ export class SharedPropertyPacket {
    * even when the tensor is changed in place afterwards.
    */
   get(): Uint8Array {
+    const tensor = this.tensor;
+    if (tensor instanceof TensorHead) return this.getHead();
     return (this.packet ??= SharedPropertyPacket.compose(
       this.offset !== undefined
         ? EpPacketNotification.PropertyRegionModified
@@ -76,7 +153,7 @@ export class SharedPropertyPacket {
         this.offset,
         this.baseAge,
       ),
-      this.tensor,
+      tensor,
       this.warehouse,
     ).packet);
   }
@@ -180,7 +257,19 @@ export function sharedModification(
   let wire: unknown;
   let shared: SharedPropertyPacket | null = null;
 
-  if (instance && info.region) {
+  if (instance && info.head) {
+    // A relay passes on what it received without elements.
+    shared = new SharedPropertyPacket(
+      instance.id,
+      info.property.index,
+      info.head,
+      info.regionOffset,
+      info.cursor,
+      info.recordedAt,
+      info.baseAge,
+      instance.warehouse,
+    );
+  } else if (instance && info.region && !info.regions) {
     shared = new SharedPropertyPacket(
       instance.id,
       info.property.index,
@@ -193,7 +282,7 @@ export function sharedModification(
     );
   } else {
     wire = wireValue();
-    if (instance && wire instanceof Tensor)
+    if (instance && (wire instanceof Tensor || wire instanceof TensorHead))
       shared = new SharedPropertyPacket(
         instance.id,
         info.property.index,

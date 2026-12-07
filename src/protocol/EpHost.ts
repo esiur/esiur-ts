@@ -12,6 +12,12 @@ export interface EpHostOptions {
   authenticationProvider?: IAuthenticationProvider;
   /** Maximum authentication-handshake duration in milliseconds. Default 30 seconds. */
   authenticationTimeoutMs?: number;
+  /**
+   * A tensor of more bytes than this is sent to every peer as a head, without its elements,
+   * whatever the peer allows (docs/tensor-large.md). 0, the default, leaves the decision to
+   * the limits each peer advertises.
+   */
+  inlineTensorLimit?: number;
 }
 
 /**
@@ -27,6 +33,8 @@ export class EpHost {
 
   private readonly allowUnauthorized: boolean;
   private readonly authenticationTimeoutMs: number;
+  /** See {@link EpHostOptions.inlineTensorLimit}. Applies to the connections accepted from now on. */
+  inlineTensorLimit: number;
   private readonly connectionAddresses = new Map<EpConnection, string | null>();
   private readonly connectionCountsByAddress = new Map<string, number>();
   private readonly attemptWindowsByAddress = new Map<string, { startedAt: number; count: number }>();
@@ -39,6 +47,7 @@ export class EpHost {
     this.authenticationTimeoutMs = options.authenticationTimeoutMs ?? 30_000;
     if (!Number.isFinite(this.authenticationTimeoutMs) || this.authenticationTimeoutMs < 0)
       throw new RangeError("authenticationTimeoutMs must be a non-negative finite number.");
+    this.inlineTensorLimit = options.inlineTensorLimit ?? 0;
     if (options.authenticationProvider)
       options.warehouse.registerAuthenticationProvider(options.authenticationProvider);
   }
@@ -105,6 +114,7 @@ export class EpHost {
     connection.warehouse = this.warehouse;
     connection.allowUnauthorized = this.allowUnauthorized;
     connection.authenticationTimeoutMs = this.authenticationTimeoutMs;
+    connection.inlineTensorLimit = this.inlineTensorLimit;
     connection.startResponderHandshake(); // wait for the peer's Initialize
     connection.assign(socket);
     this.connections.add(connection);

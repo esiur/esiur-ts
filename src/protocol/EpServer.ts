@@ -32,6 +32,12 @@ export interface EpServerOptions {
   maximumHeaderCount?: number;
   /** Maximum authentication-handshake duration in milliseconds. Default 30 seconds. */
   authenticationTimeoutMs?: number;
+  /**
+   * A tensor of more bytes than this is sent to every peer as a head, without its elements,
+   * whatever the peer allows (docs/tensor-large.md). 0, the default, leaves the decision to
+   * the limits each peer advertises.
+   */
+  inlineTensorLimit?: number;
 }
 
 /**
@@ -74,6 +80,7 @@ export class EpServer {
       allowUnauthorized: options.allowUnauthorized,
       authenticationProvider: options.authenticationProvider,
       authenticationTimeoutMs: options.authenticationTimeoutMs,
+      inlineTensorLimit: options.inlineTensorLimit,
     });
     const server = new EpServer(options.warehouse, host);
 

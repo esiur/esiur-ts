@@ -8,6 +8,7 @@ import { Uuid } from "./Uuid.js";
 import { merge } from "./DC.js";
 import { Tru, TruComposite, canUseTypeOfTarget, type RemoteTypeDefResolver } from "./Tru.js";
 import { Tensor } from "./Tensor.js";
+import { TensorHead } from "./TensorHead.js";
 import { castContained, isCastDeclaration } from "./TensorCast.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import {
@@ -97,6 +98,7 @@ export function composeInternal(
   if (value instanceof Decimal128) return S.decimal128Composer(value);
   if (value instanceof Uint8Array) return S.rawDataComposer(value, connection);
   if (value instanceof Tensor) return S.tensorComposer(value, connection);
+  if (value instanceof TensorHead) return S.tensorHeadComposer(value, connection);
   if (value instanceof TypedList) return typedListComposer(value, warehouse, connection);
   if (value instanceof TypedMap) return typedMapComposer(value, warehouse, connection);
   if (value instanceof TypedTuple) return tupleComposer(value, warehouse, connection);
@@ -614,4 +616,64 @@ export async function parseAsync(
     value: await parseAsyncTdu(tdu, warehouse, remoteResolver, requestSequence),
     length: tdu.totalLength,
   };
+}
+
+/**
+ * Decode the value of a property where it is the state of that property: in an attach or a
+ * reattach reply. That is one of the positions where a tensor may arrive without its elements
+ * (docs/tensor-large.md, "Head"), so it is read as a {@link TensorHead} there and nowhere
+ * inside it. Anything else is decoded as {@link parseAsync} decodes it.
+ *
+ * @internal
+ */
+export async function parseStateAsync(
+  data: Uint8Array,
+  offset: number,
+  warehouse: unknown,
+  remoteResolver: RemoteTypeDefResolver | undefined,
+  requestSequence: readonly bigint[] | null,
+): Promise<{ value: unknown; length: number }> {
+  const tdu = await ParsedTdu.parseAsync(
+    data,
+    offset,
+    data.length,
+    warehouse,
+    remoteResolver,
+    requestSequence,
+  );
+  if (tdu.tduClass === TduClass.Invalid) throw new Error("DataType can't be parsed.");
+  const head = TensorHead.tryRead(tdu);
+  return {
+    value: head ?? (await parseAsyncTdu(tdu, warehouse, remoteResolver, requestSequence)),
+    length: tdu.totalLength,
+  };
+}
+
+/**
+ * Decode the arguments of a property notification: a list whose item `stateIndex` is the value
+ * of the property, which may be a {@link TensorHead} (docs/tensor-large.md, "Head"). No other
+ * item may be one, and nothing inside the value.
+ *
+ * @internal
+ */
+export async function parseNotificationAsync(
+  data: Uint8Array,
+  offset: number,
+  stateIndex: number,
+  warehouse: unknown,
+  remoteResolver: RemoteTypeDefResolver | undefined,
+  requestSequence: readonly bigint[] | null,
+): Promise<unknown> {
+  const tdu = await ParsedTdu.parseAsync(
+    data,
+    offset,
+    data.length,
+    warehouse,
+    remoteResolver,
+    requestSequence,
+  );
+  if (tdu.tduClass === TduClass.Invalid) throw new Error("DataType can't be parsed.");
+  if (tdu.identifier !== TduIdentifier.List)
+    return parseAsyncTdu(tdu, warehouse, remoteResolver, requestSequence);
+  return D.stateListParserAsync(tdu, stateIndex, warehouse, remoteResolver, requestSequence);
 }

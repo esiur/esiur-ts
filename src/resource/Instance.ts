@@ -15,8 +15,14 @@ import {
   type ResourceJournalQuery,
 } from "./ResourceJournal.js";
 import type { Uuid } from "../data/Uuid.js";
+import { AsyncException } from "../core/AsyncException.js";
+import { ErrorType } from "../core/ErrorType.js";
+import { ExceptionCode } from "../core/ExceptionCode.js";
 import { Tensor } from "../data/Tensor.js";
+import type { TensorHead } from "../data/TensorHead.js";
 import { TensorRegion, describeMissingRegion, regionFits } from "../data/TensorRegion.js";
+import { TruIdentifier } from "../data/TruIdentifier.js";
+import { RegionLog } from "./RegionLog.js";
 
 /** Payload for {@link Instance.propertyModified}. */
 export interface PropertyModificationInfo {
@@ -34,12 +40,74 @@ export interface PropertyModificationInfo {
    */
   region?: TensorRegion;
   /**
+   * The boxes a reattach wrote into the tensor at once (docs/tensor-reattach.md), for a
+   * consumer that redraws only what changed; absent otherwise. `region` is the single box
+   * when there is exactly one.
+   */
+  regions?: readonly TensorRegion[];
+  /** Where the region is, also when its elements were not sent; absent for a whole value. */
+  regionOffset?: readonly number[];
+  /**
+   * Set on a proxy when the node sent the tensor, or the region, without its elements
+   * (docs/tensor-large.md): the shape of what changed. The elements are read with
+   * `getRegion` or `loadTensor`.
+   */
+  head?: TensorHead;
+  /**
    * For a region update, the age the property had immediately before it: the
    * revision the region builds on, 0 when the property was never modified. A
    * receiver whose copy is at another revision has missed something and asks
    * for the whole value. 0 for a whole-value modification.
    */
   baseAge: number;
+}
+
+/** What {@link Instance.applyRemotePropertyModification} is told beyond the value. */
+export interface RemoteModificationDetail {
+  /** The region that was applied, with its elements. */
+  region?: TensorRegion;
+  /** The boxes of a reattach delta, applied together. */
+  regions?: readonly TensorRegion[];
+  /** Where a region is whose elements the node did not send; `head` is its size. */
+  regionOffset?: readonly number[];
+  /** The tensor, or the region, the node sent without its elements. */
+  head?: TensorHead;
+  /** The proxy does not hold the tensor at this revision: `value` is not the state. */
+  unloaded?: boolean;
+}
+
+/** One property of the answer to a reattach, sent whole. */
+export interface PropertyState {
+  index: number;
+  age: number;
+  date: Date | undefined;
+  value: unknown;
+}
+
+/** The boxes of one property of the answer to a reattach (docs/tensor-reattach.md, "Reply"). */
+export interface RegionDelta {
+  /** The age the property has. */
+  age: number;
+  date: Date | undefined;
+  /** The age the delta builds on: the one the proxy named. */
+  base: bigint;
+  boxes: TensorRegion[];
+}
+
+/**
+ * Implemented by a resource that wants a say in the region writes of its clients
+ * (docs/tensor-region-writes.md, "What a property has to say"; port of C#
+ * `IRegionWriteHandler`). The method is optional on any resource.
+ */
+export interface IRegionWriteHandler {
+  /**
+   * Runs before the elements are written; an exception refuses the write and nothing has
+   * changed. It sees the tensor as it is before the write and must not keep the region.
+   *
+   * @param name the property
+   * @param sender the connection of the writer
+   */
+  onRegionWriting(name: string, region: TensorRegion, sender: unknown): void;
 }
 
 /** Payload for {@link Instance.eventOccurred}. */
@@ -82,6 +150,17 @@ export class Instance {
    * it could apply to.
    */
   private readonly unjournaled = new Set<number>();
+  /**
+   * Where each tensor property changed since its last whole-value modification
+   * (docs/tensor-reattach.md). Nothing is kept for a property that never had a region update.
+   */
+  private readonly regionLogs = new Map<number, RegionLog>();
+
+  /**
+   * Boxes kept per tensor property for reattach deltas; 0 keeps none, and every reattach of a
+   * modified tensor then transfers it whole.
+   */
+  maximumRegionLogEntries = 64;
 
   constructor(
     warehouse: Warehouse,
@@ -172,6 +251,39 @@ export class Instance {
     if (index < this.modificationDates.length) this.modificationDates[index] = date;
   }
 
+  /** The change log of a property, or `undefined` when it has none. For diagnostics and tests. */
+  getRegionLog(index: number): RegionLog | undefined {
+    return this.regionLogs.get(index);
+  }
+
+  /**
+   * @internal Forget where a property changed: its value was replaced by one that no
+   * modification of this instance describes, as the state a relay's reattach brings.
+   */
+  clearRegionLog(index: number): void {
+    this.regionLogs.delete(index);
+  }
+
+  private logRegion(
+    index: number,
+    baseAge: number,
+    revision: number,
+    offset: readonly number[],
+    size: readonly number[],
+  ): void {
+    if (this.maximumRegionLogEntries <= 0) {
+      this.regionLogs.delete(index);
+      return;
+    }
+    let log = this.regionLogs.get(index);
+    if (!log) {
+      // The floor is the age the property had before its first region.
+      log = new RegionLog(baseAge);
+      this.regionLogs.set(index, log);
+    }
+    log.add(revision, offset, size, this.maximumRegionLogEntries);
+  }
+
   /** Notify that an exported property changed (called by the generated setter). */
   modified(name: string, value?: unknown): void {
     if (this.loading) return;
@@ -196,6 +308,8 @@ export class Instance {
     const age = Number(cursor.revision);
     this.ages[property.index] = age;
     this.modificationDates[property.index] = now;
+    // A whole value: the log of its regions starts again, with this revision as its floor.
+    this.regionLogs.delete(property.index);
     this.store_.modify(res, property, value, age, now);
     this.commitJournal(
       res,
@@ -271,7 +385,21 @@ export class Instance {
 
     // Everything from here to the end of the emit is synchronous, which is what
     // orders two region updates of the same elements for every receiver.
-    const region = new TensorRegion(offset, value.copyRegion(offset, size));
+    this.commitRegion(res, property, value, new TensorRegion(offset, value.copyRegion(offset, size)));
+  }
+
+  /**
+   * The tail of a region modification, in one turn: the next revision, the change log, the
+   * store, the journal and the notification. The region is already separate from the tensor.
+   *
+   * @returns the revision the modification was given
+   */
+  private commitRegion(
+    res: IResource,
+    property: PropertyTemplate,
+    value: Tensor,
+    region: TensorRegion,
+  ): number {
     // The revision this region builds on, read before the new one replaces it.
     const baseAge = this.ages[property.index] ?? 0;
     const cursor = this.nextCursor();
@@ -279,6 +407,7 @@ export class Instance {
     const age = Number(cursor.revision);
     this.ages[property.index] = age;
     this.modificationDates[property.index] = now;
+    this.logRegion(property.index, baseAge, age, region.offset, region.value.shape);
     // A store that can use the region is given it; any other writes the whole value.
     if (isRegionStore(this.store_)) this.store_.modifyRegion(res, property, region, value, age, now);
     else this.store_.modify(res, property, value, age, now);
@@ -304,8 +433,191 @@ export class Instance {
       cursor,
       recordedAt: now,
       region,
+      regionOffset: region.offset,
       baseAge,
     });
+    return age;
+  }
+
+  /** The tensor a property holds, or the error of a property that holds none. */
+  private tensorOf(res: IResource, property: PropertyTemplate): Tensor {
+    const value = isDynamicResource(res)
+      ? res.getResourceProperty(property.index)
+      : (res as unknown as Record<string, unknown>)[property.name];
+    if (!(value instanceof Tensor))
+      throw new TypeError(`Property \`${property.name}\` holds no tensor to take a region of.`);
+    return value;
+  }
+
+  /**
+   * Applies a region write of a client (docs/tensor-region-writes.md, "Node"): the checks, the
+   * resource's own say, the elements and the modification are one unit, in one turn. The
+   * notification of the write is raised before this returns.
+   *
+   * @param baseAge the age of the property the write depends on, when it is conditional
+   * @param sender the connection of the writer, passed to `onRegionWriting`
+   * @returns the revision the write was given
+   * @throws an `AsyncException` with the code `RevisionConflict` when `baseAge` is not the age
+   *   of the property, and an `Error` with the node's message for every other refusal
+   * @internal
+   */
+  writeRegion(
+    property: PropertyTemplate,
+    offset: unknown,
+    elements: Tensor,
+    baseAge: number | bigint | undefined,
+    sender: unknown,
+  ): number {
+    const res = this.resource;
+    if (!res) throw new Error("Resource no longer available.");
+
+    if (!property.regionWritable)
+      throw new Error(`Property \`${property.name}\` does not accept region writes.`);
+
+    const tensor = this.tensorOf(res, property);
+
+    if (tensor.element !== elements.element)
+      throw new TypeError(
+        `Property \`${property.name}\` is ${tensor.toString()} and cannot take a region of ` +
+          `Tensor<${TruIdentifier[elements.element]}>.`,
+      );
+
+    if (!regionFits(tensor.shape, offset, elements.shape))
+      throw new RangeError(
+        `Property \`${property.name}\` is ${tensor.toString()} and ` +
+          `${describeMissingRegion(offset, elements.shape)}.`,
+      );
+
+    const current = this.ages[property.index] ?? 0;
+    if (baseAge !== undefined && BigInt(baseAge) !== BigInt(current))
+      throw new AsyncException(
+        ErrorType.Exception,
+        ExceptionCode.RevisionConflict,
+        `Property \`${property.name}\` is at revision ${current} and the write builds on revision ${baseAge}.`,
+      );
+
+    const region = new TensorRegion(offset as number[], elements);
+
+    // The resource sees the write before anything has changed.
+    const handler = res as IResource & Partial<IRegionWriteHandler>;
+    if (typeof handler.onRegionWriting === "function")
+      handler.onRegionWriting(property.name, region, sender);
+
+    tensor.assignRegion(region);
+    return this.commitRegion(res, property, tensor, region);
+  }
+
+  /**
+   * Copies a region out of a tensor property together with the age the property has
+   * (docs/tensor-large.md, "Node: reading a region"). A caller that queues the answer in the
+   * turn in which it calls this has it in order with the notifications of the property.
+   *
+   * @throws when the property holds no tensor, or the tensor has no such region
+   * @internal
+   */
+  readRegion(property: PropertyTemplate, offset: unknown, size: unknown): { age: number; value: Tensor } {
+    const res = this.resource;
+    if (!res) throw new Error("Resource no longer available.");
+
+    const tensor = this.tensorOf(res, property);
+    if (!regionFits(tensor.shape, offset, size))
+      throw new RangeError(
+        `Property \`${property.name}\` is ${tensor.toString()} and ${describeMissingRegion(offset, size)}.`,
+      );
+
+    return {
+      age: this.ages[property.index] ?? 0,
+      value: tensor.copyRegion(offset as number[], size as number[]),
+    };
+  }
+
+  /**
+   * The answer to a reattach (docs/tensor-reattach.md, "Node"). A property the proxy named in
+   * `proxyAges` is compared by its own age: nothing when the proxy is current, the boxes that
+   * changed when the change log reaches back to the proxy's age, and the whole value
+   * otherwise. Any other property is sent whole when it was modified after `since` or is in
+   * `always`. Without `since` every property is sent whole, as a new generation needs.
+   *
+   * The elements of the boxes are copied here, so a caller that subscribes and queues the
+   * reply in the same turn has the delta, the ages and the subscription of one moment.
+   *
+   * @param boxFits whether a box may travel; a delta with a box that may not is replaced by
+   *   the whole value
+   * @internal
+   */
+  serializeDelta(
+    since: bigint | undefined,
+    always: ReadonlySet<number> | undefined,
+    proxyAges: ReadonlyMap<number, bigint> | undefined,
+    maximumBoxes: number,
+    boxFits?: (box: Tensor) => boolean,
+  ): { properties: PropertyState[]; regions: Map<number, RegionDelta> | undefined } {
+    const properties: PropertyState[] = [];
+    let regions: Map<number, RegionDelta> | undefined;
+    const res = this.resource;
+    if (!res) return { properties, regions };
+
+    const dyn = isDynamicResource(res) ? res : undefined;
+    const bag = res as unknown as Record<string, unknown>;
+
+    for (const property of this.definition.properties) {
+      const index = property.index;
+      const current = this.ages[index] ?? 0;
+      const state = (): PropertyState => ({
+        index,
+        age: current,
+        date: this.modificationDates[index],
+        value: dyn ? dyn.getResourceProperty(index) : bag[property.name],
+      });
+
+      if (since === undefined) {
+        properties.push(state());
+        continue;
+      }
+
+      const proxyAge = proxyAges?.get(index);
+      if (proxyAge === undefined) {
+        if (BigInt(Math.trunc(current)) > since || always?.has(index)) properties.push(state());
+        continue;
+      }
+
+      // The proxy has shown that its copy is current, whatever this connection skipped.
+      if (proxyAge === BigInt(Math.trunc(current))) continue;
+
+      const whole = state();
+      const log = this.regionLogs.get(index);
+
+      if (log && proxyAge < BigInt(Math.trunc(current)) && whole.value instanceof Tensor) {
+        const tensor = whole.value;
+        const boxes = log.since(Number(proxyAge), tensor.shape, maximumBoxes);
+
+        if (boxes) {
+          const copies: TensorRegion[] = [];
+          let fits = true;
+
+          for (const box of boxes) {
+            const elements = tensor.copyRegion(box.offset, box.size);
+            fits = !boxFits || boxFits(elements);
+            if (!fits) break;
+            copies.push(new TensorRegion(box.offset, elements));
+          }
+
+          if (fits) {
+            (regions ??= new Map()).set(index, {
+              age: current,
+              date: whole.date,
+              base: proxyAge,
+              boxes: copies,
+            });
+            continue;
+          }
+        }
+      }
+
+      properties.push(whole);
+    }
+
+    return { properties, regions };
   }
 
   /** Raise an exported event by its TypeDef index. */
@@ -375,9 +687,17 @@ export class Instance {
     cursor: ResourceCursor,
     recordedAt: Date,
     region?: TensorRegion,
+    detail?: RemoteModificationDetail,
   ): void {
     const res = this.resource;
     if (!res) return;
+    region ??= detail?.region;
+    const regions = detail?.regions;
+    const head = detail?.head;
+    const regionOffset = region ? region.offset : head ? detail?.regionOffset : undefined;
+    // The proxy holds no tensor at this revision, or one that is behind where the node
+    // changed it: there is nothing to store or to journal (docs/tensor-large.md).
+    const unloaded = detail?.unloaded === true || head !== undefined;
     // A journal takes revisions in order. A value merged at a revision the
     // stream has passed (the answer to a resynchronization) is not one of them.
     const inOrder =
@@ -387,15 +707,23 @@ export class Instance {
     const age = Number(cursor.revision);
     // What a relayed region builds on is the age this copy had: the region was
     // applied only because that is the age the node named.
-    const baseAge = region ? (this.ages[property.index] ?? 0) : 0;
+    const previousAge = this.ages[property.index] ?? 0;
+    const baseAge = regionOffset ? previousAge : 0;
     this.ages[property.index] = age;
     this.modificationDates[property.index] = recordedAt;
+    // A relay answers the reattach of its own subscribers from the same kind of log.
+    if (regions) for (const box of regions) this.logRegion(property.index, previousAge, age, box.offset, box.value.shape);
+    else if (region) this.logRegion(property.index, previousAge, age, region.offset, region.value.shape);
+    else if (regionOffset && head) this.logRegion(property.index, previousAge, age, regionOffset, head.shape);
+    else this.regionLogs.delete(property.index);
     // As for a region published here: a store that can use it is given it.
-    if (region && isRegionStore(this.store_))
+    if (unloaded) {
+      // Nothing the store or the journal could take.
+    } else if (region && !regions && isRegionStore(this.store_))
       this.store_.modifyRegion(res, property, region, value, age, recordedAt);
     else this.store_.modify(res, property, value, age, recordedAt);
-    if (!inOrder) this.unjournaled.add(property.index);
-    else if (region && !this.unjournaled.has(property.index))
+    if (!inOrder || unloaded) this.unjournaled.add(property.index);
+    else if (region && !regions && !this.unjournaled.has(property.index))
       // A relayed region is journaled as the region it is, with the proxy's
       // whole tensor for a journal that holds nothing the region applies to.
       this.commitJournal(
@@ -432,6 +760,9 @@ export class Instance {
       cursor,
       recordedAt,
       region,
+      regions,
+      regionOffset,
+      head,
       baseAge,
     });
   }

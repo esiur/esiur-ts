@@ -3,10 +3,10 @@ import { AsyncReply } from "../core/AsyncReply.js";
 import { AsyncException } from "../core/AsyncException.js";
 import { ExceptionCode } from "../core/ExceptionCode.js";
 import type { DestroyedEvent } from "../core/IDestructible.js";
-import { TypeDef } from "../resource/template.js";
-import type { Instance } from "../resource/Instance.js";
+import { TypeDef, type PropertyTemplate } from "../resource/template.js";
+import type { Instance, RemoteModificationDetail } from "../resource/Instance.js";
 import type { IResource, IResourceContext } from "../resource/IResource.js";
-import type { IDynamicResource } from "../resource/IDynamicResource.js";
+import type { IDynamicRegionResource, TensorRegionRead } from "../resource/IDynamicResource.js";
 import { ResourceOperation } from "../resource/ResourceOperation.js";
 import { ResourceCursor } from "../resource/ResourceCursor.js";
 import type { TypeDefLayout } from "./TypeDefSync.js";
@@ -17,7 +17,11 @@ import type { ResourceJournalPage, ResourceJournalQuery } from "../resource/Reso
 import type { EpConnection } from "./EpConnection.js";
 import { Tensor } from "../data/Tensor.js";
 import { describeTensorMismatch } from "../data/TensorCast.js";
-import { TensorRegion, readRegionOffset, regionFits } from "../data/TensorRegion.js";
+import { TensorRegion, describeMissingRegion, readRegionOffset, regionFits } from "../data/TensorRegion.js";
+import { TensorHead } from "../data/TensorHead.js";
+import { TensorChunks, type TensorBox } from "../data/TensorChunks.js";
+import { TruTensor } from "../data/Tru.js";
+import { TruIdentifier } from "../data/TruIdentifier.js";
 
 /** Notification payload for a remote property change. */
 export interface RemotePropertyChange {
@@ -34,7 +38,58 @@ export interface RemotePropertyChange {
    * tensor object over the buffer the proxy already held.
    */
   region?: TensorRegion;
+  /**
+   * The boxes a reattach brought for the tensor, applied together (docs/tensor-reattach.md):
+   * the parts that changed while the proxy was away. `region` is the single box when there is
+   * exactly one.
+   */
+  regions?: readonly TensorRegion[];
+  /** Where the region is, also when its elements were not sent; absent for a whole value. */
+  regionOffset?: readonly number[];
+  /**
+   * Set when the node sent the tensor, or the region, without its elements
+   * (docs/tensor-large.md): the element type and the shape of what changed.
+   */
+  head?: TensorHead;
 }
+
+/** Options of {@link EpResource.loadTensor}. */
+export interface LoadTensorOptions {
+  /** Called after every chunk with the bytes received and the bytes in total. */
+  onProgress?: (doneBytes: number, totalBytes: number) => void;
+}
+
+/** Options of {@link EpResource.setRegion}. */
+export interface SetRegionOptions {
+  /**
+   * The revision the write builds on. The node applies the write only if the property is
+   * still at it, and refuses it with `ExceptionCode.RevisionConflict` otherwise.
+   */
+  baseAge?: number | bigint;
+}
+
+/** A tensor that is being filled, or a box of a loaded tensor that is being fetched again. */
+interface TensorLoad {
+  index: number;
+  buffer: Tensor;
+  /**
+   * False when the buffer is the tensor the property already holds and only boxes of it are
+   * fetched, after a region that was too large to send.
+   */
+  whole: boolean;
+  pending: TensorBox[];
+  outstanding: number;
+  totalBytes: number;
+  doneBytes: number;
+}
+
+interface LoadWaiter {
+  reply: AsyncReply<Tensor>;
+  onProgress?: (doneBytes: number, totalBytes: number) => void;
+}
+
+/** The most elements a tensor that is loaded here may have; a larger one is read by region. */
+const MaximumLoadedElements = 0x7fff_ffff;
 
 /** Snapshot metadata for one remote property value. */
 export interface RemotePropertyValue {
@@ -75,7 +130,7 @@ export type EpResourceConstructor<T extends EpResource = EpResource> = new (
  * one can attach to it too, relaying reads/writes/invokes/events through to
  * the original connection transparently.
  */
-export class EpResource implements IResource, IDynamicResource {
+export class EpResource implements IResource, IDynamicRegionResource {
   /** Assigned by the {@link Warehouse} on `put()` — absent until relayed. */
   instance?: Instance;
 
@@ -123,6 +178,17 @@ export class EpResource implements IResource, IDynamicResource {
   private readonly unsynchronized = new Map<number, bigint>();
   /** A request for the whole state is in flight. */
   private resynchronizing = false;
+
+  // The tensor state of the proxy (docs/tensor-large.md, "Proxy"). A property is unloaded
+  // (a head and no load), loading (a head and a load) or loaded (neither, or a load that
+  // only fetches boxes of the tensor held).
+
+  /** Properties whose tensor the node holds and this proxy does not, or not yet. */
+  private readonly heads = new Map<number, TensorHead>();
+  private readonly loads = new Map<number, TensorLoad>();
+  private readonly loadWaiters = new Map<number, LoadWaiter[]>();
+  /** Properties {@link loadTensor} was called for: later heads for them load too. */
+  private readonly keepLoaded = new Set<number>();
 
   /**
    * The contract compiled client code was built against (a generated stub's definition, or the
@@ -442,6 +508,16 @@ export class EpResource implements IResource, IDynamicResource {
     this.propertyCursors.clear();
     // The full reattach that follows brings every value whole.
     this.unsynchronized.clear();
+    const oldHeads = new Map(this.heads);
+    const oldKept = new Set(this.keepLoaded);
+    this.heads.clear();
+    this.keepLoaded.clear();
+    // A load is of the member layout it was started for.
+    for (const index of [...this.loads.keys()]) this.loads.delete(index);
+    const waiting = [...this.loadWaiters.values()].flat();
+    this.loadWaiters.clear();
+    for (const waiter of waiting)
+      waiter.reply.triggerError(new Error("The definition of the resource changed."));
 
     for (const property of template.properties) {
       const oldIndex = previous.properties.get(property.name);
@@ -453,6 +529,8 @@ export class EpResource implements IResource, IDynamicResource {
         this.propertyModificationDates.set(property.index, oldDates.get(oldIndex));
       if (oldCursors.has(oldIndex))
         this.propertyCursors.set(property.index, oldCursors.get(oldIndex)!);
+      if (oldHeads.has(oldIndex)) this.heads.set(property.index, oldHeads.get(oldIndex)!);
+      if (oldKept.has(oldIndex)) this.keepLoaded.add(property.index);
     }
 
     remapKeys(this.propertyListeners, previous.properties, (name) => template.getPropertyByName(name)?.index);
@@ -502,8 +580,16 @@ export class EpResource implements IResource, IDynamicResource {
 
   /** @internal Seed or merge a property snapshot without implying a notification. */
   setPropertySnapshot(index: number, age: number, date: Date | undefined, value: unknown): void {
-    this.properties[index] = value;
-    this.cache.set(index, value);
+    if (value instanceof TensorHead && !this.cache.has(index)) {
+      // A tensor the node sent without its elements reads as null until it is loaded
+      // (docs/tensor-large.md); the attach loads the ones that are wanted.
+      this.heads.set(index, value);
+      this.setVisible(index, null);
+    } else {
+      // A head ends a load in flight and begins a new one when the tensor is wanted; it is
+      // started by `restartLoads`.
+      this.takeState(index, value);
+    }
     this.propertyAges.set(index, age);
     if (!this.cursor.isEmpty)
       this.propertyCursors.set(index, new ResourceCursor(this.cursor.generation, BigInt(age)));
@@ -515,11 +601,18 @@ export class EpResource implements IResource, IDynamicResource {
     if (this.instance) {
       this.instance.setAge(index, age);
       this.instance.setModificationDate(index, date);
+      // The boxes logged for the subscribers of a relay do not lead to this value.
+      this.instance.clearRegionLog(index);
     }
   }
 
-  /** Last known age for a property index. */
-  getAge(index: number): number {
+  /**
+   * The revision at which a property was last modified, as this proxy holds it.
+   *
+   * @param property the index of the property, or its name
+   */
+  getAge(property: number | string): number {
+    const index = typeof property === "string" ? this.requireProperty(property).index : property;
     return this.propertyAges.get(index) ?? 0;
   }
 
@@ -528,10 +621,21 @@ export class EpResource implements IResource, IDynamicResource {
     return this.propertyModificationDates.get(index);
   }
 
-  /** @internal Merge a sparse reattach delta. */
-  applyDelta(delta: readonly RemotePropertyValue[]): void {
-    for (const pv of delta)
+  /**
+   * @internal Merge the answer to a reattach: the properties the node sent whole, and then
+   * the boxes of the tensors that changed in part (docs/tensor-reattach.md).
+   *
+   * @param regions the ninth item of the reply as it was parsed; `undefined` when the node
+   *   sent none or is of another generation than this copy
+   */
+  applyDelta(delta: readonly RemotePropertyValue[], regions?: unknown): void {
+    for (const pv of delta) {
       this.setPropertySnapshot(pv.index, pv.age, pv.date, pv.value);
+      // A whole value is something later regions can build on again.
+      this.unsynchronized.delete(pv.index);
+    }
+    if (regions != null) this.applyRegionDeltas(regions);
+    this.restartLoads();
   }
 
   /** Query retained property changes and event occurrences without subscribing. */
@@ -556,14 +660,18 @@ export class EpResource implements IResource, IDynamicResource {
     // The update is dropped, the copy keeps its last valid value and revision, and the node
     // is asked for the whole state.
     const declared = this.declaredTypeDef.getPropertyByIndex(index);
-    if (describeTensorMismatch(declared?.valueType, value) !== null) {
+    if (describeStateMismatch(declared?.valueType, value) !== null) {
       this.requestResynchronization(index, cursor?.revision ?? 0n);
       return;
     }
 
     // A whole value is something later regions can build on again.
     this.unsynchronized.delete(index);
-    this.applyPropertyValue(index, value, cursor, date ?? new Date());
+
+    // A head ends a load in flight and starts a new one when the tensor is wanted.
+    const { visible, head, started } = this.takeState(index, value);
+    this.applyPropertyValue(index, visible, cursor, date ?? new Date(), head ? { head } : undefined);
+    if (started) this.pump(started);
   }
 
   /**
@@ -598,26 +706,70 @@ export class EpResource implements IResource, IDynamicResource {
       return;
     }
 
-    const current = this.properties[index];
+    // Three states (docs/tensor-large.md): loaded, where the tensor is the property's value;
+    // loading, where a buffer is being filled; and unloaded, where only the head is held.
+    const head = this.heads.get(index);
+    let load = this.loads.get(index);
+    const held = this.properties[index];
+    const current = load?.buffer ?? (head === undefined && held instanceof Tensor ? held : undefined);
+    const elements = value instanceof Tensor ? value : undefined;
+    // A region that was too large to send: its shape, and no elements.
+    const regionHead = value instanceof TensorHead ? value : undefined;
+    const part = elements ?? regionHead;
+    const shape = current?.shape ?? head?.shape;
+    const element = current?.element ?? head?.element;
     const start = readRegionOffset(offset);
+
+    // The region is a change to one revision of the tensor. A copy at another revision has
+    // missed an update, whatever lost it, and the elements would land on old content. The
+    // check compares ages and not elements, so it is the same in all three states.
     if (
       // The update belongs to another generation than this copy.
       !this.cursor.generation.equals(cursor.generation) ||
       // This copy is at another revision than the one the update builds on.
       this.getAge(index) !== readRegionBase(baseAge) ||
-      !(current instanceof Tensor) ||
-      !(value instanceof Tensor) ||
+      shape === undefined ||
+      part === undefined ||
       start === null ||
-      value.element !== current.element ||
-      !regionFits(current.shape, start, value.shape)
+      part.element !== element ||
+      !regionFits(shape, start, part.shape)
     ) {
       this.requestResynchronization(index, cursor.revision);
       return;
     }
 
-    const region = new TensorRegion(start, value);
-    current.assignRegion(region);
-    this.applyPropertyValue(index, current.withSameBuffer(), cursor, date ?? new Date(), region);
+    const region = elements ? new TensorRegion(start, elements) : undefined;
+    let fetch: TensorLoad | undefined;
+
+    if (current && region) {
+      current.assignRegion(region);
+    } else if (current && regionHead) {
+      // The elements are fetched in chunks into the tensor held. Until they arrive the copy
+      // is behind in that box.
+      if (!load) {
+        load = { index, buffer: current, whole: false, pending: [], outstanding: 0, totalBytes: 0, doneBytes: 0 };
+        this.loads.set(index, load);
+      }
+      load.pending.push(
+        ...TensorChunks.planBox(start, regionHead.shape, current.elementSize, this.connection.chunkBytes),
+      );
+      load.totalBytes += regionHead.byteLength;
+      fetch = load;
+    }
+
+    // A new object over the same buffer, so that code comparing references sees a change.
+    // While a tensor is loading, or boxes of it are fetched, the property reads as it did.
+    const loaded = current !== undefined && load === undefined;
+    const visible = loaded ? current.withSameBuffer() : this.properties[index];
+
+    this.applyPropertyValue(index, visible, cursor, date ?? new Date(), {
+      region,
+      regionOffset: start,
+      head: regionHead,
+      unloaded: !loaded,
+    });
+
+    if (fetch) this.pump(fetch);
   }
 
   /** Record a value of property `index` and tell everything that listens. */
@@ -626,8 +778,9 @@ export class EpResource implements IResource, IDynamicResource {
     value: unknown,
     cursor: ResourceCursor | undefined,
     recordedAt: Date,
-    region?: TensorRegion,
+    detail?: RemoteModificationDetail,
   ): void {
+    const region = detail?.region;
     if (cursor) {
       this.propertyCursors.set(index, cursor);
       this.observeCursor(cursor);
@@ -650,9 +803,23 @@ export class EpResource implements IResource, IDynamicResource {
         recordedAt,
       };
       if (region) change.region = region;
+      else if (detail?.regions?.length === 1) change.region = detail.regions[0];
+      if (detail?.regions) change.regions = detail.regions;
+      if (detail?.regionOffset) change.regionOffset = detail.regionOffset;
+      if (detail?.head) change.head = detail.head;
       this.propertyModified.emit(change);
+      // The subscribers of a relay are sent a whole value for the boxes of a reattach. A
+      // relay that does not hold the tensor at this revision has only its head to send.
+      const held = detail?.regions && detail.unloaded ? this.heads.get(index) : undefined;
       if (cursor)
-        this.instance?.applyRemotePropertyModification(pt, value, cursor, recordedAt, region);
+        this.instance?.applyRemotePropertyModification(
+          pt,
+          value,
+          cursor,
+          recordedAt,
+          region,
+          held ? { ...detail, head: held } : detail,
+        );
       else this.instance?.modified(pt.name, value);
     }
   }
@@ -706,14 +873,16 @@ export class EpResource implements IResource, IDynamicResource {
 
       // Not applied, and not asked for again: the node would send the same value.
       const declared = this.declaredTypeDef.getPropertyByIndex(index);
-      if (describeTensorMismatch(declared?.valueType, pv.value) !== null) continue;
+      if (describeStateMismatch(declared?.valueType, pv.value) !== null) continue;
 
       // A marked property takes the snapshot even at the revision already recorded: the
       // revision is right and the content is what could not be trusted.
       const propertyCursor = new ResourceCursor(cursor.generation, age);
       if (!marked && sameGeneration && !this.isNewerPropertyRevision(index, propertyCursor)) continue;
 
-      this.applyPropertyValue(index, pv.value, propertyCursor, pv.date ?? new Date());
+      const { visible, head, started } = this.takeState(index, pv.value);
+      this.applyPropertyValue(index, visible, propertyCursor, pv.date ?? new Date(), head ? { head } : undefined);
+      if (started) this.pump(started);
     }
 
     this.resynchronizing = false;
@@ -727,6 +896,488 @@ export class EpResource implements IResource, IDynamicResource {
         break;
       }
     }
+  }
+
+  // ---- tensors beyond one packet, region reads and writes ---------------------
+  //
+  // docs/tensor-large.md, docs/tensor-region-writes.md, docs/tensor-reattach.md. Nothing here
+  // awaits between reading the state of a property and changing it, so each method is one
+  // step in the order of the notifications of the connection.
+
+  private requireProperty(name: string): PropertyTemplate {
+    const property = this.typeDef.getPropertyByName(name);
+    if (!property)
+      throw this.missingMember(name, "property", `\`${this.typeDef.className}\` has no property \`${name}\`.`);
+    return property;
+  }
+
+  /**
+   * The element type and the shape of a tensor property whose elements this proxy does not
+   * hold; `null` when the property is loaded or holds no tensor.
+   */
+  getTensorHead(name: string): TensorHead | null {
+    const property = this.typeDef.getPropertyByName(name);
+    return (property && this.heads.get(property.index)) ?? null;
+  }
+
+  private wanted(index: number, head: TensorHead): boolean {
+    if (head.length > MaximumLoadedElements) return false;
+    if (this.keepLoaded.has(index) || this.loadWaiters.has(index)) return true;
+    const bound = this.connection?.maximumTensorSize ?? 0;
+    return bound > 0 && head.byteLength <= bound;
+  }
+
+  /** Replaces whatever load the property had. */
+  private beginLoad(index: number, head: TensorHead): TensorLoad {
+    if (head.length > MaximumLoadedElements)
+      throw new RangeError(
+        `${head.toString()} has more elements than a tensor can hold here; read it with getRegion.`,
+      );
+
+    const buffer = Tensor.zeros(head.element, head.shape);
+    const load: TensorLoad = {
+      index,
+      buffer,
+      whole: true,
+      pending: TensorChunks.plan(head.shape, buffer.elementSize, this.requireConnection().chunkBytes),
+      outstanding: 0,
+      totalBytes: head.byteLength,
+      doneBytes: 0,
+    };
+    this.loads.set(index, load);
+    return load;
+  }
+
+  private isCurrent(load: TensorLoad): boolean {
+    return this.loads.get(load.index) === load;
+  }
+
+  private pump(load: TensorLoad): void {
+    const connection = this.connection;
+    const window = Math.max(Math.trunc(connection.tensorFetchWindow), 1);
+    while (this.isCurrent(load) && load.pending.length > 0 && load.outstanding < window) {
+      const chunk = load.pending.shift()!;
+      load.outstanding++;
+      connection.sendGetPropertyRegion(this.instanceId, load.index, chunk.offset, chunk.size).then(
+        (read) => this.onChunk(load, chunk.offset, Number(read.age), read.value),
+        (error) => this.onChunkFailed(load, error),
+      );
+    }
+  }
+
+  /**
+   * Runs in the order of the notifications of the connection. By that order the chunk holds
+   * every modification up to its age, and every later one arrives after it and is written
+   * over it, so the proxy only has to write what arrives.
+   */
+  private onChunk(load: TensorLoad, offset: readonly number[], age: number, region: Tensor): void {
+    if (!this.isCurrent(load)) return;
+
+    const index = load.index;
+    const held = this.getAge(index);
+
+    if (
+      age !== held ||
+      region.element !== load.buffer.element ||
+      !regionFits(load.buffer.shape, offset, region.shape)
+    ) {
+      // A notification was lost, or the node answered something else. The load is abandoned;
+      // the whole state brings a head, which starts it again if it is wanted.
+      this.loads.delete(index);
+      this.requestResynchronization(index, BigInt(Math.max(age, held)));
+      return;
+    }
+
+    load.buffer.assignRegion(new TensorRegion(offset, region));
+    load.outstanding--;
+    load.doneBytes += region.data.byteLength;
+    const done = load.pending.length === 0 && load.outstanding === 0;
+
+    for (const waiter of this.loadWaiters.get(index)?.slice() ?? [])
+      waiter.onProgress?.(load.doneBytes, load.totalBytes);
+
+    if (done) this.completeLoad(load);
+    else this.pump(load);
+  }
+
+  private onChunkFailed(load: TensorLoad, error: unknown): void {
+    if (!this.isCurrent(load)) return;
+    const index = load.index;
+
+    this.loads.delete(index);
+    const waiters = this.loadWaiters.get(index);
+    this.loadWaiters.delete(index);
+
+    // The tensor of an earlier revision must not read as the current one.
+    if (load.whole && this.heads.has(index)) this.setVisible(index, null);
+
+    const exception = AsyncException.from(error);
+    for (const waiter of waiters ?? []) waiter.reply.triggerError(exception);
+
+    // A box that could not be fetched leaves the copy behind in that box.
+    if (!load.whole) this.requestResynchronization(index, BigInt(this.getAge(index)));
+  }
+
+  private completeLoad(load: TensorLoad): void {
+    if (!this.isCurrent(load)) return;
+    const index = load.index;
+
+    this.loads.delete(index);
+    if (load.whole) this.heads.delete(index);
+
+    // A new object over the same buffer, so that code comparing references sees a change.
+    const value = load.whole ? load.buffer : load.buffer.withSameBuffer();
+    const waiters = this.loadWaiters.get(index);
+    this.loadWaiters.delete(index);
+
+    const generation = this.propertyCursors.get(index)?.generation ?? this.cursor.generation;
+    this.applyPropertyValue(
+      index,
+      value,
+      new ResourceCursor(generation, BigInt(this.getAge(index))),
+      this.getModificationDate(index) ?? new Date(),
+    );
+
+    for (const waiter of waiters ?? []) waiter.reply.trigger(value);
+  }
+
+  /**
+   * Takes a whole value, or a head, as the state of a property. It ends a load that is in
+   * flight: an inline value makes the property loaded, a head makes it unloaded and begins a
+   * new load when the tensor is wanted. `visible` is what the property reads as; a load that
+   * was begun is in `started` and has to be pumped by the caller.
+   */
+  private takeState(
+    index: number,
+    value: unknown,
+  ): { visible: unknown; head: TensorHead | undefined; started: TensorLoad | undefined } {
+    this.loads.delete(index);
+
+    if (!(value instanceof TensorHead)) {
+      this.heads.delete(index);
+      this.setVisible(index, value);
+
+      const waiters = this.loadWaiters.get(index);
+      this.loadWaiters.delete(index);
+      for (const waiter of waiters ?? []) {
+        if (value instanceof Tensor) waiter.reply.trigger(value);
+        else waiter.reply.triggerError(new Error("The property no longer holds a tensor."));
+      }
+      return { visible: value, head: undefined, started: undefined };
+    }
+
+    this.heads.set(index, value);
+    let started: TensorLoad | undefined;
+    // The previous tensor stays readable until the new one is complete.
+    if (this.wanted(index, value) && this.connection) started = this.beginLoad(index, value);
+    else this.setVisible(index, null);
+
+    return { visible: this.properties[index] ?? null, head: value, started };
+  }
+
+  /**
+   * @internal Loads the tensors the connection's `maximumTensorSize` covers. An attach
+   * completes when they are loaded, so typed code finds the tensor.
+   */
+  loadWanted(): AsyncReply<boolean> {
+    const reply = new AsyncReply<boolean>();
+    const started: TensorLoad[] = [];
+    const waiting: AsyncReply<Tensor>[] = [];
+
+    for (const [index, head] of this.heads) {
+      if (this.loads.has(index) || !this.wanted(index, head)) continue;
+      const waiter: LoadWaiter = { reply: new AsyncReply<Tensor>() };
+      const list = this.loadWaiters.get(index) ?? [];
+      list.push(waiter);
+      this.loadWaiters.set(index, list);
+      waiting.push(waiter.reply);
+      started.push(this.beginLoad(index, head));
+    }
+
+    if (waiting.length === 0) {
+      reply.trigger(true);
+      return reply;
+    }
+
+    let remaining = waiting.length;
+    for (const waiter of waiting)
+      waiter
+        .onReady(() => {
+          if (--remaining === 0) reply.trigger(true);
+        })
+        .error((exception) => reply.triggerError(exception));
+
+    for (const load of started) this.pump(load);
+    return reply;
+  }
+
+  /**
+   * Loads a tensor property the node sent without its elements, in chunks, and keeps it
+   * loaded: a later head for it loads too. The copy equals the node's tensor at the revision
+   * the proxy holds, also while the node keeps changing it (docs/tensor-large.md, "Loading").
+   */
+  loadTensor(name: string, options: LoadTensorOptions = {}): AsyncReply<Tensor> {
+    const property = this.requireProperty(name);
+    const index = property.index;
+    const reply = new AsyncReply<Tensor>();
+
+    this.keepLoaded.add(index);
+
+    const head = this.heads.get(index);
+    if (!head) {
+      const held = this.properties[index];
+      if (held instanceof Tensor) reply.trigger(held);
+      else reply.triggerError(new Error(`Property \`${property.name}\` holds no tensor to load.`));
+      return reply;
+    }
+
+    if (head.length > MaximumLoadedElements) {
+      this.keepLoaded.delete(index);
+      reply.triggerError(
+        new RangeError(
+          `Property \`${property.name}\` is ${head.toString()}, which has more elements than a tensor ` +
+            "can hold here; read it with getRegion.",
+        ),
+      );
+      return reply;
+    }
+
+    let started: TensorLoad | undefined;
+    try {
+      if (!this.loads.get(index)?.whole) started = this.beginLoad(index, head);
+    } catch (error) {
+      reply.triggerError(AsyncException.from(error));
+      return reply;
+    }
+
+    const list = this.loadWaiters.get(index) ?? [];
+    list.push({ reply, onProgress: options.onProgress });
+    this.loadWaiters.set(index, list);
+
+    if (started) this.pump(started);
+    return reply;
+  }
+
+  /**
+   * Drops the elements of a tensor property and stops keeping it loaded. The property reads
+   * as `null` and {@link getTensorHead} gives its shape.
+   */
+  unloadTensor(name: string): void {
+    const property = this.requireProperty(name);
+    const index = property.index;
+
+    this.keepLoaded.delete(index);
+    this.loads.delete(index);
+
+    const held = this.properties[index];
+    if (!this.heads.has(index) && held instanceof Tensor && held.data.length > 0)
+      this.heads.set(index, TensorHead.of(held));
+
+    const changed = this.heads.has(index) && this.properties[index] != null;
+    if (changed) this.setVisible(index, null);
+
+    const waiters = this.loadWaiters.get(index);
+    this.loadWaiters.delete(index);
+    for (const waiter of waiters ?? [])
+      waiter.reply.triggerError(new Error(`Property \`${property.name}\` was unloaded.`));
+
+    if (changed) for (const callback of this.propertyListeners.get(index) ?? []) callback(null);
+  }
+
+  /**
+   * Reads a part of a tensor property without holding the rest. A loaded property is answered
+   * from the copy; otherwise the node is asked. The result is the caller's own.
+   */
+  getRegion(name: string, offset: readonly number[], size: readonly number[]): AsyncReply<Tensor> {
+    const property = this.requireProperty(name);
+    const index = property.index;
+    const reply = new AsyncReply<Tensor>();
+
+    const head = this.heads.get(index);
+    const value = this.properties[index];
+    const held = !head && !this.loads.has(index) && value instanceof Tensor ? value : undefined;
+    const shape = held?.shape ?? head?.shape;
+
+    if (!shape) {
+      reply.triggerError(new Error(`Property \`${property.name}\` holds no tensor to take a region of.`));
+      return reply;
+    }
+
+    if (!regionFits(shape, offset, size)) {
+      reply.triggerError(
+        new RangeError(
+          `Property \`${property.name}\` is ${(held ?? head)!.toString()} and ` +
+            `${describeMissingRegion(offset, size)}.`,
+        ),
+      );
+      return reply;
+    }
+
+    if (held) {
+      reply.trigger(held.copyRegion(offset, size));
+      return reply;
+    }
+
+    return this.requireConnection()
+      .sendGetPropertyRegion(this.instanceId, index, offset, size)
+      .then((read) => read.value);
+  }
+
+  /**
+   * Changes a part of a tensor property by sending that part (docs/tensor-region-writes.md).
+   * With `baseAge` the write is applied only if the property is still at that revision, and
+   * refused with `ExceptionCode.RevisionConflict` otherwise. The reply is the revision the
+   * write was given. This proxy's copy changes when the notification of the write arrives, as
+   * it does for every other subscriber.
+   *
+   * @param property the name of the property, or its index
+   * @throws what can be checked here, before anything is sent, with the node's messages
+   */
+  setRegion(
+    property: string | number,
+    offset: readonly number[],
+    value: Tensor,
+    options: SetRegionOptions = {},
+  ): AsyncReply<number> {
+    const pt =
+      typeof property === "string" ? this.requireProperty(property) : this.typeDef.getPropertyByIndex(property);
+    if (!pt) throw new Error("Property index not found.");
+    if (!(value instanceof Tensor)) throw new TypeError("The elements of a region are a tensor.");
+    const index = pt.index;
+
+    const head = this.heads.get(index);
+    const current = this.properties[index];
+    const held = !head && current instanceof Tensor ? current : undefined;
+    const declared = this.declaredTypeDef.getPropertyByIndex(index)?.valueType;
+    const description = (held ?? head ?? declared)?.toString();
+    const element =
+      held?.element ?? head?.element ?? (declared instanceof TruTensor ? declared.element.identifier : undefined);
+    const shape = held?.shape ?? head?.shape;
+
+    if (element !== undefined && element !== value.element)
+      throw new TypeError(
+        `Property \`${pt.name}\` is ${description} and cannot take a region of ` +
+          `Tensor<${TruIdentifier[value.element]}>.`,
+      );
+
+    if (shape && !regionFits(shape, offset, value.shape))
+      throw new RangeError(
+        `Property \`${pt.name}\` is ${description} and ${describeMissingRegion(offset, value.shape)}.`,
+      );
+
+    return this.requireConnection().sendSetPropertyRegion(this.instanceId, index, options.baseAge, offset, value);
+  }
+
+  /**
+   * @internal The ages a reattach names (docs/tensor-reattach.md, "Request"): every property
+   * whose copy is a tensor or a head, and every property when the connection asks for it. A
+   * property whose content cannot be trusted is given an age no node has, so that it is sent
+   * whole.
+   */
+  reattachAges(every: boolean): Map<number, bigint> | null {
+    if (this.needsFullReattach) return null;
+
+    const ages = new Map<number, bigint>();
+    for (const property of (this.remoteTemplate ?? this.typeDef).properties) {
+      const index = property.index;
+      if (!this.cache.has(index)) continue;
+      if (!every && !(this.properties[index] instanceof Tensor) && !this.heads.has(index)) continue;
+      ages.set(index, this.unsynchronized.has(index) ? 0xffff_ffff_ffff_ffffn : BigInt(this.getAge(index)));
+    }
+    return ages.size === 0 ? null : ages;
+  }
+
+  /**
+   * Applies the region deltas of a reattach reply: for each property the boxes that changed
+   * since the age this proxy named. A delta that does not build on the age held, or does not
+   * fit the copy, is never guessed at: the property is taken whole.
+   */
+  private applyRegionDeltas(regions: unknown): void {
+    if (!(regions instanceof Map)) return;
+
+    for (const [key, entry] of regions as Map<unknown, unknown>) {
+      const index = readIndex(key);
+      const pt = index === null ? undefined : this.typeDef.getPropertyByIndex(index);
+      if (index === null || !pt) continue;
+
+      const held = this.getAge(index);
+      const head = this.heads.get(index);
+      const load = this.loads.get(index);
+      const value = this.properties[index];
+      const target = load?.buffer ?? (!head && value instanceof Tensor ? value : undefined);
+      const shape = target?.shape ?? head?.shape;
+      const element = target?.element ?? head?.element;
+
+      let age = 0;
+      let date = new Date();
+      const boxes: TensorRegion[] = [];
+      let valid = Array.isArray(entry) && Array.isArray(entry[3]) && shape !== undefined;
+
+      if (valid) {
+        const delta = entry as unknown[];
+        age = readRegionBase(delta[0]) ?? 0;
+        if (delta[1] instanceof Date) date = delta[1];
+        // This copy is at another revision than the one the delta builds on.
+        valid = readRegionBase(delta[0]) !== null && readRegionBase(delta[2]) === held;
+
+        for (const item of delta[3] as unknown[]) {
+          if (!valid) break;
+          const offset = Array.isArray(item) ? readRegionOffset(item[0]) : null;
+          const elements: unknown = Array.isArray(item) ? item[1] : undefined;
+          if (
+            offset === null ||
+            !(elements instanceof Tensor) ||
+            elements.element !== element ||
+            !regionFits(shape!, offset, elements.shape)
+          )
+            valid = false;
+          else boxes.push(new TensorRegion(offset, elements));
+        }
+      }
+
+      if (!valid) {
+        this.requestResynchronization(index, BigInt(Math.max(age, held)));
+        continue;
+      }
+
+      // Together, before any consumer is told: the boxes hold the elements of one moment.
+      if (target) for (const box of boxes) target.assignRegion(box);
+
+      const loaded = target !== undefined && load === undefined;
+      this.applyPropertyValue(
+        index,
+        loaded ? target.withSameBuffer() : this.properties[index],
+        new ResourceCursor(this.cursor.generation, BigInt(age)),
+        date,
+        { regions: boxes, unloaded: !loaded },
+      );
+    }
+  }
+
+  /**
+   * Loads that were in flight on a connection that is gone are started again from the state
+   * the reattach left: their requests were lost with the connection. So is the load of every
+   * tensor that is to be kept loaded.
+   */
+  private restartLoads(): void {
+    const restarted: TensorLoad[] = [];
+    const behind: number[] = [];
+
+    for (const load of [...this.loads.values()]) {
+      const head = load.whole ? this.heads.get(load.index) : undefined;
+      if (head) {
+        if (load.outstanding > 0 || load.pending.length > 0) restarted.push(this.beginLoad(load.index, head));
+      } else {
+        this.loads.delete(load.index);
+        behind.push(load.index);
+      }
+    }
+
+    for (const [index, head] of this.heads)
+      if (!this.loads.has(index) && this.wanted(index, head)) restarted.push(this.beginLoad(index, head));
+
+    for (const load of restarted) this.pump(load);
+    for (const index of behind) this.requestResynchronization(index, BigInt(this.getAge(index)));
   }
 
   /** @internal Apply an event occurrence pushed by the server. */
@@ -904,6 +1555,13 @@ export class EpResource implements IResource, IDynamicResource {
   }
 
   private setLocalProperty(index: number, value: unknown): void {
+    // Not while the node's tensor is not held: the notification of the write brings a head.
+    if (this.heads.has(index) || this.loads.has(index)) return;
+    this.setVisible(index, value);
+  }
+
+  /** What the property reads as. */
+  private setVisible(index: number, value: unknown): void {
     this.properties[index] = value;
     this.cache.set(index, value);
   }
@@ -954,8 +1612,40 @@ export class EpResource implements IResource, IDynamicResource {
     return this.typeDef;
   }
 
+  /**
+   * The state of a property as a relay passes it on: its value, or the head of a tensor whose
+   * elements this proxy does not hold at the age it holds.
+   */
   getResourceProperty<T = unknown>(index: number): T {
-    return this.cache.get(index) as T;
+    return (this.heads.get(index) ?? this.cache.get(index)) as T;
+  }
+
+  /** @internal What property `index` reads as: `null` for a tensor that is not loaded. */
+  getVisibleProperty(index: number): unknown {
+    return this.cache.get(index);
+  }
+
+  /** A relay forwards a region write to the node it is attached to and applies nothing itself. */
+  setResourcePropertyRegion(index: number, region: TensorRegion, baseAge?: number | bigint): AsyncReply<number> {
+    try {
+      return this.setRegion(index, region.offset, region.value, { baseAge });
+    } catch (error) {
+      const failed = new AsyncReply<number>();
+      failed.triggerError(AsyncException.from(error));
+      return failed;
+    }
+  }
+
+  /**
+   * And a region read of a tensor it holds only the head of. The reply is triggered in the
+   * order of the notifications, which is the order in which the relay passes both on.
+   */
+  getResourcePropertyRegion(
+    index: number,
+    offset: readonly number[],
+    size: readonly number[],
+  ): AsyncReply<TensorRegionRead> {
+    return this.requireConnection().sendGetPropertyRegion(this.instanceId, index, offset, size);
   }
 
   /** Forward a write to the upstream connection this proxy is relaying — the same path the ergonomic proxy's `set` trap uses. */
@@ -998,7 +1688,7 @@ const proxyHandler: ProxyHandler<EpResource> = {
         return (...args: unknown[]): AsyncReply => target.invoke(fn.index, args);
       }
       const pt = target.typeDef.getPropertyByName(prop);
-      if (pt) return target.getResourceProperty(pt.index);
+      if (pt) return target.getVisibleProperty(pt.index);
 
       const unavailable = target.unavailableKind(prop);
       if (unavailable === "function")
@@ -1035,6 +1725,25 @@ function readRegionBase(value: unknown): number | null {
       : value;
   if (typeof base === "bigint") return base >= 0n ? Number(base) : null;
   return typeof base === "number" && Number.isInteger(base) && base >= 0 ? base : null;
+}
+
+/**
+ * As `describeTensorMismatch`, for the state of a property: a head has to match the
+ * declaration of its property like the tensor it stands for.
+ */
+function describeStateMismatch(declared: unknown, value: unknown): string | null {
+  if (value instanceof TensorHead) {
+    if (declared instanceof TruTensor && !declared.accepts(value.descriptor))
+      return `is declared ${declared.toString()} and cannot hold ${value.toString()}`;
+    return null;
+  }
+  return describeTensorMismatch(declared as Parameters<typeof describeTensorMismatch>[0], value);
+}
+
+/** A property index as a map of a reply has it, or `null` when the key is none. */
+function readIndex(value: unknown): number | null {
+  const index = readRegionBase(value);
+  return index !== null && index <= 0xffff ? index : null;
 }
 
 function isTypeDef(value: unknown): value is TypeDef {

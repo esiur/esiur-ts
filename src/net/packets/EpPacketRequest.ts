@@ -6,6 +6,10 @@ export enum EpPacketRequest {
   Subscribe = 0x2,
   Unsubscribe = 0x3,
   QueryResourceJournal = 0x4,
+  /** Write a part of a tensor property; see docs/tensor-region-writes.md. */
+  SetPropertyRegion = 0x5,
+  /** Read a part of a tensor property; see docs/tensor-large.md. */
+  GetPropertyRegion = 0x6,
   // Inquire
   /** Batch name → id lookup (request: `string[]`, reply: `ulong[]`). */
   TypeDefIdsByNames = 0x8,

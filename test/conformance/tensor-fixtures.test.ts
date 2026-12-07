@@ -1,20 +1,26 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { AsyncReply } from "../../src/core/AsyncReply.js";
-import { compose, parse, parseAsync } from "../../src/data/Codec.js";
+import { compose, parse, parseAsync, parseNotificationAsync, parseStateAsync } from "../../src/data/Codec.js";
 import * as DC from "../../src/data/DC.js";
 import { t, typedList, typedMap } from "../../src/data/descriptors.js";
 import { Tensor, type TensorData } from "../../src/data/Tensor.js";
+import { TensorChunks } from "../../src/data/TensorChunks.js";
+import { TensorHead } from "../../src/data/TensorHead.js";
 import { TensorRegion } from "../../src/data/TensorRegion.js";
 import { Tru, TruTensor } from "../../src/data/Tru.js";
 import { TruIdentifier } from "../../src/data/TruIdentifier.js";
 import { Uuid } from "../../src/data/Uuid.js";
 import { u8, u16, u32, u64 } from "../../src/data/widths.js";
+import { EpAuthPacketHeader } from "../../src/net/packets/EpAuthPacketHeader.js";
 import { EpPacketNotification } from "../../src/net/packets/EpPacketNotification.js";
 import { EpPacketRequest } from "../../src/net/packets/EpPacketRequest.js";
 import { EpConnection } from "../../src/protocol/EpConnection.js";
 import { SharedPropertyPacket } from "../../src/protocol/SharedPropertyPacket.js";
+import { Export } from "../../src/resource/decorators.js";
 import type { IResource } from "../../src/resource/IResource.js";
+import { RegionLog } from "../../src/resource/RegionLog.js";
+import { Resource } from "../../src/resource/Resource.js";
 import { ResourceCursor } from "../../src/resource/ResourceCursor.js";
 import {
   ResourceJournalBuffer,
@@ -24,6 +30,8 @@ import {
   type ResourceJournalPage,
   type ResourceJournalQuery,
 } from "../../src/resource/ResourceJournal.js";
+import { Warehouse } from "../../src/resource/Warehouse.js";
+import { MemoryStore } from "../../src/stores/MemoryStore.js";
 
 /**
  * Cross-implementation tensor vectors (docs/tensor-type.md, "Conformance").
@@ -44,6 +52,15 @@ import {
  * appends to a bounded journal, with what it retains afterwards and the state
  * of every property at every revision; `journalRejects` holds the queries a
  * journal refuses, with the text of the error.
+ * The sections for tensors beyond one packet, region writes and regions on
+ * reattach (docs/tensor-large.md, docs/tensor-region-writes.md,
+ * docs/tensor-reattach.md): `heads` holds a head alone and in each of its four
+ * positions, and `headRejects` the same bytes where a value is expected;
+ * `chunkPlans` holds a box and the chunks a load fetches it in; `regionLogs`
+ * holds modifications of one property, with the change log and the answer of a
+ * reattach to every age after each; `regionReads` and `regionWrites` hold the
+ * arguments of `GetPropertyRegion` and `SetPropertyRegion` and of their
+ * replies; `reattach` holds requests with `Ages` and replies with `Regions`.
  */
 
 type ElementName =
@@ -212,6 +229,149 @@ interface TensorFixture {
     memberIndex: number | null;
     message: string;
   }>;
+  /**
+   * A head in one of its four positions. `value`: `hex` is the head alone. The notifications:
+   * `packet` is a whole packet. `attach` and `reattach`: `payload` is the arguments of the reply.
+   */
+  heads: Array<{
+    name: string;
+    position: "value" | "propertyModified" | "propertyRegionModified" | "attach" | "reattach";
+    dtype?: DtypeName;
+    shape?: number[];
+    byteLength?: number;
+    hex?: string;
+    action?: 0 | 2;
+    resourceId?: number;
+    generation?: string;
+    revision?: string;
+    recordedAt?: string;
+    index?: number;
+    base?: string | null;
+    offset?: number[] | null;
+    packet?: string;
+    typeDefId?: string;
+    link?: string;
+    hops?: number;
+    reset?: boolean;
+    properties?: FixtureState[];
+    payload?: string;
+  }>;
+  /** A head where a value is expected. With `stateIndex` the bytes are the arguments of a notification. */
+  headRejects: Array<{ name: string; hex: string; stateIndex: number | null; reason: string }>;
+  /** A box and the chunks it is fetched in. */
+  chunkPlans: Array<{
+    name: string;
+    offset: number[];
+    size: number[];
+    elementSize: number;
+    maximumBytes: number;
+    limits: {
+      chunkSize: number;
+      localAllocation: number;
+      localPacket: number;
+      remoteAllocation: number;
+      remotePacket: number;
+    } | null;
+    chunks: FixtureBox[];
+  }>;
+  /** Modifications of one tensor property, with the change log and the answers of a reattach after each. */
+  regionLogs: Array<{
+    name: string;
+    shape: number[];
+    maximumEntries: number;
+    maximumBoxes: number;
+    steps: Array<{
+      op: "whole" | "region";
+      revision: string;
+      offset: number[] | null;
+      size: number[] | null;
+      floor: string | null;
+      log: Array<FixtureBox & { revision: string }>;
+      answers: Array<{ age: string; answer: "nothing" | "whole" | FixtureBox[] }>;
+    }>;
+  }>;
+  /** `GetPropertyRegion`: the arguments of the request and of the reply. */
+  regionReads: Array<{
+    name: string;
+    resourceId: number;
+    index: number;
+    dtype: DtypeName;
+    shape: number[];
+    whole: string;
+    offset: number[];
+    size: number[];
+    age: string;
+    request: string;
+    region: string;
+    reply: string;
+  }>;
+  /** `SetPropertyRegion`: the request, the reply, the tensor afterwards and the notification. */
+  regionWrites: Array<{
+    name: string;
+    resourceId: number;
+    index: number;
+    dtype: DtypeName;
+    shape: number[];
+    whole: string;
+    offset: number[];
+    size: number[];
+    patch: string;
+    base: string | null;
+    age: string;
+    generation: string;
+    revision: string;
+    recordedAt: string;
+    request: string;
+    reply: string;
+    after: string;
+    notification: string;
+  }>;
+  /** `ReattachResource`: requests with `Ages` and replies with `Regions`. */
+  reattach: Array<{
+    name: string;
+    kind: "request" | "reply";
+    link: string | null;
+    resourceId: number | null;
+    generation: string;
+    revision: string;
+    ages?: Array<[number, string]> | null;
+    regions?: Array<{
+      index: number;
+      age: string;
+      recordedAt: string;
+      base: string;
+      boxes: Array<JournalTensor & { offset: number[] }>;
+    }> | null;
+    payload: string;
+  }>;
+}
+
+interface FixtureBox {
+  offset: number[];
+  size: number[];
+}
+
+/** A value where a head may be: a value of the journal sections, or a head. */
+type StateValue = JournalValue | { head: { dtype: DtypeName; shape: number[] } };
+
+/** The state of a property in an attach or reattach reply. `index` is there in a reattach reply. */
+interface FixtureState {
+  index?: number;
+  age: string;
+  recordedAt: string;
+  value: StateValue;
+}
+
+/** The first eight arguments of a reattach reply. */
+interface ReattachHead {
+  resourceId: number;
+  typeDefId: string;
+  generation: string;
+  revision: string;
+  link: string;
+  hops: number;
+  reset: boolean;
+  properties: FixtureState[];
 }
 
 interface JournalCursor {
@@ -378,6 +538,100 @@ function expectSameNumbers(actual: unknown, expected: ArrayLike<number>): void {
   const list = actual as number[];
   expect(list.length).toBe(expected.length);
   for (let i = 0; i < expected.length; i++) expect(Object.is(list[i], expected[i])).toBe(true);
+}
+
+/** The age a proxy names for a copy it does not trust: no node has it. */
+const NO_NODE_HAS_THIS_AGE = "18446744073709551615";
+
+/** A property whose change log the `regionLogs` section follows on a real instance. */
+class LoggedTensor extends Resource {
+  @Export(t.tensor(t.f32)) accessor value: Tensor | null = null;
+}
+
+const describeTensor = (tensor: Tensor): JournalTensor => ({
+  dtype: TruIdentifier[tensor.element].toLowerCase() as DtypeName,
+  shape: [...tensor.shape],
+  data: hex(tensor.toBytes()),
+});
+
+/** A value where a head may be, as the composer takes it. */
+function stateValue(value: StateValue): unknown {
+  if ("head" in value) return new TensorHead(TruIdentifier[ELEMENT_OF[value.head.dtype]], value.head.shape);
+  return journalValue(value);
+}
+
+/** A value read from where a head may be, as the fixture writes it. */
+function describeState(value: unknown): StateValue {
+  if (value instanceof TensorHead)
+    return { head: { dtype: TruIdentifier[value.element].toLowerCase() as DtypeName, shape: [...value.shape] } };
+  return describeJournalValue(value);
+}
+
+/** The property values of an attach or reattach reply: with `indexed`, each is preceded by its index. */
+function composeStates(properties: FixtureState[], indexed: boolean): Uint8Array {
+  const parts: Uint8Array[] = [];
+  for (const property of properties) {
+    if (indexed) parts.push(compose(u16(property.index!)));
+    parts.push(compose(u64(BigInt(property.age))), compose(new Date(property.recordedAt)), compose(stateValue(property.value)));
+  }
+  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+interface ReadState {
+  index: number;
+  age: number;
+  date: Date;
+  value: unknown;
+}
+
+/** The readers a connection uses for the property values of an attach and of a reattach reply. */
+interface StateReader {
+  parsePropertyValueArray(
+    raw: Uint8Array,
+    typeDef: { properties: Array<{ index: number }> },
+    requestSequence: readonly bigint[],
+  ): Promise<ReadState[]>;
+  parsePropertyValueMap(raw: Uint8Array, requestSequence: readonly bigint[]): Promise<ReadState[]>;
+}
+
+const stateReader = (): StateReader => new EpConnection() as unknown as StateReader;
+
+const describeRead = (state: ReadState): FixtureState => ({
+  age: String(state.age),
+  recordedAt: state.date.toISOString(),
+  value: describeState(state.value),
+});
+
+/** The first eight arguments of a reattach reply. */
+function reattachHead(reply: ReattachHead): unknown[] {
+  return [
+    u32(reply.resourceId),
+    u64(BigInt(reply.typeDefId)),
+    bytes(reply.generation),
+    u64(BigInt(reply.revision)),
+    reply.link,
+    u8(reply.hops),
+    reply.reset,
+    composeStates(reply.properties, true),
+  ];
+}
+
+async function expectReattachHead(parsed: unknown[], reply: ReattachHead): Promise<void> {
+  expect(Number(parsed[0])).toBe(reply.resourceId);
+  expect(BigInt(parsed[1] as number | bigint)).toBe(BigInt(reply.typeDefId));
+  expect(hex(parsed[2] as Uint8Array)).toBe(reply.generation);
+  expect(BigInt(parsed[3] as number | bigint)).toBe(BigInt(reply.revision));
+  expect(parsed[4]).toBe(reply.link);
+  expect(Number(parsed[5])).toBe(reply.hops);
+  expect(parsed[6]).toBe(reply.reset);
+  const read = await stateReader().parsePropertyValueMap(parsed[7] as Uint8Array, []);
+  expect(read.map((state) => ({ index: state.index, ...describeRead(state) }))).toEqual(reply.properties);
 }
 
 describe("tensor conformance fixture (tensor-v1.json)", () => {
@@ -1019,6 +1273,495 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       }
       expect(thrown).toBeInstanceOf(RangeError);
       expect((thrown as Error).message).toBe(entry.message);
+    });
+  });
+
+  it("covers every required case of heads, chunks, change logs, region reads and writes, and reattach", () => {
+    for (const section of [
+      fixture.heads,
+      fixture.headRejects,
+      fixture.chunkPlans,
+      fixture.regionLogs,
+      fixture.regionReads,
+      fixture.regionWrites,
+      fixture.reattach,
+    ])
+      expect(new Set(section.map((d) => d.name)).size).toBe(section.length);
+
+    // A head in each of the four positions, and alone for every element type.
+    expect([...new Set(fixture.heads.map((d) => d.position))].sort()).toEqual([
+      "attach",
+      "propertyModified",
+      "propertyRegionModified",
+      "reattach",
+      "value",
+    ]);
+    const alone = fixture.heads.filter((d) => d.position === "value");
+    expect(new Set(alone.map((d) => d.dtype)).size).toBe(12);
+    expect(alone.some((d) => d.shape!.length === 0)).toBe(true);
+    // Elements no length field of a TDU has to hold.
+    expect(alone.some((d) => d.byteLength! > 0xffffffff)).toBe(true);
+    // Where a value parser fails, and where the reader of a notification does.
+    expect(fixture.headRejects.some((d) => d.stateIndex === null)).toBe(true);
+    expect(fixture.headRejects.some((d) => d.stateIndex === 5)).toBe(true);
+    expect(fixture.headRejects.some((d) => d.stateIndex === 7)).toBe(true);
+
+    // Chunks: one that fits, rows, a row that is too large, an element that is, nothing, a box, limits.
+    expect(fixture.chunkPlans.some((d) => d.chunks.length === 1)).toBe(true);
+    expect(fixture.chunkPlans.some((d) => d.chunks.length === 0)).toBe(true);
+    expect(fixture.chunkPlans.some((d) => d.elementSize > d.maximumBytes)).toBe(true);
+    expect(fixture.chunkPlans.some((d) => d.offset.some((start) => start > 0))).toBe(true);
+    expect(fixture.chunkPlans.filter((d) => d.limits !== null).length).toBeGreaterThanOrEqual(5);
+
+    // Change logs: every answer, a log that was merged, and one that a whole value ended.
+    const answers = fixture.regionLogs.flatMap((d) => d.steps.flatMap((step) => step.answers.map((a) => a.answer)));
+    expect(answers).toContain("nothing");
+    expect(answers).toContain("whole");
+    expect(answers.some((answer) => Array.isArray(answer) && answer.length > 1)).toBe(true);
+    expect(fixture.regionLogs.some((d) => d.steps.some((step) => step.op === "whole" && step.floor === null))).toBe(true);
+    expect(fixture.regionLogs.some((d) => d.steps.some((step) => step.log.length === d.maximumEntries))).toBe(true);
+
+    expect(new Set(fixture.regionReads.map((d) => d.dtype)).size).toBe(12);
+    expect(new Set(fixture.regionWrites.map((d) => d.dtype)).size).toBe(12);
+    expect(fixture.regionWrites.some((d) => d.base === null)).toBe(true);
+    expect(fixture.regionWrites.some((d) => d.base !== null)).toBe(true);
+
+    expect(fixture.reattach.some((d) => d.kind === "request" && d.ages === null)).toBe(true);
+    expect(fixture.reattach.some((d) => d.kind === "request" && d.ages?.some(([, age]) => age === NO_NODE_HAS_THIS_AGE))).toBe(true);
+    expect(fixture.reattach.some((d) => d.kind === "reply" && d.regions === null)).toBe(true);
+    expect(fixture.reattach.some((d) => d.kind === "reply" && d.regions?.some((delta) => delta.boxes.length > 1))).toBe(true);
+  });
+
+  it("contains what esiur-dotnet composes for the same values", () => {
+    const named = <T extends { name: string }>(section: T[], name: string): T => section.find((d) => d.name === name)!;
+    expect(named(fixture.heads, "float32-2x3").hex).toBe("880b490a020200000003000000");
+    expect(named(fixture.heads, "int16-4").hex).toBe("880749070104000000");
+    expect(named(fixture.heads, "float64-1000x768").hex).toBe("880b490d02e803000000030000");
+    expect(named(fixture.heads, "uint8-70000x3x2").hex).toBe("880f490303701101000300000002000000");
+    expect(named(fixture.regionReads, "float32-one-row").request).toBe("4a0e08070802880448080100c8020103");
+    expect(named(fixture.regionWrites, "float32-one-row").request).toMatch(
+      /^4a2408070802008804480801008817490a020100000003000000/,
+    );
+    expect(named(fixture.regionWrites, "float32-one-row").reply).toBe("080d");
+    expect(named(fixture.regionWrites, "float32-one-row-on-a-base").request).toMatch(
+      /^4a250807080208098804480801008817490a020100000003000000/,
+    );
+    expect(named(fixture.reattach, "request-an-untrusted-copy").payload).toMatch(
+      /881351060bc9020003c90a0587ffffffffffffffff$/,
+    );
+    expect(named(fixture.reattach, "reply-one-box").payload).toMatch(
+      /883a510601c90102c9324a30080d238000b796ab49de0808094a214a1f8804480801008817490a0201000000030000000000e0400000004100001041$/,
+    );
+  });
+
+  describe("heads", () => {
+    it.each(fixture.heads.filter((d) => d.position === "value"))("$name", async (entry) => {
+      const element = ELEMENT_OF[entry.dtype!];
+      const head = new TensorHead(TruIdentifier[element], entry.shape!);
+      expect(hex(compose(head))).toBe(entry.hex);
+      expect(head.byteLength).toBe(entry.byteLength);
+      expect(head.byteLength).toBe(head.length * elementWidth(element));
+
+      // Where a head may be, the bytes are that head.
+      const data = bytes(entry.hex!);
+      const read = await parseStateAsync(data, 0, null, undefined, null);
+      expect(read.length).toBe(data.length);
+      expect(read.value).toBeInstanceOf(TensorHead);
+      expect(describeState(read.value)).toEqual({ head: { dtype: entry.dtype, shape: entry.shape } });
+
+      // Anywhere else they are a tensor whose content is missing.
+      expect(() => parse(data)).toThrow();
+      await expect(parseAsync(data, 0, null, undefined, null)).rejects.toThrow();
+    });
+
+    it.each(fixture.heads.filter((d) => d.position === "propertyModified" || d.position === "propertyRegionModified"))(
+      "$name",
+      async (entry) => {
+        const element = TruIdentifier[ELEMENT_OF[entry.dtype!]];
+        const shape = entry.shape!;
+        const generation = bytes(entry.generation!);
+        const cursor = new ResourceCursor(new Uuid(generation), BigInt(entry.revision!));
+        const recordedAt = new Date(entry.recordedAt!);
+        const offset = entry.offset ?? undefined;
+        const base = BigInt(entry.base ?? "0");
+        const region = entry.position === "propertyRegionModified";
+        expect(entry.action).toBe(
+          region ? EpPacketNotification.PropertyRegionModified : EpPacketNotification.PropertyModified,
+        );
+
+        // A node that holds the elements sends the head to a peer whose limits they pass.
+        const tensor = Tensor.zeros(element, shape);
+        const shared = new SharedPropertyPacket(entry.resourceId!, entry.index!, tensor, offset, cursor, recordedAt, base);
+        expect(shared.isRegion).toBe(region);
+        expect(shared.headOnly).toBe(false);
+        expect(shared.needsHead(0, 0, 0)).toBe(false);
+        expect(shared.needsHead(0, shared.elementBytes, 0)).toBe(false);
+        expect(shared.needsHead(shared.elementBytes, 0, 0)).toBe(false);
+        if (shared.elementBytes > 1) {
+          expect(shared.needsHead(0, shared.elementBytes - 1, 0)).toBe(true);
+          expect(shared.needsHead(shared.elementBytes - 1, 0, 0)).toBe(true);
+        }
+        expect(hex(shared.getHead())).toBe(entry.packet);
+        expect(shared.getHead()).toBe(shared.getHead());
+
+        // A relay that holds a head itself has nothing else to send.
+        const relayed = new SharedPropertyPacket(
+          entry.resourceId!,
+          entry.index!,
+          new TensorHead(element, shape),
+          offset,
+          cursor,
+          recordedAt,
+          base,
+        );
+        expect(relayed.headOnly).toBe(true);
+        expect(relayed.needsHead(0, 0, 0)).toBe(true);
+        expect(relayed.elementBytes).toBe(shared.elementBytes);
+        expect(hex(relayed.get())).toBe(entry.packet);
+
+        // The general composer gives the same bytes for the same arguments.
+        const args: unknown[] = [u32(entry.resourceId!), generation, u64(cursor.revision), recordedAt, u16(entry.index!)];
+        if (offset) args.push(u64(base), typedList(t.u32, offset));
+        args.push(new TensorHead(element, shape));
+        expect(entry.packet!.slice(0, 2)).toBe(region ? "22" : "20");
+        expect(hex(compose(args))).toBe(entry.packet!.slice(2));
+
+        // The reader of the notification takes a head as its value, and a value parser does not.
+        const data = bytes(entry.packet!);
+        const stateIndex = region ? 7 : 5;
+        const parsed = (await parseNotificationAsync(data, 1, stateIndex, null, undefined, null)) as unknown[];
+        expect(parsed).toHaveLength(stateIndex + 1);
+        expect(Number(parsed[0])).toBe(entry.resourceId);
+        expect(hex(parsed[1] as Uint8Array)).toBe(entry.generation);
+        expect(BigInt(parsed[2] as number | bigint)).toBe(BigInt(entry.revision!));
+        expect((parsed[3] as Date).toISOString()).toBe(entry.recordedAt);
+        expect(Number(parsed[4])).toBe(entry.index);
+        if (region) {
+          expect(BigInt(parsed[5] as number | bigint)).toBe(base);
+          expect(parsed[6]).toEqual(entry.offset);
+        }
+        expect(describeState(parsed[stateIndex])).toEqual({ head: { dtype: entry.dtype, shape } });
+        expect(() => parse(data, 1)).toThrow();
+      },
+    );
+
+    it.each(fixture.heads.filter((d) => d.position === "attach"))("$name", async (entry) => {
+      const properties = entry.properties!;
+      const args: unknown[] = [
+        u64(BigInt(entry.typeDefId!)),
+        bytes(entry.generation!),
+        u64(BigInt(entry.revision!)),
+        entry.link,
+        u8(entry.hops!),
+        composeStates(properties, false),
+      ];
+      expect(hex(compose(args))).toBe(entry.payload);
+
+      // And as the proxy reads the reply: the values in the order of the properties of the type.
+      const parsed = parse(bytes(entry.payload!)) as unknown[];
+      expect(parsed).toHaveLength(6);
+      expect(BigInt(parsed[0] as number | bigint)).toBe(BigInt(entry.typeDefId!));
+      expect(hex(parsed[1] as Uint8Array)).toBe(entry.generation);
+      expect(BigInt(parsed[2] as number | bigint)).toBe(BigInt(entry.revision!));
+      expect(parsed[3]).toBe(entry.link);
+      expect(Number(parsed[4])).toBe(entry.hops);
+      const read = await stateReader().parsePropertyValueArray(
+        parsed[5] as Uint8Array,
+        { properties: properties.map((_, index) => ({ index })) },
+        [],
+      );
+      expect(read.map((state) => state.index)).toEqual(properties.map((_, index) => index));
+      expect(read.map(describeRead)).toEqual(properties);
+      expect(read.some((state) => state.value instanceof TensorHead)).toBe(true);
+    });
+
+    it.each(fixture.heads.filter((d) => d.position === "reattach"))("$name", async (entry) => {
+      const head = entry as ReattachHead;
+      expect(hex(compose(reattachHead(head)))).toBe(entry.payload);
+      const parsed = parse(bytes(entry.payload!)) as unknown[];
+      expect(parsed).toHaveLength(8);
+      await expectReattachHead(parsed, head);
+    });
+  });
+
+  describe("heads where a value is expected", () => {
+    it.each(fixture.headRejects)("$name", async (entry) => {
+      const data = bytes(entry.hex);
+      if (entry.stateIndex === null) {
+        expect(() => parse(data)).toThrow();
+        await expect(parseAsync(data, 0, null, undefined, null)).rejects.toThrow();
+        // Not where a head may be either, unless the bytes are a head and nothing else.
+        const alone = await parseStateAsync(data, 0, null, undefined, null).then(
+          (read) => read.value,
+          () => undefined,
+        );
+        expect(alone === undefined || alone instanceof TensorHead).toBe(true);
+        expect(alone instanceof TensorHead).toBe(entry.name === "as-a-value");
+      } else {
+        await expect(parseNotificationAsync(data, 0, entry.stateIndex, null, undefined, null)).rejects.toThrow();
+        expect(() => parse(data)).toThrow();
+      }
+    });
+  });
+
+  describe("chunk plans", () => {
+    it.each(fixture.chunkPlans)("$name", (entry) => {
+      const plain = (boxes: ReadonlyArray<{ offset: readonly number[]; size: readonly number[] }>) =>
+        boxes.map((box) => ({ offset: [...box.offset], size: [...box.size] }));
+      expect(plain(TensorChunks.planBox(entry.offset, entry.size, entry.elementSize, entry.maximumBytes))).toEqual(
+        entry.chunks,
+      );
+      if (entry.offset.every((start) => start === 0))
+        expect(plain(TensorChunks.plan(entry.size, entry.elementSize, entry.maximumBytes))).toEqual(entry.chunks);
+
+      // The chunks are the box, in row-major order, and none of them is larger than the bound.
+      const count = (size: number[]): number => size.reduce((a, b) => a * b, 1);
+      const most = Math.max(1, Math.floor(entry.maximumBytes / entry.elementSize));
+      for (const chunk of entry.chunks) expect(count(chunk.size)).toBeLessThanOrEqual(most);
+      expect(entry.chunks.reduce((sum, chunk) => sum + count(chunk.size), 0)).toBe(count(entry.size));
+
+      if (entry.limits) {
+        // The bound a connection with these limits takes for its chunks.
+        const connection = new EpConnection();
+        connection.warehouse = new Warehouse();
+        connection.warehouse.configuration.parser.maximumAllocationSize = entry.limits.localAllocation;
+        connection.warehouse.configuration.parser.maximumPacketSize = entry.limits.localPacket;
+        const remote = (connection as unknown as { remoteHeaders: Map<EpAuthPacketHeader, unknown> }).remoteHeaders;
+        remote.set(EpAuthPacketHeader.MaximumAllocationSize, entry.limits.remoteAllocation);
+        remote.set(EpAuthPacketHeader.MaximumPacketSize, entry.limits.remotePacket);
+        connection.tensorChunkSize = entry.limits.chunkSize;
+        expect(connection.chunkBytes).toBe(entry.maximumBytes);
+      }
+    });
+  });
+
+  describe("change logs", () => {
+    it.each(fixture.regionLogs)("$name", async (entry) => {
+      // The log alone.
+      let log: RegionLog | null = null;
+      let age = 0;
+      const answerOf = (proxyAge: bigint): "nothing" | "whole" | FixtureBox[] => {
+        if (proxyAge === BigInt(age)) return "nothing";
+        if (proxyAge > BigInt(age) || log === null) return "whole";
+        const boxes = log.since(Number(proxyAge), entry.shape, entry.maximumBoxes);
+        return boxes ? boxes.map((box) => ({ offset: [...box.offset], size: [...box.size] })) : "whole";
+      };
+
+      // And a resource of a node, whose instance keeps the log and answers a reattach from it.
+      const warehouse = new Warehouse();
+      await warehouse.put("sys", new MemoryStore());
+      const holder = new LoggedTensor();
+      holder.value = Tensor.zeros(t.f32, entry.shape);
+      const node = await warehouse.put("sys/logged", holder);
+      const instance = node.instance!;
+      const index = warehouse.getTypeDef(LoggedTensor).getPropertyByName("value")!.index;
+      instance.maximumRegionLogEntries = entry.maximumEntries;
+      expect(instance.getAge(index)).toBe(0);
+
+      for (const step of entry.steps) {
+        const revision = Number(step.revision);
+        if (step.op === "whole") {
+          log = null;
+          node.value = Tensor.zeros(t.f32, entry.shape);
+        } else {
+          log ??= new RegionLog(age);
+          log.add(revision, step.offset!, step.size!, entry.maximumEntries);
+          instance.modifiedRegion("value", step.offset!, step.size!);
+        }
+        age = revision;
+
+        const describe = (held: RegionLog | null | undefined) => ({
+          floor: held ? String(held.floor) : null,
+          log: (held?.entries ?? []).map((item) => ({
+            revision: String(item.revision),
+            offset: [...item.offset],
+            size: [...item.size],
+          })),
+        });
+        expect(describe(log)).toEqual({ floor: step.floor, log: step.log });
+        expect(instance.getAge(index)).toBe(revision);
+        expect(describe(instance.getRegionLog(index))).toEqual({ floor: step.floor, log: step.log });
+
+        for (const { age: proxyAge, answer } of step.answers) {
+          expect(answerOf(BigInt(proxyAge))).toEqual(answer);
+
+          const delta = instance.serializeDelta(
+            0n,
+            undefined,
+            new Map([[index, BigInt(proxyAge)]]),
+            entry.maximumBoxes,
+          );
+          const whole = delta.properties.some((state) => state.index === index);
+          const boxes = delta.regions?.get(index);
+          if (answer === "nothing") {
+            expect(whole).toBe(false);
+            expect(boxes).toBeUndefined();
+          } else if (answer === "whole") {
+            expect(whole).toBe(true);
+            expect(boxes).toBeUndefined();
+          } else {
+            expect(whole).toBe(false);
+            expect(boxes!.age).toBe(revision);
+            expect(BigInt(boxes!.base)).toBe(BigInt(proxyAge));
+            expect(boxes!.boxes.map((box) => ({ offset: [...box.offset], size: [...box.value.shape] }))).toEqual(answer);
+          }
+        }
+      }
+    });
+  });
+
+  describe("region reads", () => {
+    it.each(fixture.regionReads)("$name", async (entry) => {
+      const element = ELEMENT_OF[entry.dtype];
+      const whole = tensorOf(element, entry.shape, entry.whole);
+
+      // The request as a proxy sends it, answered with the reply of the fixture.
+      const connection = new EpConnection();
+      const sent: unknown[][] = [];
+      connection.sendRequest = (...request: unknown[]) => {
+        sent.push(request);
+        return AsyncReply.fromResult(parse(bytes(entry.reply)));
+      };
+      const read = await connection.sendGetPropertyRegion(entry.resourceId, entry.index, entry.offset, entry.size);
+      expect(sent).toHaveLength(1);
+      expect(sent[0][0]).toBe(EpPacketRequest.GetPropertyRegion);
+      expect(hex(compose(sent[0].slice(1)))).toBe(entry.request);
+      expect(read.age).toBe(Number(entry.age));
+      expectTensor(read.value, { element, shape: entry.size, dataHex: entry.region });
+
+      // The node reads the request and answers with the elements and the age of one moment.
+      const asked = parse(bytes(entry.request)) as unknown[];
+      expect(asked).toHaveLength(4);
+      expect(Number(asked[0])).toBe(entry.resourceId);
+      expect(Number(asked[1])).toBe(entry.index);
+      expect(asked[2]).toEqual(entry.offset);
+      expect(asked[3]).toEqual(entry.size);
+      const region = whole.copyRegion(asked[2] as number[], asked[3] as number[]);
+      expect(hex(region.toBytes())).toBe(entry.region);
+      expect(hex(compose([u64(BigInt(entry.age)), region]))).toBe(entry.reply);
+    });
+  });
+
+  describe("region writes", () => {
+    it.each(fixture.regionWrites)("$name", async (entry) => {
+      const element = ELEMENT_OF[entry.dtype];
+      const patch = tensorOf(element, entry.size, entry.patch);
+
+      // The request as a proxy sends it, answered with the reply of the fixture.
+      const connection = new EpConnection();
+      const sent: unknown[][] = [];
+      connection.sendRequest = (...request: unknown[]) => {
+        sent.push(request);
+        return AsyncReply.fromResult(parse(bytes(entry.reply)));
+      };
+      const revision = await connection.sendSetPropertyRegion(
+        entry.resourceId,
+        entry.index,
+        entry.base === null ? null : BigInt(entry.base),
+        entry.offset,
+        patch,
+      );
+      expect(sent).toHaveLength(1);
+      expect(sent[0][0]).toBe(EpPacketRequest.SetPropertyRegion);
+      expect(hex(compose(sent[0].slice(1)))).toBe(entry.request);
+      expect(revision).toBe(Number(entry.revision));
+      expect(hex(compose(u64(BigInt(entry.revision))))).toBe(entry.reply);
+
+      // The node applies what the request holds.
+      const asked = parse(bytes(entry.request)) as unknown[];
+      expect(asked).toHaveLength(5);
+      expect(Number(asked[0])).toBe(entry.resourceId);
+      expect(Number(asked[1])).toBe(entry.index);
+      if (entry.base === null) expect(asked[2]).toBeNull();
+      else expect(BigInt(asked[2] as number | bigint)).toBe(BigInt(entry.base));
+      expect(asked[3]).toEqual(entry.offset);
+      expectTensor(asked[4], { element, shape: entry.size, dataHex: entry.patch });
+      // A conditional write is applied because the property is at the revision it names.
+      if (entry.base !== null) expect(entry.base).toBe(entry.age);
+      const tensor = tensorOf(element, entry.shape, entry.whole);
+      tensor.assignRegion(new TensorRegion(asked[3] as number[], asked[4] as Tensor));
+      expect(hex(tensor.toBytes())).toBe(entry.after);
+
+      // Every subscriber is told with the notification of any region; its base is the age before the write.
+      const cursor = new ResourceCursor(new Uuid(bytes(entry.generation)), BigInt(entry.revision));
+      const shared = new SharedPropertyPacket(
+        entry.resourceId,
+        entry.index,
+        patch,
+        entry.offset,
+        cursor,
+        new Date(entry.recordedAt),
+        BigInt(entry.age),
+      );
+      expect(hex(shared.get())).toBe(entry.notification);
+    });
+  });
+
+  describe("reattach", () => {
+    it.each(fixture.reattach.filter((d) => d.kind === "request"))("$name", (entry) => {
+      const args: unknown[] = [
+        entry.link ?? u32(entry.resourceId!),
+        bytes(entry.generation),
+        u64(BigInt(entry.revision)),
+      ];
+      if (entry.ages)
+        args.push(typedMap(t.u16, t.u64, new Map(entry.ages.map(([index, age]) => [index, BigInt(age)]))));
+      expect(hex(compose(args))).toBe(entry.payload);
+
+      const parsed = parse(bytes(entry.payload)) as unknown[];
+      expect(parsed).toHaveLength(entry.ages ? 4 : 3);
+      if (entry.link !== null) expect(parsed[0]).toBe(entry.link);
+      else expect(Number(parsed[0])).toBe(entry.resourceId);
+      expect(hex(parsed[1] as Uint8Array)).toBe(entry.generation);
+      expect(BigInt(parsed[2] as number | bigint)).toBe(BigInt(entry.revision));
+      if (entry.ages) {
+        expect(parsed[3]).toBeInstanceOf(Map);
+        expect(
+          [...(parsed[3] as Map<number, number | bigint>)].map(([index, age]) => [Number(index), String(BigInt(age))]),
+        ).toEqual(entry.ages);
+      }
+    });
+
+    it.each(fixture.reattach.filter((d) => d.kind === "reply"))("$name", async (entry) => {
+      const head = entry as unknown as ReattachHead;
+      const args = reattachHead(head);
+      if (entry.regions)
+        args.push(
+          typedMap(
+            t.u16,
+            t.dynamic,
+            new Map(
+              entry.regions.map((delta) => [
+                delta.index,
+                [
+                  u64(BigInt(delta.age)),
+                  new Date(delta.recordedAt),
+                  u64(BigInt(delta.base)),
+                  delta.boxes.map((box) => [typedList(t.u32, box.offset), journalTensor(box)]),
+                ],
+              ]),
+            ),
+          ),
+        );
+      expect(hex(compose(args))).toBe(entry.payload);
+
+      const parsed = parse(bytes(entry.payload)) as unknown[];
+      expect(parsed).toHaveLength(entry.regions ? 9 : 8);
+      await expectReattachHead(parsed, head);
+      if (entry.regions) {
+        expect(parsed[8]).toBeInstanceOf(Map);
+        const read = [...(parsed[8] as Map<number, unknown[]>)].map(([index, delta]) => ({
+          index: Number(index),
+          age: String(BigInt(delta[0] as number | bigint)),
+          recordedAt: (delta[1] as Date).toISOString(),
+          base: String(BigInt(delta[2] as number | bigint)),
+          boxes: (delta[3] as unknown[][]).map(([offset, value]) => {
+            expect(value).toBeInstanceOf(Tensor);
+            return { offset: [...(offset as number[])].map(Number), ...describeTensor(value as Tensor) };
+          }),
+        }));
+        expect(read).toEqual(entry.regions);
+      }
     });
   });
 });

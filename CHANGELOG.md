@@ -31,6 +31,31 @@ Tensor values and region updates. The design, the wire vectors and the benchmark
   only to a copy at that revision and otherwise takes the whole state by reattach. A modification
   carries `region` and `baseAge` beside the whole value. `tensor.copyRegion` and
   `tensor.assignRegion` are public.
+- **Tensors beyond one packet** (`docs/tensor-large.md`). A node sends a tensor that is too large
+  for the peer as a *head*: the descriptor and no elements. That is one over the peer's allocation
+  limit or the node's `inlineTensorLimit`, and in an attach or reattach reply the largest ones
+  until the tensors sent whole are at most half of the peer's packet limit. A proxy property that
+  holds a head is unloaded and reads as `undefined`: `resource.getTensorHead(name)` gives the
+  element type and shape, `loadTensor(name, { onProgress })` fetches the elements in chunks with
+  the new request `GetPropertyRegion` (0x6) while region updates keep arriving,
+  `getRegion(name, offset, size)` fetches one box without loading, and `unloadTensor(name)` gives
+  the memory back. The connection options `maximumTensorSize` (load up to that size without being
+  asked), `tensorChunkSize` and `tensorFetchWindow` tune it. A modification carries `head`.
+- **Region writes from a client** (`docs/tensor-region-writes.md`). `@RegionWritable()` on a
+  tensor property lets a peer change a box of it with the new request `SetPropertyRegion` (0x5):
+  `resource.setRegion(name, offset, value, { baseAge })` returns the new revision. With `baseAge`
+  the write is refused with the new `ExceptionCode.RevisionConflict` unless the node is still at
+  that revision (`resource.getAge(name)`). A resource refuses a write in
+  `onRegionWriting(name, region, sender)` (`IRegionWriteHandler`). The proxy does not change its
+  own copy: the change comes back as a region update, in order with everyone else's.
+- **Regions on reattach** (`docs/tensor-reattach.md`). A reattach names the age of each tensor the
+  proxy holds, and the node answers a tensor that changed in part with the boxes that changed
+  instead of the whole value, from a change log it keeps for each tensor property
+  (`instance.maximumRegionLogEntries`, 64; `connection.maximumRegionDeltaBoxes`, 16).
+  `reattachWithAges` names the age of every property. A modification raised by a reattach carries
+  `regions`.
+- A request whose code a node does not handle is answered with the error `NotSupported` instead
+  of silence.
 - **Delivery.** A property notification whose value is a tensor or a region is composed once and
   shared by every connection. A connection whose socket buffer passes the high mark stops queueing
   property notifications: the property becomes stale on that connection and is sent once, whole
@@ -71,6 +96,13 @@ Tensor values and region updates. The design, the wire vectors and the benchmark
   whole values and regions. `PropertyRegionModified` is refused as a filter.
 - Regenerate the interfaces of a node that declares tensors, so that the members are typed
   `Tensor`.
+- A tensor property of a remote resource can be `undefined` while it is unloaded. Code that reads
+  large tensors calls `loadTensor` or sets `maximumTensorSize` on the connection; the default
+  loads nothing by itself.
+- A tensor too large for a subscriber no longer makes the property stale on its connection: the
+  subscriber receives a head.
+- The ages of an attach and a reattach reply, and the ids of a reattach, are now sent as `UInt64`
+  and `UInt32` whatever their value, as esiur-dotnet sends them.
 
 ## Unreleased (3.2.0)
 

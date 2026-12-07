@@ -12,7 +12,14 @@ import { EpPacketRequest } from "../net/packets/EpPacketRequest.js";
 import { EpPacketReply } from "../net/packets/EpPacketReply.js";
 import { EpPacketNotification } from "../net/packets/EpPacketNotification.js";
 import type { PlainTdu } from "../data/PlainTdu.js";
-import { compose, parse, parseAsync, parseSyncTdu } from "../data/Codec.js";
+import {
+  compose,
+  parse,
+  parseAsync,
+  parseNotificationAsync,
+  parseStateAsync,
+  parseSyncTdu,
+} from "../data/Codec.js";
 import { TduIdentifier } from "../data/TduIdentifier.js";
 import { TduClass } from "../data/TduClass.js";
 import { ParsedTdu } from "../data/ParsedTdu.js";
@@ -25,7 +32,7 @@ import { getUint32, getUint64, merge, uint32ToBytes } from "../data/DC.js";
 import { Endian } from "../data/Endian.js";
 import { typedList, typedMap } from "../data/descriptors.js";
 import { t } from "../data/descriptors.js";
-import { u8, u16, u64 } from "../data/widths.js";
+import { u8, u16, u32, u64 } from "../data/widths.js";
 import { Uuid } from "../data/Uuid.js";
 import { ResourceId } from "../data/ResourceId.js";
 import { WSocket } from "../net/sockets/WSocket.js";
@@ -63,15 +70,20 @@ import {
 import { TypeDef, type MemberTemplate, type FunctionTemplate } from "../resource/template.js";
 import type { IResource } from "../resource/IResource.js";
 import "../resource/resources.js";
-import { isDynamicResource } from "../resource/IDynamicResource.js";
+import {
+  isDynamicRegionResource,
+  isDynamicResource,
+  type TensorRegionRead,
+} from "../resource/IDynamicResource.js";
 import { LocalTypeDef } from "../resource/typedef.js";
 import { typeDefInfoFromTypeDef } from "../resource/typeDefInfoCompose.js";
 import { ResourceCursor } from "../resource/ResourceCursor.js";
 import { castArguments, castPropertyValue, castReturnValue } from "../resource/declaredValues.js";
 import { TensorDeclarationError, castToDeclared, isCastDeclaration } from "../data/TensorCast.js";
 import { Tensor } from "../data/Tensor.js";
+import { TensorHead } from "../data/TensorHead.js";
 import { TensorRegion, readRegionOffset } from "../data/TensorRegion.js";
-import type { Instance, PropertyModificationInfo } from "../resource/Instance.js";
+import type { Instance, PropertyModificationInfo, PropertyState } from "../resource/Instance.js";
 import { SharedPropertyPacket, sharedModification } from "./SharedPropertyPacket.js";
 import {
   ResourceJournalEntryKind,
@@ -174,6 +186,14 @@ export interface EpConnectionOptions {
   authenticationTimeoutMs?: number;
   /** .NET-compatible alias for {@link authenticationTimeoutMs}. */
   AuthenticationTimeoutMs?: number;
+  /** See {@link EpConnection.maximumTensorSize}. Default 0: nothing loads by itself. */
+  maximumTensorSize?: number;
+  /** See {@link EpConnection.tensorChunkSize}. Default 1 MiB. */
+  tensorChunkSize?: number;
+  /** See {@link EpConnection.tensorFetchWindow}. Default 4. */
+  tensorFetchWindow?: number;
+  /** See {@link EpConnection.reattachWithAges}. Default false. */
+  reattachWithAges?: boolean;
 }
 
 /** .NET-compatible connection context accepted by `Warehouse.get` and `EpConnection.connect`. */
@@ -339,6 +359,55 @@ export class EpConnection extends NetworkConnection {
   private readonly typeDefsFetchBlockedOn = new Map<bigint, Set<bigint>>();
   /** Server-side notification subscriptions (instance id → unsubscribe). */
   private readonly subscriptions = new Map<number, () => void>();
+
+  // ---- tensors beyond one packet, region writes and regions on reattach ----
+  // (docs/tensor-large.md, docs/tensor-region-writes.md, docs/tensor-reattach.md)
+
+  /**
+   * A tensor the node sent without its elements is loaded without being asked for when it is
+   * at most this many bytes. With the default of 0 nothing loads by itself: the property reads
+   * as null until {@link EpResource.loadTensor} is called.
+   */
+  maximumTensorSize = 0;
+  /** Target size in bytes of a chunk asked for while a tensor loads. */
+  tensorChunkSize = 1024 * 1024;
+  /** Chunk requests a loading tensor keeps outstanding. */
+  tensorFetchWindow = 4;
+  /** Boxes in the region delta of one property of a reattach reply. */
+  maximumRegionDeltaBoxes = 16;
+  /**
+   * Sends the age of every property with a reattach, and not only of the tensors, so that a
+   * copy that is behind is repaired whatever its type (docs/tensor-reattach.md).
+   */
+  reattachWithAges = false;
+  /**
+   * A tensor of more bytes than this is sent to the peer as a head, without its elements,
+   * whatever the peer allows (docs/tensor-large.md). 0, the default, leaves the decision to the
+   * limits the peer advertises. A server gives its own value to the connections it accepts.
+   */
+  inlineTensorLimit = 0;
+
+  /**
+   * @internal The size of a chunk on this connection: the configured target, and never more
+   * than what either side accepts in one value or in half a packet.
+   */
+  get chunkBytes(): number {
+    let bytes = Math.max(Math.trunc(this.tensorChunkSize), 1);
+    const bound = (limit: number, divisor: number): void => {
+      if (limit > 0 && Math.floor(limit / divisor) < bytes) bytes = Math.floor(limit / divisor);
+    };
+
+    const local = this.warehouse?.configuration.parser ?? this.defaultParserConfiguration;
+    bound(local.maximumAllocationSize, 1);
+    bound(local.maximumPacketSize, 2);
+    bound(this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize), 1);
+    bound(this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize), 2);
+
+    return Math.max(bytes, 1);
+  }
+
+  /** Requests whose reply is handed over in the order of the notifications. */
+  private readonly orderedRequests = new Set<number>();
 
   // ---- delivery of property notifications (docs/tensor-type.md, "Delivery") ----
   //
@@ -617,6 +686,10 @@ export class EpConnection extends NetworkConnection {
         throw new RangeError("authenticationTimeoutMs must be a non-negative finite number.");
       this.authenticationTimeoutMs = authenticationTimeoutMs;
     }
+    if (options.maximumTensorSize != null) this.maximumTensorSize = options.maximumTensorSize;
+    if (options.tensorChunkSize != null) this.tensorChunkSize = options.tensorChunkSize;
+    if (options.tensorFetchWindow != null) this.tensorFetchWindow = options.tensorFetchWindow;
+    if (options.reattachWithAges != null) this.reattachWithAges = options.reattachWithAges;
   }
 
   private async openClientSocket(url: string, useEsiurDefaultPort = true): Promise<void> {
@@ -1429,6 +1502,66 @@ export class EpConnection extends NetworkConnection {
   }
 
   /**
+   * @internal Write a region of tensor property `index` (docs/tensor-region-writes.md). With
+   * `baseAge` the node applies the write only if the property is still at that revision. The
+   * reply is the revision the write was given.
+   */
+  sendSetPropertyRegion(
+    instanceId: number,
+    index: number,
+    baseAge: number | bigint | undefined | null,
+    offset: readonly number[],
+    value: Tensor,
+  ): AsyncReply<number> {
+    return this.sendRequest(
+      EpPacketRequest.SetPropertyRegion,
+      u32(instanceId),
+      u16(index),
+      baseAge == null ? null : u64(BigInt(baseAge)),
+      typedList(t.u32, [...offset]),
+      value,
+    ).then((revision) => asNumber(revision));
+  }
+
+  /**
+   * @internal Read a region of tensor property `index` of an attached resource
+   * (docs/tensor-large.md). The answer is handed over through the queue that orders the
+   * notifications of this connection: a callback of the returned reply runs after every
+   * modification that precedes the answer on the wire has been applied, and before any later
+   * one is.
+   */
+  sendGetPropertyRegion(
+    instanceId: number,
+    index: number,
+    offset: readonly number[],
+    size: readonly number[],
+  ): AsyncReply<TensorRegionRead> {
+    const before = this.callbackCounter;
+    const request = this.sendRequest(
+      EpPacketRequest.GetPropertyRegion,
+      u32(instanceId),
+      u16(index),
+      typedList(t.u32, [...offset]),
+      typedList(t.u32, [...size]),
+    );
+    // A request that was sent has the newest callback id.
+    if (this.callbackCounter !== before && this.requests.get(this.callbackCounter) === request)
+      this.orderedRequests.add(this.callbackCounter);
+
+    return request.then((reply) => {
+      const args = Array.isArray(reply) ? (reply as unknown[]) : [];
+      const region = args[1];
+      if (!(region instanceof Tensor))
+        throw new AsyncException(
+          ErrorType.Management,
+          ExceptionCode.ParseError,
+          "The reply to a region read carried no tensor.",
+        );
+      return { age: asNumber(args[0]), value: region };
+    });
+  }
+
+  /**
    * Subscribe to event `index` on the resource with `instanceId` — required
    * before the server pushes `EventOccurred` notifications for events where
    * {@link RemoteEventDef.subscribable} is true (`autoDelivered` events are
@@ -2136,6 +2269,9 @@ export class EpConnection extends NetworkConnection {
       }
 
       this.attachedResources.set(instanceId, resource);
+      // Tensors within the connection's bound are loaded before the attach completes, so
+      // typed code finds them (docs/tensor-large.md).
+      await resource.loadWanted();
       return EpResource.createProxy(resource);
   }
 
@@ -2304,16 +2440,23 @@ export class EpConnection extends NetworkConnection {
     cursor: ResourceCursor,
     resource: EpResource,
   ): AsyncReply<EpResource> {
-    return this.sendRequest(
-      EpPacketRequest.ReattachResource,
-      resourceLinkOrId,
+    // The age of each tensor this proxy holds, so that the node answers with the elements
+    // that changed and not with the tensor (docs/tensor-reattach.md).
+    const proxyAges = resource.reattachAges(this.reattachWithAges);
+    const args: unknown[] = [
+      typeof resourceLinkOrId === "number" ? u32(resourceLinkOrId) : resourceLinkOrId,
       cursor.generation.data,
       u64(cursor.revision),
-    ).then(async (reply) => {
+    ];
+    if (proxyAges) args.push(typedMap(t.u16, t.u64, proxyAges));
+
+    return this.sendRequest(EpPacketRequest.ReattachResource, ...args).then(async (reply) => {
       const list = reply as unknown[];
       const oldId = resource.instanceId;
       const resolvedId = asNumber(list[0]);
       const remoteCursor = cursorFromWire(list[2], list[3]);
+      const sameGeneration =
+        !resource.cursor.isEmpty && resource.cursor.generation.equals(remoteCursor.generation);
       resource.setRemoteIdentity({
         instanceId: resolvedId,
         typeDefId: asBigInt(list[1]),
@@ -2324,10 +2467,11 @@ export class EpConnection extends NetworkConnection {
       });
 
       const raw = list[7] as Uint8Array | undefined;
-      if (raw)
-        resource.applyDelta(
-          await this.parsePropertyValueMap(raw, [BigInt(resolvedId)]),
-        );
+      // The ninth item has the boxes of the tensors that changed in part.
+      resource.applyDelta(
+        raw ? await this.parsePropertyValueMap(raw, [BigInt(resolvedId)]) : [],
+        sameGeneration ? list[8] : undefined,
+      );
       resource.needsFullReattach = false;
 
       if (resolvedId !== oldId) {
@@ -2453,7 +2597,7 @@ export class EpConnection extends NetworkConnection {
         requestSequence,
       );
       offset += date.length;
-      const value = await parseAsync(
+      const value = await parseStateAsync(
         raw,
         offset,
         this.warehouse,
@@ -2502,7 +2646,7 @@ export class EpConnection extends NetworkConnection {
         requestSequence,
       );
       offset += date.length;
-      const value = await parseAsync(
+      const value = await parseStateAsync(
         raw,
         offset,
         this.warehouse,
@@ -2527,56 +2671,91 @@ export class EpConnection extends NetworkConnection {
     const instance = resource.instance;
     const dyn = isDynamicResource(resource) ? resource : undefined;
     const bag = resource as unknown as Record<string, unknown>;
+    const values = instance.definition.properties.map((p) => ({
+      value: declaredWireValue(p.valueType, dyn ? dyn.getResourceProperty(p.index) : bag[p.name]),
+    }));
+    // A tensor the peer's limits refuse travels as a head, so that the resource attaches
+    // whatever it holds (docs/tensor-large.md).
+    this.applyHeads(values);
+
     const parts: Uint8Array[] = [];
-    for (const p of instance.definition.properties) {
-      parts.push(compose(instance.getAge(p.index) ?? 0, this.warehouse, this));
+    instance.definition.properties.forEach((p, at) => {
+      parts.push(compose(u64(BigInt(instance.getAge(p.index) ?? 0)), this.warehouse, this));
       parts.push(compose(instance.getModificationDate(p.index) ?? new Date(0), this.warehouse, this));
-      parts.push(
-        compose(
-          declaredWireValue(p.valueType, dyn ? dyn.getResourceProperty(p.index) : bag[p.name]),
-          this.warehouse,
-          this,
-        ),
-      );
-    }
+      parts.push(compose(values[at].value, this.warehouse, this));
+    });
     return merge(...parts);
   }
 
   /**
-   * The properties modified after a revision, and those in `always` whatever their age; every
-   * property when `sinceRevision` is not given.
+   * Decides, for the property values of an attach or reattach reply, which tensors travel as
+   * heads (docs/tensor-large.md, "Node: head or inline"): one that passes the peer's allocation
+   * limit or this node's inline limit, and then the largest ones until the tensors left inline
+   * are at most half of the peer's packet limit.
+   *
+   * @param alreadyInline bytes of tensor elements the reply holds besides these values
+   */
+  private applyHeads(values: Array<{ value: unknown }>, alreadyInline = 0): void {
+    const allocation = this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize);
+    const packet = this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize);
+    const inlineLimit = this.inlineTensorLimit;
+
+    const inline: Array<{ index: number; bytes: number }> = [];
+    let total = alreadyInline;
+
+    for (let i = 0; i < values.length; i++) {
+      const value = values[i].value;
+      const bytes = value instanceof Tensor ? value.data.byteLength : 0;
+      if (bytes === 0) continue;
+
+      if ((allocation > 0 && bytes > allocation) || (inlineLimit > 0 && bytes > inlineLimit)) {
+        values[i].value = TensorHead.of(value as Tensor);
+        continue;
+      }
+
+      inline.push({ index: i, bytes });
+      total += bytes;
+    }
+
+    const half = Math.floor(packet / 2);
+    if (inline.length === 0 || packet <= 0 || total <= half) return;
+
+    // Largest first; among equals the earlier property, as a stable sort leaves them.
+    inline.sort((a, b) => b.bytes - a.bytes);
+
+    for (const { index, bytes } of inline) {
+      values[index].value = TensorHead.of(values[index].value as Tensor);
+      total -= bytes;
+      if (total <= half) break;
+    }
+  }
+
+  /**
+   * The whole values of a reattach reply, as `Instance.serializeDelta` chose them: index, age,
+   * date and value of each. A tensor the peer's limits refuse travels as a head.
+   *
+   * @param alreadyInline bytes of tensor elements the reply holds besides these values
    */
   private composePropertyValueMap(
-    instanceId: number,
-    sinceRevision?: bigint,
-    always?: ReadonlySet<number>,
+    instance: Instance,
+    states: readonly PropertyState[],
+    alreadyInline = 0,
   ): Uint8Array {
-    const resource = this.warehouse?.getById(instanceId);
-    if (!resource?.instance) return new Uint8Array(0);
+    const values = states.map((state) => ({
+      value: declaredWireValue(
+        instance.definition.getPropertyByIndex(state.index)?.valueType,
+        state.value,
+      ),
+    }));
+    this.applyHeads(values, alreadyInline);
 
-    const instance = resource.instance;
-    const dyn = isDynamicResource(resource) ? resource : undefined;
-    const bag = resource as unknown as Record<string, unknown>;
     const parts: Uint8Array[] = [];
-    for (const p of instance.definition.properties) {
-      const propertyAge = instance.getAge(p.index) ?? 0;
-      if (
-        sinceRevision != null &&
-        BigInt(Math.trunc(propertyAge)) <= sinceRevision &&
-        !always?.has(p.index)
-      )
-        continue;
-      parts.push(compose(u16(p.index), this.warehouse, this));
-      parts.push(compose(propertyAge, this.warehouse, this));
-      parts.push(compose(instance.getModificationDate(p.index) ?? new Date(0), this.warehouse, this));
-      parts.push(
-        compose(
-          declaredWireValue(p.valueType, dyn ? dyn.getResourceProperty(p.index) : bag[p.name]),
-          this.warehouse,
-          this,
-        ),
-      );
-    }
+    states.forEach((state, at) => {
+      parts.push(compose(u16(state.index), this.warehouse, this));
+      parts.push(compose(u64(BigInt(state.age)), this.warehouse, this));
+      parts.push(compose(state.date ?? new Date(0), this.warehouse, this));
+      parts.push(compose(values[at].value, this.warehouse, this));
+    });
     return merge(...parts);
   }
 
@@ -2799,6 +2978,12 @@ export class EpConnection extends NetworkConnection {
         case EpPacketRequest.QueryResourceJournal:
           void this.epRequestQueryResourceJournal(callbackId, tdu);
           return;
+        case EpPacketRequest.SetPropertyRegion:
+          void this.epRequestSetPropertyRegion(callbackId, tdu);
+          return;
+        case EpPacketRequest.GetPropertyRegion:
+          void this.epRequestGetPropertyRegion(callbackId, tdu);
+          return;
         case EpPacketRequest.AttachResource:
           void this.epRequestAttachResource(callbackId, tdu);
           return;
@@ -2852,7 +3037,18 @@ export class EpConnection extends NetworkConnection {
           return;
       }
     }
-    this.onRequest?.(this, action, callbackId, tdu);
+    if (this.onRequest) {
+      this.onRequest(this, action, callbackId, tdu);
+      return;
+    }
+    // A request this library does not know is answered, so that a peer that sends a later
+    // addition is told and does not wait.
+    this.sendError(
+      ErrorType.Management,
+      callbackId,
+      ExceptionCode.NotSupported,
+      `Request 0x${action.toString(16).toUpperCase().padStart(2, "0")} is not supported.`,
+    );
   }
 
   /**
@@ -3088,6 +3284,9 @@ export class EpConnection extends NetworkConnection {
 
     const linkOrId = parsed[0];
     const requestedCursor = cursorFromWire(parsed[1], parsed[2]);
+    // Optionally the age of the proxy's copy of each property it lists
+    // (docs/tensor-reattach.md).
+    const proxyAges = readProxyAges(parsed[3]);
 
     let resource: IResource | undefined;
     if (typeof linkOrId === "string") {
@@ -3134,11 +3333,30 @@ export class EpConnection extends NetworkConnection {
       // so the delta has to name it. The reply carries the current values, so those
       // properties are live again once it is queued.
       const stale = this.takeStaleProperties(resolvedId);
-      const propertyValues = this.composePropertyValueMap(
-        resolvedId,
+
+      // A box travels like a region notification: within the peer's allocation limit, and
+      // all of them within a quarter of its packet limit.
+      let boxBytes = 0;
+      const boxFits = (box: Tensor): boolean => {
+        const allocation = this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize);
+        const packet = this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize);
+        const bytes = box.data.byteLength;
+        if (allocation > 0 && bytes > allocation) return false;
+        if (packet > 0 && boxBytes + bytes > Math.floor(packet / 4)) return false;
+        boxBytes += bytes;
+        return true;
+      };
+
+      // The values, the boxes and their ages are read here, and the subscription and the
+      // reply follow in the same turn: they are of one moment.
+      const delta = instance.serializeDelta(
         reset ? undefined : requestedCursor.revision,
         stale,
+        reset ? undefined : proxyAges,
+        this.maximumRegionDeltaBoxes,
+        boxFits,
       );
+      const propertyValues = this.composePropertyValueMap(instance, delta.properties, boxBytes);
       if (this.subscriptions.has(resolvedId)) {
         // The attachment is replaced, and its event subscriptions go with it: the peer
         // subscribes again to what it still listens to.
@@ -3148,10 +3366,8 @@ export class EpConnection extends NetworkConnection {
       }
       this.subscribeToInstance(resolvedId);
 
-      this.sendReply(
-        EpPacketReply.Completed,
-        callbackId,
-        resolvedId,
+      const reply: unknown[] = [
+        u32(resolvedId),
         u64(typeDefId),
         head.generation.data,
         u64(head.revision),
@@ -3159,7 +3375,20 @@ export class EpConnection extends NetworkConnection {
         u8(0),
         reset,
         propertyValues,
-      );
+      ];
+      // The ninth item is there only when a property is answered with regions.
+      if (delta.regions) {
+        const regions = new Map<number, unknown>();
+        for (const [index, region] of delta.regions)
+          regions.set(index, [
+            u64(BigInt(region.age)),
+            region.date ?? null,
+            u64(region.base),
+            region.boxes.map((box) => [typedList(t.u32, [...box.offset]), box.value]),
+          ]);
+        reply.push(typedMap(t.u16, t.dynamic, regions));
+      }
+      this.sendReply(EpPacketReply.Completed, callbackId, ...reply);
     } catch (error) {
       this.sendError(
         ErrorType.Management,
@@ -3813,16 +4042,18 @@ export class EpConnection extends NetworkConnection {
 
     let packet: Uint8Array;
     if (shared) {
-      try {
-        packet = shared.get();
-      } catch {
+      if (!this.fitsPeerLimits(shared)) {
+        // The peer would refuse the list or the descriptor itself, with or without the
+        // elements. Its copy is behind from here on, so later regions must not reach it either.
         this.markStale(instanceId, index, true, true);
         return;
       }
-      if (!this.fitsPeerLimits(shared)) {
-        // The peer would refuse it. Its copy is behind from here on, so later regions must
-        // not reach it either; a region may still be recovered by the whole value.
-        this.markStale(instanceId, index, true, !shared.isRegion);
+      try {
+        // What the peer's limits refuse travels as a head: the peer learns the revision and
+        // reads the elements it wants (docs/tensor-large.md).
+        packet = this.needsHead(shared) ? shared.getHead() : shared.get();
+      } catch {
+        this.markStale(instanceId, index, true, true);
         return;
       }
     } else {
@@ -3849,10 +4080,11 @@ export class EpConnection extends NetworkConnection {
   }
 
   /**
-   * Whether the peer accepts a shared packet: the limits it advertised on a packet, on what
-   * one value may make it allocate, on the items of a list and on the depth of a type
-   * descriptor. They are what the general composer checks while it writes a value for this
-   * connection; zero means no limit.
+   * Whether the peer accepts the form of a shared packet: the limits it advertised on the
+   * items of a list and on the depth of a type descriptor, which are the same with and
+   * without the elements. The limits on a packet and on what one value may make the peer
+   * allocate do not refuse a notification: they make it travel as a head ({@link needsHead}).
+   * Zero means no limit.
    */
   private fitsPeerLimits(shared: SharedPropertyPacket): boolean {
     const within = (header: EpAuthPacketHeader, amount: number): boolean => {
@@ -3860,10 +4092,17 @@ export class EpConnection extends NetworkConnection {
       return limit === 0 || amount <= limit;
     };
     return (
-      within(EpAuthPacketHeader.MaximumPacketSize, shared.get().length - 1) &&
-      within(EpAuthPacketHeader.MaximumAllocationSize, shared.elementBytes) &&
       within(EpAuthPacketHeader.MaximumCollectionItems, shared.argumentCount) &&
       within(EpAuthPacketHeader.MaximumTypeMetadataDepth, shared.typeMetadataDepth)
+    );
+  }
+
+  /** Whether this connection is sent the head of a shared packet and not its elements. */
+  private needsHead(shared: SharedPropertyPacket): boolean {
+    return shared.needsHead(
+      this.inlineTensorLimit,
+      this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize),
+      this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize),
     );
   }
 
@@ -4041,7 +4280,7 @@ export class EpConnection extends NetworkConnection {
     let packet: Uint8Array;
     try {
       const wire = declaredWireValue(property.valueType, value);
-      if (wire instanceof Tensor) {
+      if (wire instanceof Tensor || wire instanceof TensorHead) {
         const whole = new SharedPropertyPacket(
           instanceId,
           index,
@@ -4056,7 +4295,8 @@ export class EpConnection extends NetworkConnection {
           this.markStale(instanceId, index, false, true);
           return "unfit";
         }
-        packet = whole.get();
+        // A whole value the peer's limits refuse is recovered as a head, which always fits.
+        packet = this.needsHead(whole) ? whole.getHead() : whole.get();
       } else {
         packet = EpPacket.composeNotification(
           EpPacketNotification.PropertyModified,
@@ -4500,6 +4740,191 @@ export class EpConnection extends NetworkConnection {
   }
 
   /**
+   * Server handler: write a part of a tensor property (docs/tensor-region-writes.md). The
+   * checks, the write and the notification are one turn, and the reply follows them: the
+   * notification of the write is queued on the writer's connection before the reply.
+   */
+  private async epRequestSetPropertyRegion(callbackId: number, tdu: PlainTdu | null): Promise<void> {
+    if (!tdu || !this.warehouse) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+      return;
+    }
+
+    // resourceId, index, base (or null), offset, value
+    const parsed = await this.decodeRequestArguments(callbackId, tdu);
+    if (!parsed) return;
+    if (parsed.length < 5) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+      return;
+    }
+
+    const resourceId = Number(parsed[0]);
+    const index = memberIndexFromWire(parsed[1]);
+    const baseAge = parsed[2] == null ? undefined : readProxyAge(parsed[2]);
+    const offset = readRegionOffset(parsed[3]);
+    const elements = parsed[4];
+
+    const resource = this.warehouse.getById(resourceId);
+    if (!resource?.instance) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ResourceNotFound);
+      return;
+    }
+
+    const pt = resource.instance.definition.getPropertyByIndex(index);
+    if (!pt) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.PropertyNotFound);
+      return;
+    }
+
+    // A manager that lets a client set a property lets it set a part of it.
+    if (
+      !(await this.tryApplyManagers(
+        pt,
+        resource,
+        ActionType.SetProperty,
+        callbackId,
+        ErrorType.Exception,
+        ExceptionCode.SetPropertyDenied,
+        /* supportsDelay */ true,
+      ))
+    )
+      return;
+
+    if (!(elements instanceof Tensor)) {
+      this.sendError(
+        ErrorType.Exception,
+        callbackId,
+        ExceptionCode.RuntimeException,
+        `Property \`${pt.name}\` cannot take a region that is no tensor.`,
+      );
+      return;
+    }
+
+    const fail = (error: unknown): void => {
+      if (error instanceof AsyncException)
+        this.sendError(error.type, callbackId, error.code, error.message);
+      else
+        this.sendError(
+          ErrorType.Exception,
+          callbackId,
+          ExceptionCode.RuntimeException,
+          error instanceof Error ? error.message : String(error),
+        );
+    };
+
+    try {
+      if (isDynamicResource(resource)) {
+        if (!isDynamicRegionResource(resource)) {
+          this.sendError(
+            ErrorType.Exception,
+            callbackId,
+            ExceptionCode.RuntimeException,
+            `Property \`${pt.name}\` does not accept region writes.`,
+          );
+          return;
+        }
+
+        // A relay forwards the write and applies nothing itself.
+        resource
+          .setResourcePropertyRegion(index, new TensorRegion(offset as number[], elements), baseAge)
+          .then(
+            (revision) => this.sendReply(EpPacketReply.Completed, callbackId, u64(BigInt(revision))),
+            fail,
+          );
+        return;
+      }
+
+      // The notification of the write is queued inside this call, before the reply.
+      const instance = resource.instance;
+      if (!instance) throw new Error("Resource no longer available.");
+      const written = instance.writeRegion(pt, offset, elements, baseAge, this);
+      this.sendReply(EpPacketReply.Completed, callbackId, u64(BigInt(written)));
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  /**
+   * Server handler: read a part of a tensor property (docs/tensor-large.md, "Node: reading a
+   * region"). The age of the property and the elements are read, and the reply is queued, in
+   * one turn: a reply with age `A` is on the connection after every notification of the
+   * property up to `A` and before every later one.
+   */
+  private async epRequestGetPropertyRegion(callbackId: number, tdu: PlainTdu | null): Promise<void> {
+    if (!tdu || !this.warehouse) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+      return;
+    }
+
+    // resourceId, index, offset, size
+    const parsed = await this.decodeRequestArguments(callbackId, tdu);
+    if (!parsed) return;
+    if (parsed.length < 4) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+      return;
+    }
+
+    const resourceId = Number(parsed[0]);
+    const index = memberIndexFromWire(parsed[1]);
+    const offset = readRegionOffset(parsed[2]);
+    const size = readRegionOffset(parsed[3]);
+
+    const resource = this.warehouse.getById(resourceId);
+    if (!resource?.instance) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ResourceNotFound);
+      return;
+    }
+
+    // The ordering a load relies on exists only between a reply and the notifications of
+    // the same connection.
+    if (!this.subscriptions.has(resourceId)) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAttached);
+      return;
+    }
+
+    const pt = resource.instance.definition.getPropertyByIndex(index);
+    if (!pt) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.PropertyNotFound);
+      return;
+    }
+
+    if (!this.isActionAllowed(resource, ActionType.GetProperty, pt)) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAllowed);
+      return;
+    }
+
+    try {
+      // A relay that holds only the head asks the node it is attached to. Its proxy hands
+      // the answer over in the order of the notifications, which is the order in which the
+      // relay passes both on.
+      if (isDynamicRegionResource(resource) && resource.getResourceProperty(index) instanceof TensorHead) {
+        resource.getResourcePropertyRegion(index, offset ?? [], size ?? []).then(
+          (read) => this.sendReply(EpPacketReply.Completed, callbackId, u64(BigInt(read.age)), read.value),
+          (error: unknown) => {
+            const x = AsyncException.from(error);
+            this.sendError(x.type, callbackId, x.code, x.message);
+          },
+        );
+        return;
+      }
+
+      // Read and queued in this turn, which is what orders the reply against the
+      // notifications of the property.
+      const instance = resource.instance;
+      if (!instance) throw new Error("Resource no longer available.");
+      const read = instance.readRegion(pt, offset, size);
+      this.sendReply(EpPacketReply.Completed, callbackId, u64(BigInt(read.age)), read.value);
+    } catch (error) {
+      this.sendError(
+        ErrorType.Exception,
+        callbackId,
+        ExceptionCode.RuntimeException,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+
+  /**
    * Server handler: an already-attached connection asks to start receiving a
    * `subscribable` event's occurrences. Errors `AlreadyListened` on a
    * duplicate call — callers must track subscription state themselves (see
@@ -4850,7 +5275,12 @@ export class EpConnection extends NetworkConnection {
         // resourceId, generation, revision, recordedAt, index, value. A region update has the
         // age it builds on and the offset of the region before the value; the rest is shared,
         // and so is the place in the ordered queue (docs/tensor-type.md, "Region updates").
-        const a = (await this.decodeAsync(tdu) as unknown[]) ?? [];
+        // The value is the state of the property, the one item that may be the head of a
+        // tensor (docs/tensor-large.md, "Head").
+        const a = (await this.decodeNotificationAsync(
+          tdu,
+          action === EpPacketNotification.PropertyRegionModified ? 7 : 5,
+        ) as unknown[]) ?? [];
         if (generation !== this.notificationGeneration) return;
         const resource = this.attachedResources.get(Number(a[0]));
         if (!resource) return;
@@ -4878,8 +5308,75 @@ export class EpConnection extends NetworkConnection {
     await this.onNotification?.(this, action, tdu);
   }
 
+  /**
+   * The answer to a request whose reply is ordered with the notifications
+   * ({@link sendGetPropertyRegion}): it takes its place in the notification queue as it
+   * arrives, and is decoded and handed over there.
+   */
+  private replyOrdered(packet: EpPacket): void {
+    // Read now: the packet is the parser's, and the next one overwrites it.
+    const { callbackId, tdu, reply: kind } = packet;
+    const req = this.requests.get(callbackId);
+    this.requests.delete(callbackId);
+    this.orderedRequests.delete(callbackId);
+    if (!req) return;
+
+    const closed = (): void =>
+      req.triggerError(
+        new AsyncException(ErrorType.Management, ExceptionCode.HostNotReachable, "Connection closed."),
+      );
+    const generation = this.notificationGeneration;
+    this.pendingNotificationWork++;
+    this.notificationQueue = this.notificationQueue
+      .then(async () => {
+        if (generation !== this.notificationGeneration) return closed();
+
+        if (kind !== EpPacketReply.Completed) {
+          const args = (this.decode(tdu) as unknown[]) ?? [];
+          req.triggerError(
+            new AsyncException(
+              kind === EpPacketReply.PermissionError ? ErrorType.Management : ErrorType.Exception,
+              Number(args[0] ?? 0),
+              String(args[1] ?? ""),
+            ),
+          );
+          return;
+        }
+
+        let value: unknown;
+        try {
+          value = await this.decodeAsync(tdu);
+        } catch (error) {
+          req.triggerError(
+            error instanceof ParserLimitException
+              ? new AsyncException(ErrorType.Management, ExceptionCode.ParserLimitExceeded, error.message)
+              : AsyncException.from(error),
+          );
+          return;
+        }
+        if (generation !== this.notificationGeneration) return closed();
+        req.trigger(value);
+      })
+      .catch(() => {
+        /* a callback of the request threw; the queue goes on */
+      })
+      .finally(() => {
+        if (generation === this.notificationGeneration)
+          this.pendingNotificationWork = Math.max(0, this.pendingNotificationWork - 1);
+      });
+  }
+
   private dispatchReply(packet: EpPacket): void {
     const { callbackId, tdu } = packet;
+    if (
+      this.orderedRequests.has(callbackId) &&
+      (packet.reply === EpPacketReply.Completed ||
+        packet.reply === EpPacketReply.PermissionError ||
+        packet.reply === EpPacketReply.ExecutionError)
+    ) {
+      this.replyOrdered(packet);
+      return;
+    }
     try {
       switch (packet.reply) {
         case EpPacketReply.Completed:
@@ -4953,6 +5450,19 @@ export class EpConnection extends NetworkConnection {
     }
     this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
     return null;
+  }
+
+  /** Decodes the arguments of a property notification, whose item `stateIndex` may be a head. */
+  private async decodeNotificationAsync(tdu: PlainTdu | null, stateIndex: number): Promise<unknown> {
+    if (!tdu) return undefined;
+    return await parseNotificationAsync(
+      tdu.data,
+      tdu.tduOffset,
+      stateIndex,
+      this.warehouse,
+      this.valueResolver,
+      null,
+    );
   }
 
   /** Resolver-aware reply decoder used whenever decoding may attach resources. */
@@ -5277,6 +5787,38 @@ function asBigInt(value: unknown): bigint {
   if (value != null && typeof value === "object" && "value" in value)
     return asBigInt((value as { value: unknown }).value);
   return BigInt(value == null ? 0 : String(value));
+}
+
+/** An age a peer named, or the largest one when it is not a number: an age no property has. */
+function readProxyAge(value: unknown): bigint {
+  try {
+    const age = asBigInt(value);
+    return age >= 0n ? age : 0xffff_ffff_ffff_ffffn;
+  } catch {
+    return 0xffff_ffff_ffff_ffffn;
+  }
+}
+
+/**
+ * What the fourth argument of a reattach names: the age of the proxy's copy of each property
+ * it lists (docs/tensor-reattach.md, "Request"). Anything that is not such a map is no list at
+ * all, and an entry that names no property is ignored.
+ */
+function readProxyAges(value: unknown): Map<number, bigint> | undefined {
+  if (!(value instanceof Map) || value.size === 0) return undefined;
+  const ages = new Map<number, bigint>();
+  for (const [key, age] of value as Map<unknown, unknown>) {
+    let index: number;
+    try {
+      index = Number(asBigInt(key));
+    } catch {
+      continue;
+    }
+    if (typeof key === "string" || typeof age === "string" || age == null) continue;
+    if (!Number.isInteger(index) || index < 0 || index > 0xffff) continue;
+    ages.set(index, readProxyAge(age));
+  }
+  return ages.size === 0 ? undefined : ages;
 }
 
 function cursorFromWire(generation: unknown, revision: unknown): ResourceCursor {

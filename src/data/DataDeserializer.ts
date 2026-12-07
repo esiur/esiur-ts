@@ -12,6 +12,7 @@ import * as DC from "./DC.js";
 import { parseAsyncTdu, parseAsync, parseSync, parseSyncTdu } from "./Codec.js";
 import { Tru, TruComposite, TruTensor, TruTypeDef, type RemoteTypeDefResolver } from "./Tru.js";
 import { Tensor } from "./Tensor.js";
+import { TensorHead } from "./TensorHead.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import { TypeDefKind, type ITypeDef } from "./types/ITypeDef.js";
 import { fromIndexedMap } from "./IndexedStructureCodec.js";
@@ -521,12 +522,17 @@ function hydrateFunctionDefInfo(fn: FunctionDefInfo): FunctionDefInfo {
 // `await`-ified copy of its sync counterpart — matching the C# source, which
 // also doesn't share code between its sync and async parser families.
 
-/** Async twin of {@link parseDynamicArray}. */
+/**
+ * Async twin of {@link parseDynamicArray}. `stateIndex` names the one item that is the state
+ * of a property and may therefore be a tensor head (docs/tensor-large.md, "Head"); a list has
+ * none unless a caller says so.
+ */
 async function parseDynamicArrayAsync(
   tdu: ParsedTdu,
   warehouse: unknown,
   remoteResolver: RemoteTypeDefResolver | undefined,
   requestSequence: readonly bigint[] | null,
+  stateIndex = -1,
 ): Promise<unknown[]> {
   const list: unknown[] = [];
   let offset = tdu.payloadOffset;
@@ -551,7 +557,9 @@ async function parseDynamicArrayAsync(
       current.metadata = previous.metadata;
     }
 
-    list.push(await parseAsyncTdu(current, warehouse, remoteResolver, requestSequence));
+    // The value of a property notification may be a tensor without its elements.
+    const head = list.length === stateIndex ? TensorHead.tryRead(current) : null;
+    list.push(head ?? (await parseAsyncTdu(current, warehouse, remoteResolver, requestSequence)));
     ensureCollectionCount(warehouse, list.length, pointerSize);
 
     if (current.totalLength <= 0)
@@ -565,6 +573,22 @@ async function parseDynamicArrayAsync(
 }
 
 export const listParserAsync: AsyncParser = (t, w, r, s) => parseDynamicArrayAsync(t, w, r, s);
+
+/**
+ * The arguments of a property notification: a list whose item `stateIndex` is the value of the
+ * property, the one item that may be a {@link TensorHead}.
+ *
+ * @internal
+ */
+export function stateListParserAsync(
+  tdu: ParsedTdu,
+  stateIndex: number,
+  warehouse: unknown,
+  remoteResolver: RemoteTypeDefResolver | undefined,
+  requestSequence: readonly bigint[] | null,
+): Promise<unknown[]> {
+  return parseDynamicArrayAsync(tdu, warehouse, remoteResolver, requestSequence, stateIndex);
+}
 export const resourceListParserAsync: AsyncParser = (t, w, r, s) => parseDynamicArrayAsync(t, w, r, s);
 export const recordListParserAsync: AsyncParser = (t, w, r, s) => parseDynamicArrayAsync(t, w, r, s);
 export const mapParserAsync: AsyncParser = async (t, w, r, s) => {

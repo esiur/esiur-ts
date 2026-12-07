@@ -50,4 +50,5 @@ export enum ExceptionCode {
   AlreadyAttached,
   ConnectionLimitExceeded,
   CursorExpired,
+  RevisionConflict,
 }

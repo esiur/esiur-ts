@@ -10,6 +10,7 @@ import { Tensor } from "../../src/data/Tensor.js";
 import { TensorRegion } from "../../src/data/TensorRegion.js";
 import { Uuid } from "../../src/data/Uuid.js";
 import { u8, u32, u64 } from "../../src/data/widths.js";
+import { EpAuthPacketHeader } from "../../src/net/packets/EpAuthPacketHeader.js";
 import { EpPacket } from "../../src/net/packets/EpPacket.js";
 import { EpPacketNotification } from "../../src/net/packets/EpPacketNotification.js";
 import { EpPacketRequest } from "../../src/net/packets/EpPacketRequest.js";
@@ -1059,7 +1060,7 @@ describe("a peer that is not keeping up", () => {
     expect(server.isPropertyStale(id, weights)).toBe(false);
   });
 
-  it("does not retry a whole value the peer's limits refuse until the property changes", async () => {
+  it("sends a whole value the peer cannot allocate as a head, which keeps the property live", async () => {
     // The limits are exchanged in the handshake, so this one runs over a served connection.
     const { wh, grid, id, prop } = await node();
     const clientWarehouse = new Warehouse();
@@ -1076,34 +1077,75 @@ describe("a peer that is not keeping up", () => {
     server.enableRuntimeMetrics();
     expect(server.session.remoteMaximumAllocationSize).toBe(4096);
     const sent = (): number => server.getRuntimeMetrics().sentPropertyModifications;
+    const inStep = (): boolean => proxy.getAge(index) === grid.instance!.getAge(index);
 
-    // 8000 bytes of elements where the peer allocates at most 4096 for one value.
+    // 8000 bytes of elements where the peer allocates at most 4096 for one value: the peer is
+    // told the revision and the shape, and no property becomes stale (docs/tensor-large.md).
     grid.bias = f32([2000], 1);
+    expect(server.isPropertyStale(id, index)).toBe(false);
+    expect(server.getRuntimeMetrics().conflatedNotifications).toBe(0);
+    await waitFor(inStep);
+    expect(sent()).toBe(1);
+    expect(proxy.bias).toBeNull();
+    expect(proxy.getTensorHead("bias")?.shape).toEqual([2000]);
+
+    // A region of it fits and is sent: the copy is at the revision the region builds on.
+    (grid.bias!.data as Float32Array)[0] = -1;
+    grid.instance!.modifiedRegion("bias", [0], [1]);
+    await waitFor(inStep);
+    expect(sent()).toBe(2);
+    expect(proxy.bias).toBeNull();
+    expect(floats(await proxy.getRegion("bias", [0], [2]))).toEqual([-1, 2]);
+
+    // A value that fits is sent whole.
+    grid.bias = f32([8], 5);
+    await waitFor(() => proxy.bias?.shape[0] === 8);
+    expect(sent()).toBe(3);
+    expect(server.stalePropertyCount).toBe(0);
+    expect(proxy.getTensorHead("bias")).toBeNull();
+    expect(floats(proxy.bias)).toEqual(floats(grid.bias));
+    expect(inStep()).toBe(true);
+  });
+
+  it("does not retry a notification the peer's limits refuse until the property changes", async () => {
+    // A region update is a list of eight items, which this peer says it does not accept; a
+    // whole value is a list of six.
+    const { wh, grid, id, prop } = await node();
+    const clientWarehouse = new Warehouse();
+    const listener = await EpServer.listen({ port: 0, warehouse: wh, allowUnauthorized: true });
+    const client = await EpConnection.connect(`ws://127.0.0.1:${listener.port}`, clientWarehouse);
+    open.unshift(async () => {
+      client.close();
+      await listener.close();
+    });
+    const proxy = (await client.attach(id, wh.getTypeDef(Grid))) as GridProxy;
+    const server = [...listener.connections][0];
+    const index = prop("weights");
+    server.enableRuntimeMetrics();
+    (server as unknown as { remoteHeaders: Map<EpAuthPacketHeader, unknown> }).remoteHeaders.set(
+      EpAuthPacketHeader.MaximumCollectionItems,
+      7,
+    );
+    const sent = (): number => server.getRuntimeMetrics().sentPropertyModifications;
+    const before = floats(proxy.weights);
+
+    grid.setRow(0, 1);
     expect(server.isPropertyStale(id, index)).toBe(true);
     expect(server.getRuntimeMetrics().conflatedNotifications).toBe(1);
 
     await sleep(EpConnection.StaleFlushPollMs * 3);
     expect(sent()).toBe(0);
     expect((server as unknown as { staleFlushTimer?: unknown }).staleFlushTimer).toBeUndefined();
-    expect(floats(proxy.bias)).toEqual([100, 101]);
+    expect(floats(proxy.weights)).toEqual(before);
 
-    // A region of it fits, but the peer's copy is behind, so it must not be sent either. The
-    // property changed, so the whole value is tried again, and is refused again.
-    (grid.bias!.data as Float32Array)[0] = -1;
-    grid.instance!.modifiedRegion("bias", [0], [1]);
-    await sleep(EpConnection.StaleFlushPollMs * 3);
-    expect(sent()).toBe(0);
-    expect(server.isPropertyStale(id, index)).toBe(true);
-    expect((server as unknown as { staleFlushTimer?: unknown }).staleFlushTimer).toBeUndefined();
-
-    // A value that fits is sent whole, and the property is live again.
-    grid.bias = f32([8], 5);
-    await waitFor(() => proxy.bias!.shape[0] === 8);
+    // The peer's copy is behind, so the next region must not reach it either. The property
+    // changed, so it is recovered with its whole value, which this peer accepts.
+    grid.setRow(1, 2);
+    await waitFor(() => proxy.getAge(index) === grid.instance!.getAge(index));
     expect(sent()).toBe(1);
     expect(server.isPropertyStale(id, index)).toBe(false);
-    expect(server.getRuntimeMetrics().conflatedNotifications).toBe(3);
-    expect(floats(proxy.bias)).toEqual(floats(grid.bias));
-    expect(proxy.getAge(index)).toBe(grid.instance!.getAge(index));
+    expect(server.getRuntimeMetrics().conflatedNotifications).toBe(2);
+    expect(floats(proxy.weights)).toEqual(floats(grid.weights));
   });
 
   it("forgets what was stale when the peer detaches or the connection closes", async () => {
