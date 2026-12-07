@@ -654,6 +654,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
   /** @internal Apply a property value pushed by the server. */
   updateProperty(index: number, value: unknown, cursor?: ResourceCursor, date?: Date): void {
+    // A notification for an index the type does not have is dropped.
+    if (!this.typeDef.getPropertyByIndex(index)) return;
     if (!this.isNewerPropertyRevision(index, cursor)) return;
 
     // The node validates before it sends, so this is a peer that broke its own declaration.
@@ -840,6 +842,18 @@ export class EpResource implements IResource, IDynamicRegionResource {
       // The properties stay marked, so the next update that cannot be applied asks again.
       this.resynchronizing = false;
     });
+  }
+
+  /**
+   * @internal A notification of property `index` arrived and its value could not be read. The
+   * copy keeps its last value and revision, is no longer trusted, and the node is asked for the
+   * whole state (docs/protocol-compatibility.md).
+   *
+   * @param discardedRevision the revision the notification that was dropped gave the property
+   */
+  distrustProperty(index: number, discardedRevision: bigint): void {
+    if (!this.typeDef.getPropertyByIndex(index)) return;
+    this.requestResynchronization(index, discardedRevision);
   }
 
   /**

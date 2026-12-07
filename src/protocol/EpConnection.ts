@@ -45,6 +45,9 @@ import {
   EpAuthPacketHeader,
   EP_PROTOCOL_VERSION,
   EP_PROTOCOL_VERSION_UNSTATED,
+  EP_LOCAL_FEATURES,
+  EpFeature,
+  readFeatures,
 } from "../net/packets/EpAuthPacketHeader.js";
 import { AuthenticationMode } from "../security/AuthenticationMode.js";
 import { EncryptionMode } from "../security/EncryptionMode.js";
@@ -562,6 +565,9 @@ export class EpConnection extends NetworkConnection {
   private sessionKey: Uint8Array | null = null;
   private readonly localHeaders = new Map<EpAuthPacketHeader, unknown>();
   private readonly remoteHeaders = new Map<EpAuthPacketHeader, unknown>();
+  private peerFeatures: ReadonlySet<number> = new Set<number>();
+  /** When the previous `KeepAlive` of the peer arrived, in milliseconds. */
+  private lastKeepAliveReceived: number | undefined;
   private readonly variables = new Map<string, unknown>();
   /** Responder: accept unauthenticated (anonymous, None-mode) peers. */
   allowUnauthorized = true;
@@ -608,6 +614,8 @@ export class EpConnection extends NetworkConnection {
     if (domain) this.domain = domain;
     this.authenticationHandler = undefined;
     this.remoteHeaders.clear();
+    this.peerFeatures = new Set<number>();
+    this.lastKeepAliveReceived = undefined;
     this.localHeaders.clear();
     if (this.domain) this.localHeaders.set(EpAuthPacketHeader.Domain, this.domain);
     this.readyReply = new AsyncReply();
@@ -622,6 +630,8 @@ export class EpConnection extends NetworkConnection {
     this.direction = "responder";
     this.authenticationHandler = undefined;
     this.remoteHeaders.clear();
+    this.peerFeatures = new Set<number>();
+    this.lastKeepAliveReceived = undefined;
     this.localHeaders.clear();
     this.localIdentity = null;
     this.remoteIdentity = null;
@@ -955,6 +965,7 @@ export class EpConnection extends NetworkConnection {
     const { headers: remoteHeaders, authData: remoteAuthData } = this.parseAuthHeaders(packet);
     this.remoteHeaders.clear();
     for (const [key, value] of remoteHeaders) this.remoteHeaders.set(key, value);
+    this.readPeerFeatures();
 
     this.populateLocalLimitHeaders();
     const localHeaders = new Map(this.localHeaders);
@@ -1027,6 +1038,7 @@ export class EpConnection extends NetworkConnection {
         const { headers: remoteHeaders } = this.parseAuthHeaders(packet);
         this.remoteHeaders.clear();
         for (const [key, value] of remoteHeaders) this.remoteHeaders.set(key, value);
+        this.readPeerFeatures();
         this.completeAuthentication(nullResult());
       } else {
         this.failAuthentication(this.readAuthErrorMessage(packet), true);
@@ -1053,6 +1065,7 @@ export class EpConnection extends NetworkConnection {
     const { headers: remoteHeaders, authData: remoteAuthData } = this.parseAuthHeaders(packet);
     this.remoteHeaders.clear();
     for (const [key, value] of remoteHeaders) this.remoteHeaders.set(key, value);
+    this.readPeerFeatures();
 
     if (!this.acceptEncryptionAsInitiator()) return;
 
@@ -1382,6 +1395,25 @@ export class EpConnection extends NetworkConnection {
   /** Current authenticated session, including the peer's advertised parser budgets. */
   get session(): AuthenticationSession {
     return this.getAuthenticationSession();
+  }
+
+  /**
+   * The features the peer listed in its `Features` header (docs/protocol-compatibility.md):
+   * what it answers or understands beyond the baseline. Empty until the handshake has read the
+   * peer's headers, and for a peer that sent no such header.
+   */
+  get remoteFeatures(): ReadonlySet<number> {
+    return this.peerFeatures;
+  }
+
+  /** Whether the peer listed `feature`. An optional feature is used only towards such a peer. */
+  supports(feature: EpFeature | number): boolean {
+    return this.peerFeatures.has(feature);
+  }
+
+  /** Never fails: a value that is no list of integers is an empty list. */
+  private readPeerFeatures(): void {
+    this.peerFeatures = readFeatures(this.remoteHeaders.get(EpAuthPacketHeader.Features));
   }
 
   private remoteLimit(header: EpAuthPacketHeader): number {
@@ -2492,6 +2524,8 @@ export class EpConnection extends NetworkConnection {
    * value it holds, so that it never guesses (docs/tensor-type.md, "Region updates").
    */
   resynchronize(resource: EpResource): AsyncReply<void> {
+    if (!this.supports(EpFeature.Reattach)) return this.resynchronizeByAttach(resource);
+
     // A cursor no node generation matches is answered with every property.
     const none = ResourceCursor.empty();
     return this.sendRequest(
@@ -2512,6 +2546,103 @@ export class EpConnection extends NetworkConnection {
         : [];
       resource.mergeResynchronization(state, remoteCursor);
     }) as AsyncReply<void>;
+  }
+
+  /**
+   * The whole state of a resource this connection holds a proxy of, asked for with
+   * `AttachResource`: what a node that does not list the `Reattach` feature answers
+   * (docs/protocol-compatibility.md). The values are laid out by the definition the proxy has.
+   */
+  private async attachState(
+    instanceId: number,
+    resource: EpResource,
+  ): Promise<{
+    typeDefId: bigint;
+    cursor: ResourceCursor;
+    link: string;
+    hops: number;
+    state: RemotePropertyValue[];
+  }> {
+    // typeDefId, generation, revision, link, hops, propertyValues
+    const reply = await this.sendRequest(EpPacketRequest.AttachResource, instanceId);
+    if (!Array.isArray(reply))
+      throw new AsyncException(ErrorType.Management, ExceptionCode.ResourceNotFound, "Null response");
+    const list = reply as unknown[];
+    const raw = list[5];
+    return {
+      typeDefId: asBigInt(list[0]),
+      cursor: cursorFromWire(list[1], list[2]),
+      link: String(list[3] ?? ""),
+      hops: asNumber(list[4]),
+      state: raw instanceof Uint8Array
+        ? await this.parsePropertyValueArray(
+            raw,
+            resource.remoteTemplate ?? resource.typeDef,
+            [BigInt(instanceId)],
+          )
+        : [],
+    };
+  }
+
+  /**
+   * {@link reattach} towards a node that does not answer `ReattachResource`: the resource is
+   * attached again on the new session, and the answer, every property whole, is merged into
+   * the proxy the application holds. The link is resolved first when there is one, since the
+   * id of a resource is not permanent.
+   */
+  private async attachAgain(resource: EpResource): Promise<EpResource> {
+    const oldId = resource.instanceId;
+    let resolvedId = oldId;
+    if (resource.link) {
+      try {
+        resolvedId = (await this.getResourceIdByLink(resource.link)).id;
+      } catch (e) {
+        if (AsyncException.from(e).code === ExceptionCode.ResourceNotFound) throw e;
+        // A node that does not resolve links still has the resource under the id it gave.
+      }
+    }
+
+    const attached = await this.attachState(resolvedId, resource);
+    resource.setRemoteIdentity({
+      instanceId: resolvedId,
+      typeDefId: attached.typeDefId,
+      age: Number(attached.cursor.revision),
+      cursor: attached.cursor,
+      link: attached.link,
+      hops: attached.hops,
+    });
+    resource.applyDelta(attached.state);
+    resource.needsFullReattach = false;
+
+    if (resolvedId !== oldId && this.attachedResources.get(oldId) === resource)
+      this.attachedResources.delete(oldId);
+    this.attachedResources.set(resolvedId, resource);
+    return resource;
+  }
+
+  /**
+   * {@link resynchronize} towards a node that does not answer `ReattachResource`. The node
+   * holds the attachment of this connection, so it is given up first and taken again: the
+   * answer to the attach is the whole state.
+   */
+  private resynchronizeByAttach(resource: EpResource): AsyncReply<void> {
+    const reply = new AsyncReply<void>();
+    void (async () => {
+      try {
+        const instanceId = resource.instanceId;
+        try {
+          await this.sendRequest(EpPacketRequest.DetachResource, instanceId);
+        } catch {
+          /* not attached there any more: the attach that follows says what is */
+        }
+        const attached = await this.attachState(instanceId, resource);
+        resource.mergeResynchronization(attached.state, attached.cursor);
+        reply.trigger(undefined);
+      } catch (error) {
+        reply.triggerError(AsyncException.from(error));
+      }
+    })();
+    return reply;
   }
 
   /** Send a reply to a peer request. */
@@ -2764,7 +2895,11 @@ export class EpConnection extends NetworkConnection {
     const stats = { restored: 0, failed: 0 };
     for (const resource of resources) {
       try {
-        await this.reattach(resource.link || resource.instanceId, resource.reattachCursor, resource);
+        // Only a node that lists the feature is asked to reattach; another one is asked for
+        // the resource again (docs/protocol-compatibility.md).
+        if (this.supports(EpFeature.Reattach))
+          await this.reattach(resource.link || resource.instanceId, resource.reattachCursor, resource);
+        else await this.attachAgain(resource);
         resource.resubscribeAfterReconnect();
         stats.restored++;
       } catch (e) {
@@ -2958,82 +3093,91 @@ export class EpConnection extends NetworkConnection {
 
   /** Route an inbound request to a built-in handler, or fall back to {@link onRequest}. */
   private processRequest(action: EpPacketRequest, callbackId: number, tdu: PlainTdu | null): void {
+    // Answered with or without a warehouse: it concerns the connection and no resource.
+    if (action === EpPacketRequest.KeepAlive) {
+      this.epRequestKeepAlive(callbackId, tdu);
+      return;
+    }
     if (this.warehouse) {
       switch (action) {
         case EpPacketRequest.InvokeFunction:
-          void this.epRequestInvokeFunction(callbackId, tdu);
+          this.answer(callbackId, this.epRequestInvokeFunction(callbackId, tdu));
           return;
         case EpPacketRequest.StaticCall:
-          void this.epRequestStaticCall(callbackId, tdu);
+          this.answer(callbackId, this.epRequestStaticCall(callbackId, tdu));
           return;
         case EpPacketRequest.SetProperty:
-          void this.epRequestSetProperty(callbackId, tdu);
+          this.answer(callbackId, this.epRequestSetProperty(callbackId, tdu));
           return;
         case EpPacketRequest.Subscribe:
-          void this.epRequestSubscribe(callbackId, tdu);
+          this.answer(callbackId, this.epRequestSubscribe(callbackId, tdu));
           return;
         case EpPacketRequest.Unsubscribe:
-          void this.epRequestUnsubscribe(callbackId, tdu);
+          this.answer(callbackId, this.epRequestUnsubscribe(callbackId, tdu));
           return;
         case EpPacketRequest.QueryResourceJournal:
-          void this.epRequestQueryResourceJournal(callbackId, tdu);
+          this.answer(callbackId, this.epRequestQueryResourceJournal(callbackId, tdu));
           return;
         case EpPacketRequest.SetPropertyRegion:
-          void this.epRequestSetPropertyRegion(callbackId, tdu);
+          this.answer(callbackId, this.epRequestSetPropertyRegion(callbackId, tdu));
           return;
         case EpPacketRequest.GetPropertyRegion:
-          void this.epRequestGetPropertyRegion(callbackId, tdu);
+          this.answer(callbackId, this.epRequestGetPropertyRegion(callbackId, tdu));
           return;
         case EpPacketRequest.AttachResource:
-          void this.epRequestAttachResource(callbackId, tdu);
+          this.answer(callbackId, this.epRequestAttachResource(callbackId, tdu));
           return;
         case EpPacketRequest.ReattachResource:
-          void this.epRequestReattachResource(callbackId, tdu);
+          this.answer(callbackId, this.epRequestReattachResource(callbackId, tdu));
           return;
         case EpPacketRequest.GetResourceIdByLink:
-          this.epRequestGetResourceIdByLink(callbackId, tdu);
+          try {
+            this.epRequestGetResourceIdByLink(callbackId, tdu);
+          } catch {
+            this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+          }
           return;
         case EpPacketRequest.TypeDefById:
-          void this.epRequestTypeDefById(callbackId, tdu);
+          this.answer(callbackId, this.epRequestTypeDefById(callbackId, tdu));
           return;
         case EpPacketRequest.TypeDefByResourceId:
-          void this.epRequestTypeDefByResourceId(callbackId, tdu);
+          this.answer(callbackId, this.epRequestTypeDefByResourceId(callbackId, tdu));
           return;
         case EpPacketRequest.TypeDefIdsByNames:
-          void this.epRequestTypeDefIdsByNames(callbackId, tdu);
+          this.answer(callbackId, this.epRequestTypeDefIdsByNames(callbackId, tdu));
           return;
         case EpPacketRequest.SyncTypeDefs:
-          void this.epRequestSyncTypeDefs(callbackId, tdu);
+          this.answer(callbackId, this.epRequestSyncTypeDefs(callbackId, tdu));
           return;
         case EpPacketRequest.Query:
-          void this.epRequestQueryResources(callbackId, tdu);
+          this.answer(callbackId, this.epRequestQueryResources(callbackId, tdu));
           return;
         case EpPacketRequest.LinkTypeDefs:
-          void this.epRequestLinkTypeDefs(callbackId, tdu);
+          this.answer(callbackId, this.epRequestLinkTypeDefs(callbackId, tdu));
           return;
         case EpPacketRequest.DetachResource:
-          void this.epRequestDetachResource(callbackId, tdu);
+          this.answer(callbackId, this.epRequestDetachResource(callbackId, tdu));
           return;
         case EpPacketRequest.CreateResource:
-          void this.epRequestCreateResource(callbackId, tdu);
+          this.answer(callbackId, this.epRequestCreateResource(callbackId, tdu));
           return;
         case EpPacketRequest.DeleteResource:
-          void this.epRequestDeleteResource(callbackId, tdu);
+          this.answer(callbackId, this.epRequestDeleteResource(callbackId, tdu));
           return;
         case EpPacketRequest.MoveResource:
-          void this.epRequestMoveResource(callbackId, tdu);
+          this.answer(callbackId, this.epRequestMoveResource(callbackId, tdu));
           return;
         case EpPacketRequest.PullStream:
-          void this.epRequestPullStream(callbackId, tdu);
+          this.answer(callbackId, this.epRequestPullStream(callbackId, tdu));
           return;
         case EpPacketRequest.TerminateExecution:
-          void this.epRequestTerminateExecution(callbackId, tdu);
+          this.answer(callbackId, this.epRequestTerminateExecution(callbackId, tdu));
           return;
         case EpPacketRequest.HaltExecution:
-          void this.epRequestHaltExecution(callbackId, tdu);
+          this.answer(callbackId, this.epRequestHaltExecution(callbackId, tdu));
           return;
         case EpPacketRequest.ResumeExecution:
-          void this.epRequestResumeExecution(callbackId, tdu);
+          this.answer(callbackId, this.epRequestResumeExecution(callbackId, tdu));
           return;
       }
     }
@@ -3049,6 +3193,54 @@ export class EpConnection extends NetworkConnection {
       ExceptionCode.NotSupported,
       `Request 0x${action.toString(16).toUpperCase().padStart(2, "0")} is not supported.`,
     );
+  }
+
+  /**
+   * Every request is answered (docs/protocol-compatibility.md). A handler answers what it can
+   * name itself; what is left is arguments it could not read, too few of them or of another
+   * kind, which is the Management error `ParseError`.
+   */
+  private answer(callbackId: number, handled: Promise<void>): void {
+    handled.catch(() => {
+      try {
+        this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+      } catch {
+        /* the connection is gone, and the request with it */
+      }
+    });
+  }
+
+  /**
+   * Server handler: `[Time, Interval]`, the peer's UTC time and the milliseconds since its
+   * previous keep-alive. The answer is `[Time, Jitter]`: this node's UTC time and how far the
+   * interval the peer named is from the one measured here, 0 for the first.
+   */
+  private epRequestKeepAlive(callbackId: number, tdu: PlainTdu | null): void {
+    let args: unknown;
+    try {
+      args = this.decode(tdu);
+    } catch {
+      args = undefined;
+    }
+    const interval = Array.isArray(args) && args.length >= 2 ? asNumber(args[1]) : Number.NaN;
+    if (
+      !Array.isArray(args) ||
+      !(args[0] instanceof Date) ||
+      (typeof args[1] !== "number" && typeof args[1] !== "bigint") ||
+      !Number.isInteger(interval) ||
+      interval < 0 ||
+      interval > 0xffff_ffff
+    ) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+      return;
+    }
+
+    const now = Date.now();
+    const jitter = this.lastKeepAliveReceived === undefined
+      ? 0
+      : Math.min(Math.abs(now - this.lastKeepAliveReceived - interval), 0xffff_ffff);
+    this.lastKeepAliveReceived = now;
+    this.sendReply(EpPacketReply.Completed, callbackId, new Date(now), u32(jitter));
   }
 
   /**
@@ -3245,6 +3437,8 @@ export class EpConnection extends NetworkConnection {
 
   private populateLocalLimitHeaders(): void {
     this.localHeaders.set(EpAuthPacketHeader.Version, EP_PROTOCOL_VERSION);
+    // Sent wherever the version is (docs/protocol-compatibility.md, "Features").
+    this.localHeaders.set(EpAuthPacketHeader.Features, typedList(t.u16, [...EP_LOCAL_FEATURES]));
     const parser = this.warehouse?.configuration.parser ?? this.defaultParserConfiguration;
     const encryption = this.warehouse?.configuration.encryption ?? this.defaultEncryptionConfiguration;
     this.localHeaders.set(EpAuthPacketHeader.MaximumPacketSize, parser.maximumPacketSize);
@@ -3274,16 +3468,20 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
+    // linkOrId, generation, revision, and optionally the ages.
     let parsed: unknown[];
+    let requestedCursor: ResourceCursor;
     try {
-      parsed = this.decode(tdu) as unknown[];
+      const decoded = this.decode(tdu);
+      if (!Array.isArray(decoded) || decoded.length < 3) throw new Error("Too few arguments.");
+      parsed = decoded;
+      requestedCursor = cursorFromWire(parsed[1], parsed[2]);
     } catch {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
       return;
     }
 
     const linkOrId = parsed[0];
-    const requestedCursor = cursorFromWire(parsed[1], parsed[2]);
     // Optionally the age of the proxy's copy of each property it lists
     // (docs/tensor-reattach.md).
     const proxyAges = readProxyAges(parsed[3]);
@@ -4354,7 +4552,7 @@ export class EpConnection extends NetworkConnection {
         ActionType.Execute,
         callbackId,
         ErrorType.Management,
-        ExceptionCode.AccessDenied,
+        ExceptionCode.InvokeDenied,
         /* supportsDelay */ true,
       ))
     )
@@ -4717,8 +4915,8 @@ export class EpConnection extends NetworkConnection {
         resource,
         ActionType.SetProperty,
         callbackId,
-        ErrorType.Management,
-        ExceptionCode.AccessDenied,
+        ErrorType.Exception,
+        ExceptionCode.SetPropertyDenied,
         /* supportsDelay */ true,
       ))
     )
@@ -4936,12 +5134,22 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    const parsed = this.decode(tdu) as unknown[];
+    // resourceId, index, and optionally the cursor to replay from.
+    let parsed: unknown[];
+    let requestedCursor: ResourceCursor;
+    try {
+      const decoded = this.decode(tdu);
+      if (!Array.isArray(decoded) || decoded.length < 2) throw new Error("Too few arguments.");
+      parsed = decoded;
+      requestedCursor = parsed.length >= 4
+        ? cursorFromWire(parsed[2], parsed[3])
+        : ResourceCursor.empty();
+    } catch {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+      return;
+    }
     const resourceId = Number(parsed[0]);
     const index = memberIndexFromWire(parsed[1]);
-    const requestedCursor = parsed.length >= 4
-      ? cursorFromWire(parsed[2], parsed[3])
-      : ResourceCursor.empty();
 
     const resource = this.warehouse.getById(resourceId);
     if (!resource?.instance) {
@@ -5082,7 +5290,15 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    const parsed = this.decode(tdu) as unknown[];
+    let parsed: unknown[];
+    try {
+      const decoded = this.decode(tdu);
+      if (!Array.isArray(decoded) || decoded.length < 2) throw new Error("Too few arguments.");
+      parsed = decoded;
+    } catch {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
+      return;
+    }
     const resourceId = Number(parsed[0]);
     const index = memberIndexFromWire(parsed[1]);
 
@@ -5277,10 +5493,24 @@ export class EpConnection extends NetworkConnection {
         // and so is the place in the ordered queue (docs/tensor-type.md, "Region updates").
         // The value is the state of the property, the one item that may be the head of a
         // tensor (docs/tensor-large.md, "Head").
-        const a = (await this.decodeNotificationAsync(
-          tdu,
-          action === EpPacketNotification.PropertyRegionModified ? 7 : 5,
-        ) as unknown[]) ?? [];
+        let a: unknown[];
+        try {
+          a = (await this.decodeNotificationAsync(
+            tdu,
+            action === EpPacketNotification.PropertyRegionModified ? 7 : 5,
+          ) as unknown[]) ?? [];
+        } catch (error) {
+          if (error instanceof ParserLimitException) throw error;
+          if (generation !== this.notificationGeneration) return;
+          // The value is of a kind this library does not read. The notification is dropped,
+          // and the copy of the property is behind from here on, so the node is asked for its
+          // state (docs/protocol-compatibility.md).
+          const head = this.readNotificationHead(tdu);
+          this.attachedResources
+            .get(Number(head[0]))
+            ?.distrustProperty(memberIndexFromWire(head[4]), asBigInt(head[2]));
+          return;
+        }
         if (generation !== this.notificationGeneration) return;
         const resource = this.attachedResources.get(Number(a[0]));
         if (!resource) return;
@@ -5293,7 +5523,18 @@ export class EpConnection extends NetworkConnection {
         return;
       }
       case EpPacketNotification.EventOccurred: {
-        const a = (await this.decodeAsync(tdu) as unknown[]) ?? [];
+        let a: unknown[];
+        try {
+          a = (await this.decodeAsync(tdu) as unknown[]) ?? [];
+        } catch (error) {
+          if (error instanceof ParserLimitException) throw error;
+          if (generation !== this.notificationGeneration) return;
+          // An occurrence whose value cannot be read is dropped. What precedes the value must
+          // still be readable; a notification that is broken there is not one of a later
+          // version, and closes the connection as before.
+          this.readNotificationHead(tdu);
+          return;
+        }
         if (generation !== this.notificationGeneration) return;
         this.attachedResources.get(Number(a[0]))?.applyEvent(
           memberIndexFromWire(a[4]),
@@ -5306,6 +5547,46 @@ export class EpConnection extends NetworkConnection {
     }
     if (generation !== this.notificationGeneration) return;
     await this.onNotification?.(this, action, tdu);
+  }
+
+  /**
+   * The items of a property or event notification that precede its value: resource id,
+   * generation, revision, time and member index. They are frozen, and none of them needs the
+   * connection to be read, so they can be read when the value cannot.
+   *
+   * @throws when the notification is no list, or has no five readable items
+   */
+  private readNotificationHead(tdu: PlainTdu | null): unknown[] {
+    if (!tdu) throw new Error("The notification carries no value.");
+    const list = ParsedTdu.parseSync(
+      tdu.data,
+      tdu.tduOffset,
+      tdu.tduOffset + tdu.totalLength,
+      this.warehouse,
+    );
+    if (list.identifier !== TduIdentifier.List) throw new Error("The notification is no list.");
+
+    const items: unknown[] = [];
+    const ends = list.payloadOffset + list.payloadLength;
+    let offset = list.payloadOffset;
+    let previous: ParsedTdu | null = null;
+    while (items.length < 5 && offset < ends) {
+      const current = ParsedTdu.parseSync(tdu.data, offset, ends, this.warehouse);
+      if (current.tduClass === TduClass.Invalid || current.totalLength <= 0)
+        throw new Error("The notification is incomplete.");
+      if (current.identifier === TduIdentifier.TypeContinuation && previous) {
+        current.tduClass = previous.tduClass;
+        current.identifier = previous.identifier;
+        current.metadata = previous.metadata;
+        current.exponent = previous.exponent;
+        current.index = previous.index;
+      }
+      items.push(parseSyncTdu(current, this.warehouse));
+      offset += current.totalLength;
+      previous = current;
+    }
+    if (items.length < 5) throw new Error("The notification is incomplete.");
+    return items;
   }
 
   /**
@@ -5332,7 +5613,21 @@ export class EpConnection extends NetworkConnection {
         if (generation !== this.notificationGeneration) return closed();
 
         if (kind !== EpPacketReply.Completed) {
-          const args = (this.decode(tdu) as unknown[]) ?? [];
+          let args: unknown[];
+          try {
+            args = (this.decode(tdu) as unknown[]) ?? [];
+          } catch (error) {
+            req.triggerError(
+              new AsyncException(
+                ErrorType.Management,
+                error instanceof ParserLimitException
+                  ? ExceptionCode.ParserLimitExceeded
+                  : ExceptionCode.ParseError,
+                error instanceof Error ? error.message : String(error),
+              ),
+            );
+            return;
+          }
           req.triggerError(
             new AsyncException(
               kind === EpPacketReply.PermissionError ? ErrorType.Management : ErrorType.Exception,
@@ -5403,15 +5698,50 @@ export class EpConnection extends NetworkConnection {
         case EpPacketReply.Warning:
           this.replyWarning(callbackId, tdu);
           break;
+        default:
+          // A reply of a later version ends the request: it never stays pending.
+          this.failRequest(
+            callbackId,
+            new AsyncException(
+              ErrorType.Management,
+              ExceptionCode.NotSupported,
+              `Reply 0x${(packet.reply as number).toString(16).toUpperCase().padStart(2, "0")} is not supported.`,
+            ),
+          );
+          break;
       }
     } catch (error) {
-      if (!(error instanceof ParserLimitException)) throw error;
-      const req = this.requests.get(callbackId);
-      this.requests.delete(callbackId);
-      this.chunkDecodeQueues.delete(callbackId);
-      req?.triggerError(
-        new AsyncException(ErrorType.Management, ExceptionCode.ParserLimitExceeded, error.message),
-      );
+      // A reply that cannot be read fails the request it answers, and nothing else.
+      if (error instanceof ParserLimitException)
+        this.failRequest(
+          callbackId,
+          new AsyncException(ErrorType.Management, ExceptionCode.ParserLimitExceeded, error.message),
+        );
+      else if (error instanceof UnreadableReplyError)
+        this.failRequest(
+          callbackId,
+          new AsyncException(ErrorType.Management, ExceptionCode.ParseError, error.message),
+        );
+      else throw error;
+    }
+  }
+
+  /** Ends a pending request with an error raised here, and forgets it. */
+  private failRequest(callbackId: number, error: AsyncException): void {
+    const req = this.requests.get(callbackId);
+    this.requests.delete(callbackId);
+    this.orderedRequests.delete(callbackId);
+    this.chunkDecodeQueues.delete(callbackId);
+    req?.triggerError(error);
+  }
+
+  /** Decodes the arguments of an error, progress, warning or propagation reply. */
+  private decodeReply(tdu: PlainTdu | null): unknown {
+    try {
+      return this.decode(tdu);
+    } catch (error) {
+      if (error instanceof ParserLimitException) throw error;
+      throw new UnreadableReplyError(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -5524,14 +5854,14 @@ export class EpConnection extends NetworkConnection {
   }
 
   private replyWarning(callbackId: number, tdu: PlainTdu | null): void {
-    const args = (this.decode(tdu) as unknown[]) ?? [];
+    const args = (this.decodeReply(tdu) as unknown[]) ?? [];
     this.requests
       .get(callbackId)
       ?.triggerWarning(Number(args[0] ?? 0), String(args[1] ?? ""));
   }
 
   private replyPropagated(callbackId: number, tdu: PlainTdu | null): void {
-    this.requests.get(callbackId)?.triggerPropagation(this.decode(tdu));
+    this.requests.get(callbackId)?.triggerPropagation(this.decodeReply(tdu));
   }
 
   private replyError(callbackId: number, tdu: PlainTdu | null, type: ErrorType): void {
@@ -5539,12 +5869,27 @@ export class EpConnection extends NetworkConnection {
     if (!req) return;
     this.requests.delete(callbackId);
     this.chunkDecodeQueues.delete(callbackId);
-    const args = (this.decode(tdu) as unknown[]) ?? [];
+    let args: unknown[];
+    try {
+      args = (this.decode(tdu) as unknown[]) ?? [];
+    } catch (error) {
+      // The request failed either way; what the peer said about it could not be read.
+      req.triggerError(
+        new AsyncException(
+          ErrorType.Management,
+          error instanceof ParserLimitException
+            ? ExceptionCode.ParserLimitExceeded
+            : ExceptionCode.ParseError,
+          error instanceof Error ? error.message : String(error),
+        ),
+      );
+      return;
+    }
     req.triggerError(new AsyncException(type, Number(args[0] ?? 0), String(args[1] ?? "")));
   }
 
   private replyProgress(callbackId: number, tdu: PlainTdu | null): void {
-    const args = (this.decode(tdu) as unknown[]) ?? [];
+    const args = (this.decodeReply(tdu) as unknown[]) ?? [];
     this.requests
       .get(callbackId)
       ?.triggerProgress(ProgressType.Execution, Number(args[0] ?? 0), Number(args[1] ?? 0));
@@ -5968,6 +6313,9 @@ function readTypeDefPayloadId(data: Uint8Array, warehouse: unknown): bigint {
     );
   return getUint64(data, 1);
 }
+
+/** A reply whose arguments could not be decoded. It fails the request it answers. */
+class UnreadableReplyError extends Error {}
 
 function typeDefPayloadError(message: string): AsyncException {
   return new AsyncException(ErrorType.Management, ExceptionCode.ParseError, message);

@@ -56,6 +56,17 @@ Tensor values and region updates. The design, the wire vectors and the benchmark
   `regions`.
 - A request whose code a node does not handle is answered with the error `NotSupported` instead
   of silence.
+- **Compatibility contract** (`docs/protocol-compatibility.md`). Protocol version 2 is meant to
+  be the last version two peers have to share exactly. A peer lists what it answers in the new
+  session header `Features` (23): `EpFeature`, `connection.remoteFeatures` and
+  `connection.supports(feature)`. A proxy reattaches only to a node that lists `Reattach` and
+  otherwise attaches again and merges the whole state. An unknown reply code ends its request
+  instead of leaving it pending; a notification whose value cannot be decoded is dropped and the
+  property resynchronized, and the connection stays open; every request is answered, with
+  `ParseError` when its arguments cannot be read. `KeepAlive` is answered.
+- Permission denials now use the codes of esiur-dotnet: a denied `SetProperty` is
+  `Exception`/`SetPropertyDenied` and a denied call `Management`/`InvokeDenied` (both were
+  `AccessDenied`).
 - **Delivery.** A property notification whose value is a tensor or a region is composed once and
   shared by every connection. A connection whose socket buffer passes the high mark stops queueing
   property notifications: the property becomes stale on that connection and is sent once, whole
