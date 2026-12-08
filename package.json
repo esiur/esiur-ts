@@ -1,6 +1,6 @@
 {
   "name": "esiur",
-  "version": "3.2.0",
+  "version": "4.0.0-preview.1",
   "description": "Distributed Object Framework for TypeScript - real-time properties, async invocation and events over the Esiur EP protocol.",
   "type": "module",
   "exports": {
