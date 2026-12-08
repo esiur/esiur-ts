@@ -48,10 +48,12 @@ describe("tensor parse limits", () => {
 
   it("checks the limit from the shape, before looking at the content", () => {
     const warehouse = new Warehouse(); // default 4 MiB allocation limit
-    // Tensor<Float64> with eight sizes of 2^31-1 and no content at all: refused
-    // for its size, not for the missing bytes.
+    // Tensor<Float64> with eight sizes of 2^31-1 and no content at all is a head where a value
+    // is expected: a parse error before any allocation, not a limit error
+    // (docs/tensor-arguments.md, "Where a head is valid").
     const hostile = bytes("8823" + "490d08" + "ffffff7f".repeat(8));
-    expect(() => parse(hostile, 0, warehouse)).toThrow(ParserLimitException);
+    expect(() => parse(hostile, 0, warehouse)).toThrow(/none follow the descriptor/);
+    expect(() => parse(hostile, 0, warehouse)).not.toThrow(ParserLimitException);
     // One million Float32 elements declared, four bytes sent.
     const lying = bytes("880b" + "490a0140420f00" + "0000803f");
     expect(() => parse(lying, 0, warehouseWith({ maximumAllocationSize: 1024 }))).toThrow(
@@ -60,8 +62,8 @@ describe("tensor parse limits", () => {
   });
 
   it("still rejects a hostile shape when no limit is configured", () => {
-    expect(() => parse(bytes("8823" + "490d08" + "ffffff7f".repeat(8)))).toThrow(/requires exactly/);
-    expect(() => parse(bytes("8813" + "490304" + "00000100".repeat(4)))).toThrow(/requires exactly/);
+    expect(() => parse(bytes("8823" + "490d08" + "ffffff7f".repeat(8)))).toThrow(/none follow the descriptor/);
+    expect(() => parse(bytes("8813" + "490304" + "00000100".repeat(4)))).toThrow(/none follow the descriptor/);
   });
 
   it("is not counted against the collection-items limit", async () => {

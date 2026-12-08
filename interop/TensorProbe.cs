@@ -34,6 +34,17 @@ public partial class TensorProbe
         return result;
     }
 
+    // BFloat16 both ways (docs/tensor-bfloat16.md): each element doubled through float, a NaN
+    // passed back as the bits it came with.
+    [Export]
+    public Tensor<BFloat16> Twice(Tensor<BFloat16> input)
+    {
+        var result = new Tensor<BFloat16>(input.Shape.ToArray());
+        for (var i = 0; i < input.Length; i++)
+            result.Span[i] = input.Span[i].IsNaN ? input.Span[i] : (BFloat16)(2f * input.Span[i]);
+        return result;
+    }
+
     [Export]
     public double Sum(float[] values) => values.Sum(x => (double)x);
 

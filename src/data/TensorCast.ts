@@ -127,8 +127,9 @@ function cast(
       !(element instanceof TruPrimitive) ||
       element.nullable ||
       element.identifier !== value.element ||
-      // There is no list of Float16: it is an element type of tensors only.
-      element.identifier === TruIdentifier.Float16
+      // There is no list of Float16 or BFloat16: they are element types of tensors only.
+      element.identifier === TruIdentifier.Float16 ||
+      element.identifier === TruIdentifier.BFloat16
     )
       return refuse("the element type of a tensor is never converted");
     if (value.rank !== 1) return refuse("only a tensor of rank 1 converts to a list");

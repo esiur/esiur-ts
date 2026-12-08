@@ -51,4 +51,8 @@ export enum ExceptionCode {
   ConnectionLimitExceeded,
   CursorExpired,
   RevisionConflict,
+  /** A lease read named an id that is not live on the connection (docs/tensor-arguments.md). */
+  LeaseNotFound,
+  /** A leased value could not be read: a read failed, the lease ended, a wrong age, an unknown id. */
+  TransferFailed,
 }

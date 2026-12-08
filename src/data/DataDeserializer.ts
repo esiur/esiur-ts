@@ -244,6 +244,11 @@ function tensorParser(tdu: ParsedTdu, tru: TruTensor, warehouse: unknown): Tenso
     );
 
   const length = tru.contentLength; // saturated, so a hostile shape cannot overflow it
+  // A head (docs/tensor-large.md, "Head") outside the positions that read one is a value that
+  // cannot be decoded: a parse error, whatever its size (docs/tensor-arguments.md, "Where a head
+  // is valid"), and never a reason to refuse it as too large.
+  if (tdu.payloadLength === 0 && length > 0)
+    throw new Error(`${tru.toString()} requires ${length} content bytes; none follow the descriptor.`);
   ensureAllocation(warehouse, length, "tensor");
   if (tdu.payloadLength !== length)
     throw new Error(
@@ -436,6 +441,26 @@ function typedMapParser(
   return map;
 }
 
+/**
+ * The type an element of a tuple is read as: `TypeOfTarget` takes the declared type of the
+ * element, `TypeContinuation` the type of the element before it, as in a list (the TDU rules
+ * allow both in any container). A continuation of the first element is left as it is and
+ * fails as an extension TDU.
+ */
+function tupleElementType(current: ParsedTdu, declared: Tru, previous: ParsedTdu | null): void {
+  if (current.identifier === TduIdentifier.TypeOfTarget) {
+    current.tduClass = TduClass.Typed;
+    current.identifier = TduIdentifier.Typed;
+    current.metadata = declared;
+    current.index = TduIdentifier.Typed & 0x7;
+  } else if (current.identifier === TduIdentifier.TypeContinuation && previous) {
+    current.tduClass = previous.tduClass;
+    current.identifier = previous.identifier;
+    current.metadata = previous.metadata;
+    current.index = previous.index;
+  }
+}
+
 /** Decode a `TupleN<...>` TDU to a JS array (in element order). */
 function tupleParser(tdu: ParsedTdu, subTrus: Tru[], warehouse: unknown): unknown[] {
   ensureCollectionCount(warehouse, subTrus.length, pointerSize);
@@ -443,24 +468,20 @@ function tupleParser(tdu: ParsedTdu, subTrus: Tru[], warehouse: unknown): unknow
   let offset = tdu.payloadOffset;
   let length = tdu.payloadLength;
   const ends = offset + length;
+  let previous: ParsedTdu | null = null;
 
   for (let i = 0; i < subTrus.length; i++) {
     const current = ParsedTdu.parseSync(tdu.data, offset, ends, warehouse);
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
-    if (current.identifier === TduIdentifier.TypeOfTarget) {
-      current.tduClass = TduClass.Typed;
-      current.identifier = TduIdentifier.Typed;
-      current.metadata = subTrus[i];
-      current.index = TduIdentifier.Typed & 0x7;
-    }
-
+    tupleElementType(current, subTrus[i], previous);
     results.push(parseSyncTdu(current, warehouse));
 
     if (current.totalLength <= 0)
       throw new Error("Error while parsing structured data.");
     offset += current.totalLength;
     length -= current.totalLength;
+    previous = current;
   }
 
   return results;
@@ -656,6 +677,7 @@ async function recordParserAsync(
   warehouse: unknown,
   remoteResolver: RemoteTypeDefResolver | undefined,
   requestSequence: readonly bigint[] | null,
+  onHead?: HeadReader,
 ): Promise<object> {
   ensureCollectionCount(warehouse, typeDef.properties.length, pointerSize);
   const values: unknown[] = [];
@@ -675,18 +697,24 @@ async function recordParserAsync(
     );
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
-    if (current.identifier === TduIdentifier.TypeContinuation && previous) {
-      current.tduClass = previous.tduClass;
-      current.identifier = previous.identifier;
-      current.metadata = previous.metadata;
-    } else if (current.identifier === TduIdentifier.TypeOfTarget) {
-      current.tduClass = TduClass.Typed;
-      current.identifier = TduIdentifier.Typed;
-      current.metadata = typeDef.properties[i].valueType ?? null;
-      current.index = TduIdentifier.Typed & 0x7;
-    }
+    // A field of a record in a position that leases (docs/tensor-arguments.md) may be a head,
+    // in its complete typed form only: it is read before a short form takes another's type.
+    const head = onHead ? TensorHead.tryRead(current) : null;
+    if (head) values.push(onHead!(head, i));
+    else {
+      if (current.identifier === TduIdentifier.TypeContinuation && previous) {
+        current.tduClass = previous.tduClass;
+        current.identifier = previous.identifier;
+        current.metadata = previous.metadata;
+      } else if (current.identifier === TduIdentifier.TypeOfTarget) {
+        current.tduClass = TduClass.Typed;
+        current.identifier = TduIdentifier.Typed;
+        current.metadata = typeDef.properties[i].valueType ?? null;
+        current.index = TduIdentifier.Typed & 0x7;
+      }
 
-    values.push(await parseAsyncTdu(current, warehouse, remoteResolver, requestSequence));
+      values.push(await parseAsyncTdu(current, warehouse, remoteResolver, requestSequence));
+    }
 
     if (current.totalLength <= 0)
       throw new Error("Error while parsing structured data.");
@@ -820,12 +848,14 @@ async function tupleParserAsync(
   warehouse: unknown,
   remoteResolver: RemoteTypeDefResolver | undefined,
   requestSequence: readonly bigint[] | null,
+  onHead?: HeadReader,
 ): Promise<unknown[]> {
   ensureCollectionCount(warehouse, subTrus.length, pointerSize);
   const results: unknown[] = [];
   let offset = tdu.payloadOffset;
   let length = tdu.payloadLength;
   const ends = offset + length;
+  let previous: ParsedTdu | null = null;
 
   for (let i = 0; i < subTrus.length; i++) {
     const current = await ParsedTdu.parseAsync(
@@ -838,22 +868,93 @@ async function tupleParserAsync(
     );
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
-    if (current.identifier === TduIdentifier.TypeOfTarget) {
-      current.tduClass = TduClass.Typed;
-      current.identifier = TduIdentifier.Typed;
-      current.metadata = subTrus[i];
-      current.index = TduIdentifier.Typed & 0x7;
+    // As for the fields of a record: a head in its complete typed form only, looked at
+    // before a continuation takes the type of the element before it.
+    const head = onHead ? TensorHead.tryRead(current) : null;
+    if (head) results.push(onHead!(head, i));
+    else {
+      tupleElementType(current, subTrus[i], previous);
+      results.push(await parseAsyncTdu(current, warehouse, remoteResolver, requestSequence));
     }
-
-    results.push(await parseAsyncTdu(current, warehouse, remoteResolver, requestSequence));
 
     if (current.totalLength <= 0)
       throw new Error("Error while parsing structured data.");
     offset += current.totalLength;
     length -= current.totalLength;
+    previous = current;
   }
 
   return results;
+}
+
+/**
+ * What a reader does with a head it finds where a head may be: `member` is the field of the
+ * record or the element of the tuple that holds it, or `null` when the head is the item itself.
+ * What it returns stands in the decoded value where the head was.
+ *
+ * @internal
+ */
+export type HeadReader = (head: TensorHead, member: number | null) => unknown;
+
+const TUPLES: ReadonlySet<TruIdentifier> = new Set([
+  TruIdentifier.Tuple2,
+  TruIdentifier.Tuple3,
+  TruIdentifier.Tuple4,
+  TruIdentifier.Tuple5,
+  TruIdentifier.Tuple6,
+  TruIdentifier.Tuple7,
+]);
+
+/**
+ * Decode one item where a leased value may be (docs/tensor-arguments.md, "Where a head is
+ * valid"): an argument of a call, or the value of a `Leased` reply. The item may be a head; a
+ * `Record` or `Tuple` may hold heads as fields or elements, one level down and no deeper.
+ * Anything else, and everything inside, is decoded as {@link parseAsyncTdu} decodes it, which
+ * never reads a head. A head is recognized only in its complete typed form, so `current` is
+ * looked at before a `TypeContinuation` takes the type of `previous`.
+ *
+ * @internal
+ */
+export async function leasedItemParserAsync(
+  current: ParsedTdu,
+  previous: ParsedTdu | null,
+  warehouse: unknown,
+  remoteResolver: RemoteTypeDefResolver | undefined,
+  requestSequence: readonly bigint[] | null,
+  onHead: HeadReader,
+): Promise<unknown> {
+  const head = TensorHead.tryRead(current);
+  if (head) return onHead(head, null);
+
+  if (current.identifier === TduIdentifier.TypeContinuation && previous) {
+    current.tduClass = previous.tduClass;
+    current.identifier = previous.identifier;
+    current.metadata = previous.metadata;
+  }
+
+  if (current.tduClass === TduClass.Typed && current.identifier === TduIdentifier.Typed) {
+    const tru = current.metadata;
+    if (tru instanceof TruTypeDef && tru.typeDef.kind === TypeDefKind.Record)
+      return recordParserAsync(current, tru.typeDef, warehouse, remoteResolver, requestSequence, onHead);
+    if (tru instanceof TruComposite && TUPLES.has(tru.identifier))
+      return tupleParserAsync(current, tru.subTypes, warehouse, remoteResolver, requestSequence, onHead);
+  }
+  return parseAsyncTdu(current, warehouse, remoteResolver, requestSequence);
+}
+
+/**
+ * The items of a typed array, decoded as its parser decodes them.
+ *
+ * @internal
+ */
+export function typedArrayItemsAsync(
+  tdu: ParsedTdu,
+  element: Tru,
+  warehouse: unknown,
+  remoteResolver: RemoteTypeDefResolver | undefined,
+  requestSequence: readonly bigint[] | null,
+): Promise<unknown[]> {
+  return typedArrayParserAsync(tdu, element, warehouse, remoteResolver, requestSequence);
 }
 
 /** Async twin of {@link typeDefInfoParser}. */

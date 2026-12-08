@@ -76,12 +76,25 @@ abstract class MetadataMemberTemplate implements MemberMetadata {
 export class ArgumentTemplate {
   variadic = false;
   defaultValue?: unknown;
+  /**
+   * The function takes this argument as a `TensorLease` handle when it is leased, and reads
+   * what it wants of it, instead of the loaded tensor (docs/tensor-arguments.md, "Node", step
+   * 6). The declared type still says `Tensor` with its element type. Local to the node: not
+   * part of the type definition a peer receives.
+   */
+  lease = false;
+  /**
+   * The most bytes a leased tensor of this argument may hold; a larger head is refused before
+   * any read (docs/tensor-arguments.md, "Node", step 3). 0: no bound besides the connection's.
+   * Local to the node.
+   */
+  maximumBytes = 0;
   constructor(
     public name: string,
     public type: Tru | undefined,
     public optional = false,
     public annotations?: Map<string, string>,
-    metadata?: { variadic?: boolean; defaultValue?: unknown },
+    metadata?: { variadic?: boolean; defaultValue?: unknown; lease?: boolean; maximumBytes?: number },
   ) {
     if (metadata) Object.assign(this, metadata);
   }

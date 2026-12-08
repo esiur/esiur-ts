@@ -164,7 +164,9 @@ export function tensorComposer(value: Tensor, connection: unknown = null): Tdu {
  * Compose a tensor head: the tensor's descriptor and no elements (docs/tensor-large.md).
  */
 export function tensorHeadComposer(value: TensorHead, connection: unknown = null): Tdu {
-  return new Tdu(TduIdentifier.Typed, new Uint8Array(0), 0, value.descriptor, connection);
+  const tdu = new Tdu(TduIdentifier.Typed, new Uint8Array(0), 0, value.descriptor, connection);
+  tdu.head = true;
+  return tdu;
 }
 
 /** Compose an {@link IndexedStructure} as a sparse `TypedMap<u8, dynamic>` (`Typed`, 0x80). */

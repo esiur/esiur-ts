@@ -3,24 +3,47 @@ import { describe, expect, it } from "vitest";
 import { AsyncReply } from "../../src/core/AsyncReply.js";
 import { compose, parse, parseAsync, parseNotificationAsync, parseStateAsync } from "../../src/data/Codec.js";
 import * as DC from "../../src/data/DC.js";
-import { t, typedList, typedMap } from "../../src/data/descriptors.js";
+import { t, typedList, typedMap, typedTuple } from "../../src/data/descriptors.js";
+import { LeaseRef } from "../../src/data/LeaseRef.js";
+import {
+  LeaseErrors,
+  callTargetCount,
+  chooseLeases,
+  composeCallRequest,
+  composeLeaseEnded,
+  composeLeaseRegionRequest,
+  composeLeasedReply,
+  composeRegionReply,
+  isLeasedAnswerable,
+  readCallRequest,
+  readLeaseEnded,
+  readLeaseRegionRequest,
+  readLeasedReply,
+  readRegionReply,
+} from "../../src/data/Leases.js";
 import { Tensor, type TensorData } from "../../src/data/Tensor.js";
-import { TensorChunks } from "../../src/data/TensorChunks.js";
+import { TensorChunks, type TensorBox } from "../../src/data/TensorChunks.js";
 import { TensorHead } from "../../src/data/TensorHead.js";
 import { TensorRegion } from "../../src/data/TensorRegion.js";
 import { Tru, TruTensor } from "../../src/data/Tru.js";
 import { TruIdentifier } from "../../src/data/TruIdentifier.js";
 import { Uuid } from "../../src/data/Uuid.js";
 import { u8, u16, u32, u64 } from "../../src/data/widths.js";
+import { ExceptionCode } from "../../src/core/ExceptionCode.js";
 import { EpAuthPacketHeader } from "../../src/net/packets/EpAuthPacketHeader.js";
+import { EpPacket } from "../../src/net/packets/EpPacket.js";
+import { EpPacketMethod } from "../../src/net/packets/EpPacketMethod.js";
 import { EpPacketNotification } from "../../src/net/packets/EpPacketNotification.js";
+import { EpPacketReply } from "../../src/net/packets/EpPacketReply.js";
 import { EpPacketRequest } from "../../src/net/packets/EpPacketRequest.js";
 import { EpConnection } from "../../src/protocol/EpConnection.js";
 import { SharedPropertyPacket } from "../../src/protocol/SharedPropertyPacket.js";
 import { Export } from "../../src/resource/decorators.js";
 import type { IResource } from "../../src/resource/IResource.js";
+import { Record as EsiurRecord } from "../../src/resource/records.js";
 import { RegionLog } from "../../src/resource/RegionLog.js";
 import { Resource } from "../../src/resource/Resource.js";
+import type { LocalTypeDef } from "../../src/resource/typedef.js";
 import { ResourceCursor } from "../../src/resource/ResourceCursor.js";
 import {
   ResourceJournalBuffer,
@@ -61,6 +84,14 @@ import { MemoryStore } from "../../src/stores/MemoryStore.js";
  * reattach to every age after each; `regionReads` and `regionWrites` hold the
  * arguments of `GetPropertyRegion` and `SetPropertyRegion` and of their
  * replies; `reattach` holds requests with `Ages` and replies with `Regions`.
+ * The lease sections (docs/tensor-arguments.md): `leasedCalls` and
+ * `leasedReplies` hold call requests and `Leased` replies with heads, which
+ * compose to `packet` and read back with their lease ids; `leaseReads` holds
+ * `GetLeaseRegion` with its reply and `LeaseEnded`; `leaseChoices` which
+ * tensors of a message are leased; `leaseRejects` messages refused, with the
+ * error the document gives; `leaseScripts` packet sequences with their
+ * outcome, whose packets are checked here and whose outcome belongs to the
+ * connection.
  */
 
 type ElementName =
@@ -75,7 +106,8 @@ type ElementName =
   | "UInt64"
   | "Int64"
   | "Float64"
-  | "Float16";
+  | "Float16"
+  | "BFloat16";
 
 interface TensorFixture {
   fixtureVersion: number;
@@ -271,6 +303,9 @@ interface TensorFixture {
       localPacket: number;
       remoteAllocation: number;
       remotePacket: number;
+      encrypted: boolean;
+      localEncryptedRecord: number;
+      remoteEncryptedRecord: number;
     } | null;
     chunks: FixtureBox[];
   }>;
@@ -344,6 +379,103 @@ interface TensorFixture {
     }> | null;
     payload: string;
   }>;
+  /** Call requests whose arguments hold heads. */
+  leasedCalls: Array<{
+    name: string;
+    request: "InvokeFunction" | "StaticCall" | "ProcedureCall";
+    callbackId: number;
+    opened: boolean;
+    target: { resourceId?: number; typeId?: string; index?: number; procedure?: string };
+    form: "list" | "map";
+    arguments: Array<{ index: number; value: LeaseValue }>;
+    leases: number[];
+    heads: LeaseHead[];
+    records: LeaseRecordType[];
+    packet: string;
+  }>;
+  /** `Leased` replies. */
+  leasedReplies: Array<{
+    name: string;
+    callbackId: number;
+    opened: boolean;
+    value: LeaseValue;
+    leases: number[];
+    heads: LeaseHead[];
+    records: LeaseRecordType[];
+    packet: string;
+  }>;
+  /** `GetLeaseRegion` and its reply, and `LeaseEnded`. */
+  leaseReads: Array<
+    | {
+        name: string;
+        kind: "read";
+        leaseId: number;
+        callbackId: number;
+        dtype: DtypeName;
+        shape: number[];
+        whole: string | null;
+        offset: number[];
+        size: number[];
+        region: string | null;
+        request: string;
+        reply: string | null;
+      }
+    | { name: string; kind: "ended"; from: "owner" | "holder"; leases: number[]; code: number | null; packet: string }
+  >;
+  /** Which tensors of a message are leased. */
+  leaseChoices: Array<{
+    name: string;
+    limits: { maximumAllocationSize: number; maximumPacketSize: number; inlineTensorLimit: number; alreadyInline: number };
+    byteLengths: number[];
+    leased: boolean[];
+  }>;
+  /** Messages a receiver refuses. */
+  leaseRejects: Array<{
+    name: string;
+    message: string;
+    answers: string | null;
+    opened: boolean;
+    packet: string;
+    error: string | null;
+    reason: string;
+  }>;
+  /** Packet sequences an owner, holder, caller or node receives, and the outcome. */
+  leaseScripts: Array<{
+    name: string;
+    side: "owner" | "caller" | "node";
+    opened: boolean;
+    leases: Array<{ leaseId: number; dtype: DtypeName; shape: number[] }>;
+    limits: { maximumAllocationSize: number; maximumPacketSize: number };
+    steps: Array<{ from: "peer" | "self"; packet: string }>;
+    expect:
+      | { kind: "error"; on: "reply" | "call"; errorType: "Management" | "Exception"; code: number; message: string | null }
+      | { kind: "reply"; packet: string }
+      | { kind: "ownTensor"; leaseId: number }
+      | { kind: "ignored" };
+  }>;
+}
+
+/** A value of the lease sections. */
+type LeaseValue =
+  | JournalValue
+  | { lease: number; head: { dtype: DtypeName; shape: number[] } }
+  | { record: { typeDefId: number; fields: LeaseValue[] } }
+  | { tuple: { types: string[]; elements: LeaseValue[] } }
+  | { int32List: number[] };
+
+interface LeaseHead {
+  leaseId: number;
+  argument: number | null;
+  member: number | null;
+  returned: boolean;
+  dtype: DtypeName;
+  shape: number[];
+}
+
+interface LeaseRecordType {
+  typeDefId: number;
+  name: string;
+  fields: Array<{ name: string; type: string }>;
 }
 
 interface FixtureBox {
@@ -407,6 +539,7 @@ const ELEMENT_OF: Record<DtypeName, ElementName> = {
   int64: "Int64",
   float64: "Float64",
   float16: "Float16",
+  bfloat16: "BFloat16",
 };
 
 const fixture = JSON.parse(
@@ -447,6 +580,8 @@ function arrayType(element: ElementName): new (buffer: ArrayBuffer) => TensorDat
         (globalThis as { Float16Array?: new (buffer: ArrayBuffer) => TensorData }).Float16Array ??
         Uint16Array
       );
+    case "BFloat16":
+      return Uint16Array;
   }
 }
 
@@ -482,6 +617,7 @@ function elementWidth(element: ElementName): number {
     case "UInt16":
     case "Int16":
     case "Float16":
+    case "BFloat16":
       return 2;
     case "UInt32":
     case "Int32":
@@ -634,6 +770,102 @@ async function expectReattachHead(parsed: unknown[], reply: ReattachHead): Promi
   expect(read.map((state) => ({ index: state.index, ...describeRead(state) }))).toEqual(reply.properties);
 }
 
+// ---- the lease sections ----------------------------------------------------------
+
+class LeasedLayer extends EsiurRecord {
+  @Export(t.tensor(t.f32, [2048, 1024])) accessor weights: unknown = null;
+  @Export(t.tensor(t.f32)) accessor moments: unknown = null;
+  @Export(t.tensor(t.f32, [2])) accessor bias: unknown = null;
+  @Export(t.string) accessor label: unknown = null;
+}
+
+class LeasedOuter extends EsiurRecord {
+  @Export(t.dynamic) accessor inner: unknown = null;
+  @Export(t.string) accessor step: unknown = null;
+}
+
+/** The record types of the lease sections, registered in the order that gives them TypeDefs 1 and 2. */
+const leaseWarehouse = new Warehouse();
+const LEASE_RECORDS = new Map<number, new () => EsiurRecord>();
+for (const Class of [LeasedLayer, LeasedOuter])
+  LEASE_RECORDS.set(Number(leaseWarehouse.getLocalTypeDefByType(Class).id), Class);
+
+type RecordFields = { [field: string]: unknown };
+
+const leaseTypeDef = (Class: new () => EsiurRecord): LocalTypeDef =>
+  leaseWarehouse.getLocalTypeDefByType(Class) as LocalTypeDef;
+const fieldsOf = (Class: new () => EsiurRecord): string[] =>
+  leaseTypeDef(Class).template.properties.map((property) => property.name);
+
+/** A value of the lease sections as a sender passes it. */
+function leaseArgument(value: LeaseValue): unknown {
+  if ("lease" in value)
+    return new LeaseRef(value.lease, new TensorHead(TruIdentifier[ELEMENT_OF[value.head.dtype]], value.head.shape));
+  if ("record" in value) {
+    const Class = LEASE_RECORDS.get(value.record.typeDefId)!;
+    const record = new Class() as unknown as RecordFields;
+    fieldsOf(Class).forEach((field, at) => (record[field] = leaseArgument(value.record.fields[at])));
+    return record;
+  }
+  if ("tuple" in value)
+    return typedTuple(
+      value.tuple.types.map((type) => Tru.parseSync(bytes(type), 0).value),
+      value.tuple.elements.map(leaseArgument),
+    );
+  if ("int32List" in value) return typedList(t.i32, value.int32List);
+  return journalValue(value);
+}
+
+/** A value a receiver read, as the lease sections write it; a tuple by its elements alone. */
+function describeLease(value: unknown): unknown {
+  if (value instanceof LeaseRef)
+    return {
+      lease: value.leaseId,
+      head: { dtype: TruIdentifier[value.head.element].toLowerCase(), shape: [...value.head.shape] },
+    };
+  for (const [typeDefId, Class] of LEASE_RECORDS)
+    if (value instanceof Class)
+      return {
+        record: { typeDefId, fields: fieldsOf(Class).map((field) => describeLease((value as unknown as RecordFields)[field])) },
+      };
+  // A List<Int32> reads as an array of numbers; a tuple of the fixture never holds a bare number.
+  if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "number"))
+    return { int32List: [...(value as number[])] };
+  if (Array.isArray(value)) return { tuple: value.map(describeLease) };
+  return describeJournalValue(value);
+}
+
+function comparableLease(value: LeaseValue): unknown {
+  if ("tuple" in value) return { tuple: value.tuple.elements.map(comparableLease) };
+  if ("record" in value) return { record: { typeDefId: value.record.typeDefId, fields: value.record.fields.map(comparableLease) } };
+  return value;
+}
+
+const describeLeaseRef = (lease: LeaseRef): LeaseHead => ({
+  leaseId: lease.leaseId,
+  argument: lease.position.argument,
+  member: lease.position.member,
+  returned: lease.returned,
+  dtype: TruIdentifier[lease.head.element].toLowerCase() as DtypeName,
+  shape: [...lease.head.shape],
+});
+
+function callTarget(entry: TensorFixture["leasedCalls"][number]): unknown[] {
+  const { target } = entry;
+  if (entry.request === "InvokeFunction") return [u32(target.resourceId!), u16(target.index!)];
+  if (entry.request === "StaticCall") return [u64(BigInt(target.typeId!)), u16(target.index!)];
+  return [target.procedure!];
+}
+
+/** The header of a whole packet. */
+function expectPacket(data: Uint8Array, method: EpPacketMethod, action: number, callbackId: number | undefined): void {
+  const packet = new EpPacket();
+  expect(packet.parse(data, 0, data.length)).toBe(data.length);
+  expect(packet.method).toBe(method);
+  expect(packet.action).toBe(action);
+  if (callbackId !== undefined && method !== EpPacketMethod.Notification) expect(packet.callbackId).toBe(callbackId);
+}
+
 describe("tensor conformance fixture (tensor-v1.json)", () => {
   it("is the fixture this library version produces", () => {
     expect(fixture.fixtureVersion).toBe(1);
@@ -652,14 +884,35 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
   });
 
   it("covers every element type and every required case", () => {
-    expect(new Set(fixture.tensors.map((d) => d.element)).size).toBe(12);
+    expect(new Set(fixture.tensors.map((d) => d.element)).size).toBe(13);
     for (const rank of [0, 1, 3])
-      expect(new Set(fixture.tensors.filter((d) => d.shape.length === rank).map((d) => d.element)).size).toBe(12);
-    expect(new Set(fixture.descriptors.map((d) => d.element)).size).toBe(12);
+      expect(new Set(fixture.tensors.filter((d) => d.shape.length === rank).map((d) => d.element)).size).toBe(13);
+    expect(new Set(fixture.descriptors.map((d) => d.element)).size).toBe(13);
     for (const rank of [0, 1, 3, 8, null])
       expect(fixture.descriptors.some((d) => d.rank === rank)).toBe(true);
     expect(fixture.descriptors.some((d) => d.nullable)).toBe(true);
     expect(fixture.tensors.some((d) => d.shape.includes(0))).toBe(true);
+    // docs/tensor-bfloat16.md, "Conformance".
+    const names = (entries: ReadonlyArray<{ name: string }>) => entries.map((d) => d.name);
+    expect(names(fixture.tensors)).toContain("bfloat16-special-values");
+    expect(names(fixture.json)).toContain("bfloat16-special-values");
+    expect(names(fixture.jsonNested)).toEqual(
+      expect.arrayContaining([
+        "bfloat16-ties-to-even",
+        "bfloat16-rounds-once",
+        "bfloat16-overflow-is-infinity",
+        "bfloat16-subnormals",
+        "bfloat16-negative-zero",
+      ]),
+    );
+    expect(names(fixture.rejects)).toEqual(
+      expect.arrayContaining([
+        "bfloat16-descriptor-outside-tensor",
+        "bfloat16-list-descriptor",
+        "bfloat16-list-value",
+      ]),
+    );
+    expect(names(fixture.notifications)).toContain("region-bfloat16");
   });
 
   it("contains the JSON example of the document, and every element type and rank in JSON", () => {
@@ -667,11 +920,11 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       '{"dtype":"float32","shape":[2,3],"data":"AAAAPwAAgD4AAIA/AAAAQAAAQEAAAIBA"}',
     );
     for (const rank of [0, 1, 3])
-      expect(new Set(fixture.json.filter((d) => d.shape.length === rank).map((d) => d.element)).size).toBe(12);
+      expect(new Set(fixture.json.filter((d) => d.shape.length === rank).map((d) => d.element)).size).toBe(13);
     for (const rank of [0, 1, 2, 3])
       expect(
         new Set(fixture.jsonNested.filter((d) => d.shape.length === rank).map((d) => d.element)).size,
-      ).toBe(12);
+      ).toBe(13);
     // Base64 with two, one and no padding characters.
     for (const padding of [/[^=]==",?\}$/, /[^=]=",?\}$/, /[^="]",?\}$/])
       expect(fixture.json.some((d) => padding.test(d.json))).toBe(true);
@@ -888,7 +1141,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
     for (const section of [fixture.regions, fixture.regionRejects, fixture.notifications])
       expect(new Set(section.map((d) => d.name)).size).toBe(section.length);
 
-    expect(new Set(fixture.regions.map((d) => d.dtype)).size).toBe(12);
+    expect(new Set(fixture.regions.map((d) => d.dtype)).size).toBe(13);
     for (const rank of [0, 1, 2, 3, 8]) expect(fixture.regions.some((d) => d.shape.length === rank)).toBe(true);
     // The whole tensor, an empty region, one row of a matrix, one column.
     expect(fixture.regions.some((d) => d.shape.length > 0 && d.size.join() === d.shape.join())).toBe(true);
@@ -1297,7 +1550,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       "value",
     ]);
     const alone = fixture.heads.filter((d) => d.position === "value");
-    expect(new Set(alone.map((d) => d.dtype)).size).toBe(12);
+    expect(new Set(alone.map((d) => d.dtype)).size).toBe(13);
     expect(alone.some((d) => d.shape!.length === 0)).toBe(true);
     // Elements no length field of a TDU has to hold.
     expect(alone.some((d) => d.byteLength! > 0xffffffff)).toBe(true);
@@ -1312,6 +1565,11 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
     expect(fixture.chunkPlans.some((d) => d.elementSize > d.maximumBytes)).toBe(true);
     expect(fixture.chunkPlans.some((d) => d.offset.some((start) => start > 0))).toBe(true);
     expect(fixture.chunkPlans.filter((d) => d.limits !== null).length).toBeGreaterThanOrEqual(5);
+    // An encrypted record limit below the packet limit, on either side (docs/tensor-arguments.md).
+    const encrypted = fixture.chunkPlans.filter((d) => d.limits?.encrypted);
+    expect(encrypted.some((d) => Math.floor(d.limits!.localEncryptedRecord / 2) === d.maximumBytes)).toBe(true);
+    expect(encrypted.some((d) => Math.floor(d.limits!.remoteEncryptedRecord / 2) === d.maximumBytes)).toBe(true);
+    expect(fixture.chunkPlans.some((d) => d.limits && !d.limits.encrypted && d.limits.localEncryptedRecord > 0)).toBe(true);
 
     // Change logs: every answer, a log that was merged, and one that a whole value ended.
     const answers = fixture.regionLogs.flatMap((d) => d.steps.flatMap((step) => step.answers.map((a) => a.answer)));
@@ -1321,8 +1579,8 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
     expect(fixture.regionLogs.some((d) => d.steps.some((step) => step.op === "whole" && step.floor === null))).toBe(true);
     expect(fixture.regionLogs.some((d) => d.steps.some((step) => step.log.length === d.maximumEntries))).toBe(true);
 
-    expect(new Set(fixture.regionReads.map((d) => d.dtype)).size).toBe(12);
-    expect(new Set(fixture.regionWrites.map((d) => d.dtype)).size).toBe(12);
+    expect(new Set(fixture.regionReads.map((d) => d.dtype)).size).toBe(13);
+    expect(new Set(fixture.regionWrites.map((d) => d.dtype)).size).toBe(13);
     expect(fixture.regionWrites.some((d) => d.base === null)).toBe(true);
     expect(fixture.regionWrites.some((d) => d.base !== null)).toBe(true);
 
@@ -1514,6 +1772,16 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       if (entry.offset.every((start) => start === 0))
         expect(plain(TensorChunks.plan(entry.size, entry.elementSize, entry.maximumBytes))).toEqual(entry.chunks);
 
+      // The lazy plan a load cuts its chunks from, one at a time: the same chunks, in order.
+      const lazy = TensorChunks.enumerate(entry.offset, entry.size, entry.elementSize, entry.maximumBytes);
+      const planned = plain(TensorChunks.planBox(entry.offset, entry.size, entry.elementSize, entry.maximumBytes));
+      for (const expected of planned) {
+        const step = lazy.next();
+        expect(step.done).toBe(false);
+        expect(plain([step.value as TensorBox])).toEqual([expected]);
+      }
+      expect(lazy.next().done).toBe(true);
+
       // The chunks are the box, in row-major order, and none of them is larger than the bound.
       const count = (size: number[]): number => size.reduce((a, b) => a * b, 1);
       const most = Math.max(1, Math.floor(entry.maximumBytes / entry.elementSize));
@@ -1529,8 +1797,12 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         const remote = (connection as unknown as { remoteHeaders: Map<EpAuthPacketHeader, unknown> }).remoteHeaders;
         remote.set(EpAuthPacketHeader.MaximumAllocationSize, entry.limits.remoteAllocation);
         remote.set(EpAuthPacketHeader.MaximumPacketSize, entry.limits.remotePacket);
+        connection.warehouse.configuration.encryption.maximumRecordSize = entry.limits.localEncryptedRecord;
+        remote.set(EpAuthPacketHeader.MaximumEncryptedRecordSize, entry.limits.remoteEncryptedRecord);
+        (connection as unknown as { encryptionActive: boolean }).encryptionActive = entry.limits.encrypted;
         connection.tensorChunkSize = entry.limits.chunkSize;
         expect(connection.chunkBytes).toBe(entry.maximumBytes);
+        expect(TensorChunks.chunkBytes(entry.limits)).toBe(entry.maximumBytes);
       }
     });
   });
@@ -1762,6 +2034,242 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         }));
         expect(read).toEqual(entry.regions);
       }
+    });
+  });
+
+  // ---- leases (docs/tensor-arguments.md) ----------------------------------------
+
+  it("covers every required case of leases", () => {
+    for (const section of [
+      fixture.leasedCalls,
+      fixture.leasedReplies,
+      fixture.leaseReads,
+      fixture.leaseChoices,
+      fixture.leaseRejects,
+      fixture.leaseScripts,
+    ])
+      expect(new Set(section.map((d) => d.name)).size).toBe(section.length);
+
+    const calls = fixture.leasedCalls;
+    expect(calls.some((d) => d.form === "list" && d.heads.length === 1)).toBe(true);
+    expect(calls.some((d) => d.form === "map" && d.heads.some((head) => head.argument === 1))).toBe(true);
+    expect(calls.some((d) => d.heads.length === 2 && d.arguments.length === 3)).toBe(true);
+    expect(calls.some((d) => d.records.length > 0 && d.heads.some((head) => head.member !== null))).toBe(true);
+    expect(calls.some((d) => d.arguments.some(({ value }) => "tuple" in value) && d.heads.some((h) => h.member === 0))).toBe(true);
+    expect(calls.some((d) => d.request === "StaticCall")).toBe(true);
+    expect(calls.some((d) => d.request === "ProcedureCall")).toBe(true);
+    expect(calls.some((d) => d.heads.some((head) => head.returned))).toBe(true);
+    expect(calls.some((d) => d.leases.length === 2 && d.leases[0] === d.leases[1])).toBe(true);
+    expect(calls.some((d) => d.leases.length === 0 && d.arguments.length > 0)).toBe(true);
+    expect(calls.some((d) => !d.opened)).toBe(true);
+
+    // Three or more arguments of one type in a row, chained as continuations, in both forms:
+    // with no head, before a head, and around one.
+    // A continuation is c8, its length in one byte, then the content: [4, 5] zigzagged, or the
+    // 24 bytes of a Tensor<Float32>[2,3].
+    const runs: Record<string, number> = { "three-int32-lists": 2, "three-tensors-then-a-head": 2, "head-between-two-pairs": 2 };
+    for (const [name, count] of Object.entries(runs))
+      for (const suffix of ["", "-map"]) {
+        const entry = calls.find((d) => d.name === `continuations-${name}${suffix}`)!;
+        expect(entry.form).toBe(suffix === "" ? "list" : "map");
+        const continuation = name === "three-int32-lists" ? /c80[23]/g : /c818/g;
+        expect(entry.packet.match(continuation)?.length).toBe(count);
+      }
+
+    const replies = fixture.leasedReplies;
+    expect(replies.some((d) => "record" in d.value && d.heads.length === 2)).toBe(true);
+    expect(replies.some((d) => "tuple" in d.value)).toBe(true);
+    const equalInline = replies.find((d) => d.name === "tuple-three-equal-inline-tensors-and-a-head")!;
+    expect("tuple" in equalInline.value && equalInline.value.tuple.elements.length).toBe(4);
+
+    const ended = fixture.leaseReads.filter((d) => d.kind === "ended");
+    expect(ended.some((d) => d.from === "owner" && d.code !== null)).toBe(true);
+    expect(ended.some((d) => d.from === "holder" && d.code === null)).toBe(true);
+    expect(fixture.leaseReads.filter((d) => d.kind === "read").length).toBeGreaterThanOrEqual(5);
+
+    expect(fixture.leaseChoices.some((d) => d.leased.filter(Boolean).length > 1)).toBe(true);
+    expect(fixture.leaseChoices.some((d) => d.limits.inlineTensorLimit > 0)).toBe(true);
+
+    // headRejects/as-an-argument moved here, its bytes ending in the Null of Leases.
+    expect(fixture.headRejects.some((d) => d.name === "as-an-argument")).toBe(false);
+    const moved = fixture.leaseRejects.find((d) => d.name === "head-with-leases-null")!;
+    expect(moved.packet).toBe("6005000000" + "4a14" + "0807" + "0800" + "4a0d" + "880b490a020200000003000000" + "00");
+    expect(moved.error).toBe(LeaseErrors.leasesNull(1));
+    for (const message of ["InvokeFunction", "Completed", "Chunk", "EventOccurred", "Leased"])
+      expect(fixture.leaseRejects.some((d) => d.message === message)).toBe(true);
+    expect(fixture.leaseRejects.some((d) => d.message === "Leased" && d.answers === "GetPropertyRegion")).toBe(true);
+    expect(fixture.leaseRejects.some((d) => d.answers === "GetLeaseRegion")).toBe(true);
+
+    const outcomes = fixture.leaseScripts.map((d) => d.expect);
+    for (const code of [ExceptionCode.LeaseNotFound, ExceptionCode.TransferFailed, ExceptionCode.ParserLimitExceeded])
+      expect(outcomes.some((o) => o.kind === "error" && o.code === code)).toBe(true);
+    for (const kind of ["reply", "ownTensor", "ignored"]) expect(outcomes.some((o) => o.kind === kind)).toBe(true);
+    expect(fixture.leaseScripts.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it("contains the lease examples of the document", () => {
+    const named = <T extends { name: string }>(section: T[], name: string): T => section.find((d) => d.name === name)!;
+    expect(named(fixture.leasedCalls, "doc-example").packet).toBe(
+      "6005000000" + "4a18" + "0807" + "0800" + "4a0d" + "880b490a02" + "0008000000040000" + "8803480802",
+    );
+    expect(named(fixture.leasedCalls, "inline-argument").packet).toMatch(/00$/);
+    expect(named(fixture.leasedReplies, "doc-example").packet).toBe(
+      "a305000000" + "4a12" + "880b490a02" + "0010000000040000" + "8803480801",
+    );
+    const read = named(fixture.leaseReads, "doc-float32-whole") as Extract<TensorFixture["leaseReads"][number], { kind: "read" }>;
+    expect(read.request).toBe("6709000000" + "4a0c" + "0801" + "880448080000" + "c8020203");
+    expect(read.reply).toMatch(/^a0090000004a2708008823490a020200000003000000/);
+    // The reply of a lease read is that of a property read at age 0.
+    expect(read.reply!.slice(10)).toBe(named(fixture.regionReads, "float32-whole").reply);
+    const chunk = named(fixture.leaseReads, "doc-first-chunk") as Extract<TensorFixture["leaseReads"][number], { kind: "read" }>;
+    expect(chunk.request).toBe("6709000000" + "4a0f" + "0801" + "880448080000" + "c805850001" + "0004");
+    const release = named(fixture.leaseReads, "doc-released-by-the-holder") as { packet: string };
+    expect(release.packet).toBe("2c4a06880348080100");
+    const timeout = named(fixture.leaseReads, "doc-ended-by-the-owner") as { packet: string };
+    expect(timeout.packet).toBe("2c4a0788034808010825");
+  });
+
+  it("names its record types as this library registers them", () => {
+    const records = [...fixture.leasedCalls, ...fixture.leasedReplies].flatMap((d) => d.records);
+    expect(records.length).toBeGreaterThan(0);
+    for (const record of records) {
+      const Class = LEASE_RECORDS.get(record.typeDefId)!;
+      expect(Class.name).toBe(record.name);
+      const typeDef = leaseTypeDef(Class);
+      expect(Number(typeDef.id)).toBe(record.typeDefId);
+      expect(
+        typeDef.template.properties.map((property) => ({ name: property.name, type: hex(property.valueType!.compose()) })),
+      ).toEqual(record.fields);
+    }
+  });
+
+  describe("leased calls", () => {
+    it.each(fixture.leasedCalls)("$name", async (entry) => {
+      const request = EpPacketRequest[entry.request];
+      const senderParity = entry.opened ? 0 : 1;
+      const args =
+        entry.form === "list"
+          ? entry.arguments.map(({ value }) => leaseArgument(value))
+          : new Map(entry.arguments.map(({ index, value }) => [index, leaseArgument(value)]));
+      const composed = composeCallRequest(callTarget(entry), args, { warehouse: leaseWarehouse, senderParity });
+      expect(hex(EpPacket.composeRequest(request, entry.callbackId, composed.value))).toBe(entry.packet);
+      expect(composed.leases).toEqual(entry.leases);
+
+      const data = bytes(entry.packet);
+      expectPacket(data, EpPacketMethod.Request, request, entry.callbackId);
+      const read = await readCallRequest(data, 5, callTargetCount(request), { senderParity, warehouse: leaseWarehouse });
+      expect(read.form).toBe(entry.form);
+      const readArgs =
+        read.form === "list"
+          ? (read.arguments as unknown[]).map((value, index) => ({ index, value: describeLease(value) }))
+          : [...(read.arguments as Map<number, unknown>)].map(([index, value]) => ({ index, value: describeLease(value) }));
+      expect(readArgs).toEqual(entry.arguments.map(({ index, value }) => ({ index, value: comparableLease(value) })));
+      expect(read.leases.map(describeLeaseRef)).toEqual(entry.heads);
+    });
+  });
+
+  describe("Leased replies", () => {
+    it.each(fixture.leasedReplies)("$name", async (entry) => {
+      const senderParity = entry.opened ? 0 : 1;
+      const composed = composeLeasedReply(leaseArgument(entry.value), { warehouse: leaseWarehouse, senderParity });
+      expect(hex(EpPacket.composeReply(EpPacketReply.Leased, entry.callbackId, composed.value))).toBe(entry.packet);
+      expect(composed.leases).toEqual(entry.leases);
+
+      const data = bytes(entry.packet);
+      expectPacket(data, EpPacketMethod.Reply, EpPacketReply.Leased, entry.callbackId);
+      const read = await readLeasedReply(data, 5, { senderParity, warehouse: leaseWarehouse });
+      expect(describeLease(read.value)).toEqual(comparableLease(entry.value));
+      expect(read.leases.map(describeLeaseRef)).toEqual(entry.heads);
+    });
+  });
+
+  describe("lease reads and ends", () => {
+    it.each(fixture.leaseReads)("$name", async (entry) => {
+      if (entry.kind === "ended") {
+        expect(hex(EpPacket.composeNotification(EpPacketNotification.LeaseEnded, composeLeaseEnded(entry.leases, entry.code)))).toBe(
+          entry.packet,
+        );
+        const data = bytes(entry.packet);
+        expectPacket(data, EpPacketMethod.Notification, EpPacketNotification.LeaseEnded, 0);
+        expect(await readLeaseEnded(data, 1)).toEqual({ leases: entry.leases, code: entry.code });
+        return;
+      }
+
+      const request = composeLeaseRegionRequest(entry.leaseId, entry.offset, entry.size);
+      expect(hex(EpPacket.composeRequest(EpPacketRequest.GetLeaseRegion, entry.callbackId, request))).toBe(entry.request);
+      const data = bytes(entry.request);
+      expectPacket(data, EpPacketMethod.Request, EpPacketRequest.GetLeaseRegion, entry.callbackId);
+      expect(await readLeaseRegionRequest(data, 5)).toEqual({ leaseId: entry.leaseId, offset: entry.offset, size: entry.size });
+      if (entry.reply === null) return;
+
+      const element = ELEMENT_OF[entry.dtype];
+      const region = tensorOf(element, entry.shape, entry.whole!).copyRegion(entry.offset, entry.size);
+      expect(hex(EpPacket.composeReply(EpPacketReply.Completed, entry.callbackId, composeRegionReply(0, region)))).toBe(
+        entry.reply,
+      );
+      const answered = readRegionReply(parse(bytes(entry.reply), 5));
+      expect(answered.age).toBe(0n);
+      expectTensor(answered.value, { element, shape: entry.size, dataHex: entry.region! });
+    });
+  });
+
+  describe("lease choices", () => {
+    it.each(fixture.leaseChoices)("$name", (entry) => {
+      expect(chooseLeases(entry.byteLengths, entry.limits)).toEqual(entry.leased);
+    });
+  });
+
+  describe("lease rejects", () => {
+    // Where the fixture leaves the text to each library, this one's own refusal is pinned, so a
+    // parse that breaks for another reason is not taken for the refusal: a head is a descriptor
+    // with no content, which no reader outside positions 5 to 8 accepts.
+    const headWithoutContent = /requires \d+ content bytes; none follow the descriptor\./;
+    // Where this library refuses a vector with a message of its own; none does today. A tuple
+    // element that continues the type of the one before it is read as such, so a continuation
+    // without content is a tensor without its elements, never a head.
+    const ownRefusals: Record<string, RegExp> = {};
+
+    it.each(fixture.leaseRejects)("$name", async (entry) => {
+      const data = bytes(entry.packet);
+      const senderParity = entry.opened ? 0 : 1;
+      const answers = entry.answers === null ? null : EpPacketRequest[entry.answers as keyof typeof EpPacketRequest];
+      if (entry.message === "Leased" && entry.error === null && answers !== null && !isLeasedAnswerable(answers)) {
+        // The value reads; what is refused is the reply itself, which answers no call.
+        await expect(readLeasedReply(data, 5, { senderParity, warehouse: leaseWarehouse })).resolves.toBeDefined();
+        expect(isLeasedAnswerable(answers)).toBe(false);
+        return;
+      }
+      const refusal = async (): Promise<unknown> => {
+        if (entry.message in EpPacketRequest)
+          return readCallRequest(data, 5, callTargetCount(EpPacketRequest[entry.message as keyof typeof EpPacketRequest]), {
+            senderParity,
+            warehouse: leaseWarehouse,
+          });
+        if (entry.message === "Leased") return readLeasedReply(data, 5, { senderParity, warehouse: leaseWarehouse });
+        return parseAsync(data, entry.message === "EventOccurred" ? 1 : 5, leaseWarehouse, undefined, null);
+      };
+      await expect(refusal()).rejects.toThrow(entry.error ?? ownRefusals[entry.name] ?? headWithoutContent);
+    });
+  });
+
+  describe("lease scripts (their packets; the outcome is the connection's)", () => {
+    it.each(fixture.leaseScripts)("$name", async (entry) => {
+      for (const step of entry.steps) {
+        const data = bytes(step.packet);
+        const packet = new EpPacket();
+        expect(packet.parse(data, 0, data.length)).toBe(data.length);
+        if (packet.method === EpPacketMethod.Request && packet.action === EpPacketRequest.GetLeaseRegion)
+          await readLeaseRegionRequest(data, 5);
+        else if (packet.method === EpPacketMethod.Notification) await readLeaseEnded(data, 1);
+        else if (packet.method === EpPacketMethod.Request)
+          await readCallRequest(data, 5, 2, { senderParity: step.from === "self" ? (entry.opened ? 0 : 1) : entry.opened ? 1 : 0 });
+      }
+      const outcome = entry.expect;
+      if (outcome.kind === "error" && outcome.code === ExceptionCode.LeaseNotFound) {
+        const read = await readLeaseRegionRequest(bytes(entry.steps.at(-1)!.packet), 5);
+        expect(outcome.message).toBe(LeaseErrors.leaseNotFound(read.leaseId));
+      }
+      if (outcome.kind === "reply") expectPacket(bytes(outcome.packet), EpPacketMethod.Reply, EpPacketReply.Completed, undefined);
     });
   });
 });

@@ -216,7 +216,8 @@ describe("tensor value parse", () => {
     const data = "0000003f0000803e0000803f000000400000404000008040";
     expect(() => parse(bytes("8822" + descriptor + data.slice(0, 46)))).toThrow(/requires exactly 24/);
     expect(() => parse(bytes("8824" + descriptor + data + "00"))).toThrow(/requires exactly 24/);
-    expect(() => parse(bytes("880b" + descriptor))).toThrow(/requires exactly 24/);
+    // No content at all is a head where a value is expected (docs/tensor-arguments.md).
+    expect(() => parse(bytes("880b" + descriptor))).toThrow(/requires 24 content bytes; none follow the descriptor/);
     // An empty tensor has no content at all.
     expect(() => parse(bytes("880b" + "490a0100000000" + "0000803f"))).toThrow(/requires exactly 0/);
   });

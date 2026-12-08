@@ -31,6 +31,9 @@ class TensorProbeStub extends Resource {
   @Export(t.tensor(t.f16), [t.tensor(t.f64)]) halve(_input: Tensor): unknown {
     return undefined;
   }
+  @Export(t.tensor(t.bf16), [t.tensor(t.bf16)]) twice(_input: Tensor): unknown {
+    return undefined;
+  }
   @Export(t.void, [t.i32]) publish(_rows: number): void {}
   @Export(t.tensor(t.f32), [t.tensor(t.f32, [null, 4]), t.f32]) scale(
     _input: Tensor,
@@ -52,6 +55,7 @@ type Probe = {
   setRow: (row: number, value: number) => PromiseLike<void>;
   describe: (input: Tensor) => PromiseLike<unknown[]>;
   halve: (input: Tensor) => PromiseLike<Tensor>;
+  twice: (input: Tensor) => PromiseLike<Tensor>;
   publish: (rows: number) => PromiseLike<void>;
   scale: (input: Tensor, factor: number) => PromiseLike<Tensor>;
   sum: (values: unknown) => PromiseLike<number>;
@@ -121,6 +125,22 @@ describe("cross-language tensors: TS client ↔ C# Esiur server", () => {
     // Read as bit patterns, so the check does not depend on the host having Float16Array.
     const bits = new Uint16Array(halved.data.buffer, halved.data.byteOffset, 3);
     expect(Array.from(bits)).toEqual([0x3c00, 0xb800, 0x7bff]); // 1, -0.5, 65504
+
+    client.close();
+  });
+
+  it("carries bfloat16 elements both ways, bit patterns intact", async () => {
+    const { client, probe } = await attach();
+
+    // 1, -2, a NaN with payload, the smallest subnormal, -0 and the largest finite value.
+    const input = new Tensor(t.bf16, [2, 3], new Uint16Array([0x3f80, 0xc000, 0x7fc5, 0x0001, 0x8000, 0x7f7f]));
+    const doubled = await probe.twice(input);
+
+    expect(doubled.element).toBe(TruIdentifier.BFloat16);
+    expect(doubled.shape).toEqual([2, 3]);
+    expect(doubled.data).toBeInstanceOf(Uint16Array);
+    // 2, -4, the same NaN, twice the subnormal, -0, and an overflow to infinity.
+    expect(Array.from(doubled.data as Uint16Array)).toEqual([0x4000, 0xc080, 0x7fc5, 0x0002, 0x8000, 0x7f80]);
 
     client.close();
   });

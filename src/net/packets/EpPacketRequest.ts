@@ -10,6 +10,8 @@ export enum EpPacketRequest {
   SetPropertyRegion = 0x5,
   /** Read a part of a tensor property; see docs/tensor-large.md. */
   GetPropertyRegion = 0x6,
+  /** Read a part of a leased tensor; see docs/tensor-arguments.md. */
+  GetLeaseRegion = 0x7,
   // Inquire
   /** Batch name → id lookup (request: `string[]`, reply: `ulong[]`). */
   TypeDefIdsByNames = 0x8,

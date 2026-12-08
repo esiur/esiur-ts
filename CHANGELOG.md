@@ -1,5 +1,50 @@
 # Release notes
 
+## Unreleased
+
+- **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
+  bytes: the upper half of a `Float32` bit pattern. The data of such a tensor is a `Uint16Array`
+  of bit patterns; `t.bf16` is the descriptor, and `toBFloat16Bits`, `fromBFloat16Bits`,
+  `bfloat16FromFloat32` and `bfloat16ToFloat32` convert (round to nearest even, once). Like
+  `Float16` it is valid only as a tensor element; its JSON `dtype` is `bfloat16`. Part of the
+  protocol version 2 baseline: a peer from an earlier 4.0 preview rejects it.
+- **Tensors above the limits as arguments and return values** (`docs/tensor-arguments.md`). A
+  tensor argument or return value that the peer's limits refuse, or that passes
+  `inlineTensorLimit`, travels as a head and is served by a *lease*: the receiver reads it in
+  chunks with the new request `GetLeaseRegion` (0x7), and either side ends it with the new
+  notification `LeaseEnded` (0xC). A result that holds a head is answered with the new ending
+  reply `Leased` (0x3). New exception codes `LeaseNotFound` (48) and `TransferFailed` (49). A head
+  may be an argument, the result, or a field or element of a record or tuple that is one; anywhere
+  else it is answered `ParseError` and never closes the connection (a head in `Completed` used to
+  fail with no code).
+- **Call requests.** `InvokeFunction`, `StaticCall` and `ProcedureCall` end in a new item,
+  `Leases`: the lease ids of the heads in the arguments, or `Null`. The arguments are a positional
+  list or a `TypedMap<UInt8, Dynamic>` by argument index, which a JS `Map` of arguments now
+  composes; a bare value or a dynamic `Map` is answered `ParseError`. An inline argument above the
+  allocation limit is answered `ParserLimitExceeded` instead of `ParseError`.
+- **Loading and handles.** A node loads leased arguments before the function runs, and a caller
+  loads a leased result, both in chunks within `leaseReadWindow`. The handle API takes the lease
+  instead: `@Export(..., { arguments: [{ lease: true }] })` on a parameter,
+  `connection.invokeLeased`, `staticCallLeased`, `resource.invokeLeased(index, args)`, or the call
+  option `leased`. `TensorLease` has `head`, `getRegion(offset, size)`, `load({ onProgress })` and
+  `release()`; a handle the garbage collector finalizes is released too, and a handle sent back to
+  its owner moves no elements. `maximumBytes` in the same argument options refuses a larger leased
+  argument before any read.
+- **Settings**, connection options and properties: `maximumArgumentLoad`, `maximumResultLoad` and
+  `maximumLeasedBytes` (256 MiB each), `maximumLeases` (1024), `leaseIdleTimeout` (60,000 ms),
+  `maximumPendingLeaseReads` (64), `leaseCopies` (false), `leaseReadWindow` (4) and
+  `leaseStallTimeout` (30,000 ms); `WarehouseConfiguration.maximumLeasedBytes` (0) bounds the
+  process. 0 is no bound, or never for a timeout. `inlineTensorLimit` is a setting of every
+  connection; a server's value is the default of its connections, and a client sets its own.
+- **Events above the limits are refused on the sender.** An event argument the peer's limits
+  refuse skips that connection, live or replayed from the journal, and is reported by
+  `onEventRefused` and the `refusedEvents` metric; the other subscribers receive it and nothing is
+  thrown into the code that raised it. A stream stops after an item that cannot be composed.
+- **Breaking for 4.0 previews.** Calls do not cross between this release and an earlier 4.0
+  preview: a node of this release answers a call request without `Leases` with `ParseError`, and an
+  earlier preview answers a leased argument with `ParseError`, fails a `Leased` reply with
+  `NotSupported` and answers `GetLeaseRegion` with `NotSupported`.
+
 ## 4.0.0-preview.1
 
 Tensor values and region updates. The design, the wire vectors and the benchmark are in

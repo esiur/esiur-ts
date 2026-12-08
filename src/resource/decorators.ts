@@ -32,12 +32,33 @@ interface PendingMember {
   isStatic?: boolean;
   streamMode?: StreamMode;
   pausable?: boolean;
+  arguments?: ReadonlyArray<ExportArgumentOptions | undefined>;
+}
+
+/**
+ * Local declarations of one argument of an exported function, which the type definition does
+ * not carry (docs/tensor-arguments.md, "Compatibility").
+ */
+export interface ExportArgumentOptions {
+  /**
+   * Take a leased tensor as a `TensorLease` handle instead of loading it: the function reads
+   * the regions it wants, and the handle ends with the call's reply. The argument's declared
+   * type (`t.tensor(...)`) is what the head is checked against.
+   */
+  lease?: boolean;
+  /** The most bytes a leased tensor of this argument may hold; a larger one is refused before any read. */
+  maximumBytes?: number;
 }
 
 /** Function-only options for {@link Export} — a streaming call's mode and whether it can be halted/resumed mid-flight. */
 export interface ExportFunctionOptions {
   streamMode?: StreamMode;
   pausable?: boolean;
+  /**
+   * Per argument, by position, local declarations for leased tensors, e.g.
+   * `@Export(t.f32, [t.tensor(t.f32, [null, 768])], { arguments: [{ lease: true }] })`.
+   */
+  arguments?: ReadonlyArray<ExportArgumentOptions | undefined>;
 }
 
 type MetaBag = Record<symbol, unknown>;
@@ -123,6 +144,7 @@ export function Export(type?: Tru, args?: Tru[], functionOptions?: ExportFunctio
           isStatic: context.static,
           streamMode: functionOptions?.streamMode,
           pausable: functionOptions?.pausable,
+          arguments: functionOptions?.arguments,
         });
         return value;
       case "field":
@@ -289,7 +311,13 @@ export function getTypeDef(ctor: Function): TypeDef {
         m.name,
         functionIndex++,
         m.type,
-        (m.args ?? []).map((a, i) => new ArgumentTemplate(`arg${i}`, a)),
+        (m.args ?? []).map(
+          (a, i) =>
+            new ArgumentTemplate(`arg${i}`, a, false, undefined, {
+              lease: m.arguments?.[i]?.lease ?? false,
+              maximumBytes: m.arguments?.[i]?.maximumBytes ?? 0,
+            }),
+        ),
         m.isStatic ?? false,
         undefined,
         m.streamMode ?? StreamMode.None,

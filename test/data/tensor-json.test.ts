@@ -7,6 +7,10 @@ import {
   tensorDtypeName,
   tensorElementOfDtype,
   toFloat16Bits,
+  toBFloat16Bits,
+  fromBFloat16Bits,
+  bfloat16FromFloat32,
+  bfloat16ToFloat32,
 } from "../../src/data/Tensor.js";
 import { TruIdentifier } from "../../src/data/TruIdentifier.js";
 
@@ -488,6 +492,58 @@ describe("toFloat16Bits", () => {
       const value = (seed / 2 ** 32 - 0.5) * 2 ** ((seed % 60) - 30);
       expect(float16Value(toFloat16Bits(value))).toBe(f16round(value));
     }
+  });
+});
+
+describe("toBFloat16Bits", () => {
+  it("gives back every bit pattern from its own value", () => {
+    for (let bits = 0; bits < 0x10000; bits++) {
+      const value = fromBFloat16Bits(bits);
+      if (Number.isNaN(value)) continue;
+      if (toBFloat16Bits(value) !== bits) throw new Error(`0x${bits.toString(16)} -> ${value}`);
+    }
+    expect(toBFloat16Bits(NaN)).toBe(0x7fc0);
+  });
+
+  it("rounds every midpoint to the even neighbour and its two sides to the nearer one", () => {
+    // Doubles hold every bfloat16 value, every midpoint and the doubles next to it exactly.
+    const scratch = new Float64Array(1);
+    const words = new BigUint64Array(scratch.buffer);
+    const next = (value: number, step: bigint): number => {
+      scratch[0] = value;
+      words[0] += step;
+      return scratch[0];
+    };
+
+    for (let bits = 0; bits < 0x7f80; bits++) {
+      const low = fromBFloat16Bits(bits);
+      const high = bits === 0x7f7f ? 2 ** 128 : fromBFloat16Bits(bits + 1);
+      const middle = (low + high) / 2;
+      const even = bits % 2 === 0 ? bits : bits + 1;
+
+      const check = (value: number, expected: number): void => {
+        if (toBFloat16Bits(value) !== expected || toBFloat16Bits(-value) !== (expected | 0x8000))
+          throw new Error(`${value} between 0x${bits.toString(16)} and the next`);
+      };
+      check(middle, even);
+      check(next(middle, -1n), bits);
+      check(next(middle, 1n), bits + 1);
+    }
+  });
+
+  it("converts arrays of binary32 both ways, NaN payloads kept", () => {
+    const singles = new Float32Array(new Uint32Array([0x3f800000, 0xc0000000, 0x3f808000, 0x3f818000, 0x3f808001, 0xffc12345, 0x7f800001, 0x7f7fffff, 0x00000001]).buffer);
+    expect([...bfloat16FromFloat32(singles)]).toEqual([0x3f80, 0xc000, 0x3f80, 0x3f82, 0x3f81, 0xffc1, 0x7f81, 0x7f80, 0x0000]);
+    const back = bfloat16ToFloat32(new Uint16Array([0x3f80, 0xffc1, 0x0001]));
+    expect([...new Uint32Array(back.buffer)]).toEqual([0x3f800000, 0xffc10000, 0x00010000]);
+  });
+
+  it("is the element of a tensor and its JSON form", () => {
+    const tensor = new Tensor(t.bf16, [2], new Uint16Array([0x3f80, 0xc000]));
+    expect(hex(tensor.toBytes())).toBe("803f00c0");
+    expect(JSON.stringify(tensor)).toBe('{"dtype":"bfloat16","shape":[2],"data":"gD8AwA=="}');
+    expect(hex(Tensor.fromJSON([1, -2], TruIdentifier.BFloat16).toBytes())).toBe("803f00c0");
+    expect(tensorDtypeName(TruIdentifier.BFloat16)).toBe("bfloat16");
   });
 });
 

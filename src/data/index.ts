@@ -19,6 +19,7 @@ export * from "./Tensor.js";
 export { TensorRegion } from "./TensorRegion.js";
 export * from "./TensorHead.js";
 export * from "./TensorChunks.js";
+export * from "./Leases.js";
 export * from "./TensorCast.js";
 export * from "./types/ITypeDef.js";
 export * from "./types/TypeDefInfo.js";

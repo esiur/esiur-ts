@@ -35,6 +35,12 @@
 // reattach: docs/tensor-reattach.md) hold arguments as bytes, and two rules
 // that are no bytes at all: how a box is cut into chunks, and what a change
 // log holds and answers. Both rules are written a second time in this file.
+//
+// The lease sections (leasedCalls, leasedReplies, leaseReads, leaseChoices,
+// leaseRejects, leaseScripts: docs/tensor-arguments.md) hold whole packets:
+// call requests and Leased replies with heads and their lease ids, lease reads
+// and ends, which tensors a sender leases, the messages a receiver refuses and
+// packet sequences with the outcome the connection gives them.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -63,6 +69,7 @@ const ELEMENTS = {
   Int64: [0x0c, 8],
   Float64: [0x0d, 8],
   Float16: [0x18, 2],
+  BFloat16: [0x19, 2],
 };
 const ELEMENT_NAMES = Object.keys(ELEMENTS);
 
@@ -103,7 +110,7 @@ function tensorValue(element, shape, data) {
   return tdu(TYPED, concat(descriptor(element, false, shape.length, shape), data));
 }
 
-/** Raw little-endian elements. Float16 values and `bits` are IEEE-754 bit patterns. */
+/** Raw little-endian elements. Float16 and BFloat16 values and `bits` are bit patterns. */
 function elements(element, values, bits = false) {
   const width = ELEMENTS[element][1];
   const out = new Uint8Array(values.length * width);
@@ -122,6 +129,7 @@ function elements(element, values, bits = false) {
         break;
       case "UInt16":
       case "Float16":
+      case "BFloat16":
         view.setUint16(at, value, true);
         break;
       case "Int16":
@@ -169,6 +177,7 @@ const ARRAYS = {
   Int64: BigInt64Array,
   Float64: Float64Array,
   Float16: Uint16Array, // bit patterns; accepted on every host
+  BFloat16: Uint16Array, // bit patterns
 };
 
 /** The typed array of `element` over a private, aligned copy of `data`. */
@@ -229,7 +238,7 @@ addDescriptor("float64-rank8-mixed-nullable", "Float64", true, 8, [null, 2, null
 
 // ---- tensors ------------------------------------------------------------------
 
-/** Sample values per element, repeated to fill a tensor. Float16 entries are bit patterns. */
+/** Sample values per element, repeated to fill a tensor. Float16 and BFloat16 entries are bit patterns. */
 const SAMPLES = {
   Bool: [1, 0, 1, 1, 0, 0],
   UInt8: [0, 1, 127, 128, 255, 42],
@@ -243,6 +252,7 @@ const SAMPLES = {
   Int64: [0n, 1n, -1n, 9223372036854775807n, -9223372036854775808n, 0x0123456789abcdefn],
   Float64: [0.5, 0.1, 1, -2.5, 1e300, Math.PI],
   Float16: [0x3c00, 0x3800, 0xc000, 0x7bff, 0x0400, 0x3555], // 1, 0.5, -2, max, min normal, ~1/3
+  BFloat16: [0x3f80, 0x3f00, 0xc000, 0x7f7f, 0x0080, 0x3eab], // 1, 0.5, -2, max, min normal, ~1/3
 };
 
 function sample(element, count, start = 0) {
@@ -278,6 +288,7 @@ addTensor(
 /** NaN with a payload, +Infinity, -Infinity, -0.0 and the smallest subnormal, as bit patterns. */
 const SPECIALS = {
   Float16: [0x7e2a, 0x7c00, 0xfc00, 0x8000, 0x0001],
+  BFloat16: [0x7fc5, 0x7f80, 0xff80, 0x8000, 0x0001],
   Float32: [0x7fc12345, 0x7f800000, 0xff800000, 0x80000000, 0x00000001],
   Float64: [
     0x7ff8000000012345n,
@@ -287,7 +298,7 @@ const SPECIALS = {
     0x0000000000000001n,
   ],
 };
-for (const element of ["Float16", "Float32", "Float64"])
+for (const element of ["Float16", "BFloat16", "Float32", "Float64"])
   addTensor(
     `${element.toLowerCase()}-special-values`,
     element,
@@ -418,6 +429,10 @@ addTensorList("float16-equal-shapes", "Float16", [
   item("Float16", [1, 3], 0),
   item("Float16", [1, 3], 3),
 ]);
+addTensorList("bfloat16-equal-shapes", "BFloat16", [
+  item("BFloat16", [2, 2], 0),
+  item("BFloat16", [2, 2], 2),
+]);
 addTensorList("int64-equal-rank0", "Int64", [item("Int64", [], 2), item("Int64", [], 3)]);
 addTensorList("uint8-equal-empty-shapes", "UInt8", [item("UInt8", [0]), item("UInt8", [0])]);
 
@@ -547,6 +562,22 @@ addReject(
 );
 
 addReject(
+  "bfloat16-descriptor-outside-tensor",
+  tdu(TRU, [0x19]),
+  "BFloat16 (0x19) as a descriptor of its own, sent as a TRU value. It is valid only as a tensor element.",
+);
+addReject(
+  "bfloat16-list-descriptor",
+  tdu(TRU, [LIST_DESCRIPTOR, 0x19]),
+  "TypedList<BFloat16> sent as a TRU value. BFloat16 is valid only as a tensor element.",
+);
+addReject(
+  "bfloat16-list-value",
+  tdu(TYPED, [LIST_DESCRIPTOR, 0x19]),
+  "An empty typed list whose element descriptor is BFloat16.",
+);
+
+addReject(
   "float32-list-length-not-multiple-of-4",
   tdu(TYPED, concat([LIST_DESCRIPTOR, 0x0a], ONE, [0, 0, 0x80])),
   "TypedList<Float32> with 7 content bytes.",
@@ -601,6 +632,7 @@ const DTYPES = {
   UInt64: "uint64",
   Int64: "int64",
   Float16: "float16",
+  BFloat16: "bfloat16",
   Float32: "float32",
   Float64: "float64",
 };
@@ -618,7 +650,7 @@ const INTEGER_RANGES = {
 };
 
 /** [exponent bits, fraction bits] of each float element. */
-const FLOAT_FORMATS = { Float16: [5, 10], Float32: [8, 23], Float64: [11, 52] };
+const FLOAT_FORMATS = { Float16: [5, 10], BFloat16: [8, 7], Float32: [8, 23], Float64: [11, 52] };
 
 /**
  * Reference conversion of a binary64 number to the bits of an IEEE-754 binary
@@ -826,7 +858,7 @@ for (const element of ELEMENT_NAMES) {
 }
 addJson("float32-empty-rank3", "Float32", [2, 0, 3], []);
 addJson("float32-rank8", "Float32", [1, 2, 1, 1, 2, 1, 1, 1], elements("Float32", sample("Float32", 4)));
-for (const element of ["Float16", "Float32", "Float64"])
+for (const element of ["Float16", "BFloat16", "Float32", "Float64"])
   addJson(`${element.toLowerCase()}-special-values`, element, [5], elements(element, SPECIALS[element], true));
 // One, two and three bytes: two, one and no padding characters. The bytes need
 // the two characters in which the base64 alphabets differ, + and /.
@@ -850,14 +882,15 @@ const NESTED = {
   Int64: [0, 1, -1, 9007199254740991, -9007199254740991, -4294967297],
   Float64: SAMPLES.Float64,
   Float16: [1, 0.5, -2, 65504, 0.00006103515625, 0.333251953125], // the values of SAMPLES.Float16
+  BFloat16: [1, 0.5, -2, 3.3895313892515355e38, 1.1754943508222875e-38, 0.333984375], // SAMPLES.BFloat16
 };
 
 /** The elements that values of NESTED stand for, by the encoder of the binary sections. */
 function nestedElements(element, values) {
-  if (element === "Float16")
+  if (element === "Float16" || element === "BFloat16")
     return elements(
       element,
-      values.map((value) => SAMPLES.Float16[NESTED.Float16.indexOf(value)]),
+      values.map((value) => SAMPLES[element][NESTED[element].indexOf(value)]),
     );
   if (element === "UInt64" || element === "Int64") return elements(element, values.map(BigInt));
   return elements(element, values);
@@ -1010,6 +1043,34 @@ addNested(
   "0100" + "0000" + "0100" + "0200" + "0000" + "0080" + "0004",
 );
 addNested("float16-negative-zero", "Float16", "[-0.0,0.0]", [2], "0080" + "0000");
+
+// BFloat16 rounds once from binary64 to nearest, ties to even.
+// 1.00390625 and 1.01171875 are the midpoints above 3f80 and above 3f81.
+addNested("bfloat16-ties-to-even", "BFloat16", "[1.00390625,1.01171875]", [2], "803f" + "823f");
+// Just above and just below the first midpoint, by less than Float32 can
+// tell: a conversion that goes through Float32 lands on the midpoint and
+// answers 3f80 for both.
+addNested("bfloat16-rounds-once", "BFloat16", "[1.0039062500000002,1.0039062499999998]", [2], "813f" + "803f");
+// 2^128 - 2^119 is halfway between the largest finite BFloat16 and 2^128. It
+// is below the largest finite Float32, which does not stop it overflowing.
+addNested(
+  "bfloat16-overflow-is-infinity",
+  "BFloat16",
+  "[3.39617752923046e+38,-3.39617752923046e+38,3.3961775292304597e+38,3.4028234663852886e+38,1e39]",
+  [5],
+  "807f" + "80ff" + "7f7f" + "807f" + "807f",
+);
+// The smallest subnormal is 2^-133, about 9.18e-41. Half of it is a tie and
+// goes to zero; the binary64 above the half goes up; 1.5 times it is a tie
+// that goes to 2. The binary64 just under 2^-126 rounds up to it.
+addNested(
+  "bfloat16-subnormals",
+  "BFloat16",
+  "[9.183549615799121e-41,4.591774807899561e-41,4.591774807899562e-41,1.3775324423698682e-40,1e-45,-1e-45,1.1754943508222874e-38]",
+  [7],
+  "0100" + "0000" + "0100" + "0200" + "0000" + "0080" + "8000",
+);
+addNested("bfloat16-negative-zero", "BFloat16", "[-0.0,0.0]", [2], "0080" + "0000");
 
 // ---- jsonReads: the object form as a reader has to take it --------------------
 //
@@ -1472,6 +1533,8 @@ function distinct(element, count, seed = 0) {
         return index + seed + 0.1;
       case "Float16":
         return 0x3c00 + index + seed; // bit patterns: 1 and the values after it
+      case "BFloat16":
+        return 0x3f80 + index + seed; // bit patterns: 1 and the values after it
       default:
         throw new Error(`Unknown element ${element}.`);
     }
@@ -1627,6 +1690,7 @@ addRegionReject("rank3-one-past-the-edge-in-the-middle", "Float32", [3, 4, 5], [
 addRegionReject("region-of-an-empty-tensor", "Float32", [0, 3], [0, 0], [1, 3]);
 addRegionReject("int64-one-past-the-edge", "Int64", [2, 2], [1, 1], [1, 2]);
 addRegionReject("float16-one-past-the-edge", "Float16", [2, 2], [1, 1], [2, 1]);
+addRegionReject("bfloat16-one-past-the-edge", "BFloat16", [2, 2], [1, 1], [1, 2]);
 addRegionReject("bool-size-larger-than-the-dimension", "Bool", [3], [0], [4]);
 
 // ---- notifications ------------------------------------------------------------
@@ -1865,6 +1929,20 @@ addNotification(
   "Float16",
   [2, 1],
   filled("Float16", [2, 1]),
+);
+addNotification(
+  "region-bfloat16",
+  part(7, "300", "299", 1, [1, 0], { generation: OTHER_GENERATION, recordedAt: "2026-12-08T00:00:00.000Z" }),
+  "BFloat16",
+  [1, 3],
+  filled("BFloat16", [1, 3]),
+);
+addNotification(
+  "whole-bfloat16-special-values",
+  whole(7, "301", 1, { generation: OTHER_GENERATION, recordedAt: "2026-12-08T00:00:00.001Z" }),
+  "BFloat16",
+  [5],
+  elements("BFloat16", SPECIALS.BFloat16, true),
 );
 addNotification(
   "whole-float64-special-values",
@@ -2944,8 +3022,7 @@ await addHeadReject(
   tdu(LIST, concat(tensorValue("Float32", [2, 3], sixFloats), HEAD_2X3)),
   NOT_A_VALUE,
 );
-// InvokeFunction: ResourceId, Index, Arguments.
-await addHeadReject("as-an-argument", tdu(LIST, concat(unsigned(7n), unsigned(0n), tdu(LIST, HEAD_2X3))), NOT_A_VALUE);
+// A head as an argument is in leaseRejects (head-with-leases-null): a call request now ends in Leases.
 // SetProperty: ResourceId, Index, Value. A client never sends a head.
 await addHeadReject("as-a-written-value", tdu(LIST, concat(unsigned(7n), unsigned(0n), HEAD_2X3)), NOT_A_VALUE);
 // SetPropertyRegion: ResourceId, Index, Base, Offset, Value.
@@ -3048,6 +3125,9 @@ function referenceChunkBytes(limits) {
     [limits.localPacket, 2],
     [limits.remoteAllocation, 1],
     [limits.remotePacket, 2],
+    // Encrypted, a packet is also cut into records: half of either side's record limit.
+    [limits.encrypted ? limits.localEncryptedRecord : 0, 2],
+    [limits.encrypted ? limits.remoteEncryptedRecord : 0, 2],
   ])
     if (limit > 0) bytes = Math.min(bytes, Math.floor(limit / divisor));
   return Math.max(bytes, 1);
@@ -3060,6 +3140,9 @@ function libChunkBytes(limits) {
   connection.warehouse.configuration.parser.maximumPacketSize = limits.localPacket;
   connection.remoteHeaders.set(EpAuthPacketHeader.MaximumAllocationSize, limits.remoteAllocation);
   connection.remoteHeaders.set(EpAuthPacketHeader.MaximumPacketSize, limits.remotePacket);
+  connection.warehouse.configuration.encryption.maximumRecordSize = limits.localEncryptedRecord;
+  connection.remoteHeaders.set(EpAuthPacketHeader.MaximumEncryptedRecordSize, limits.remoteEncryptedRecord);
+  connection.encryptionActive = limits.encrypted;
   connection.tensorChunkSize = limits.chunkSize;
   return connection.chunkBytes;
 }
@@ -3093,12 +3176,25 @@ function addChunkPlan(name, offset, size, elementSize, maximumBytes, limits = nu
 }
 
 const MIB = 1024 * 1024;
-const limitsOf = (chunkSize, localAllocation, localPacket, remoteAllocation, remotePacket) => ({
+// `encrypted` says whether the connection encrypts; the record limits count only then.
+const limitsOf = (
   chunkSize,
   localAllocation,
   localPacket,
   remoteAllocation,
   remotePacket,
+  encrypted = false,
+  localEncryptedRecord = 0,
+  remoteEncryptedRecord = 0,
+) => ({
+  chunkSize,
+  localAllocation,
+  localPacket,
+  remoteAllocation,
+  remotePacket,
+  encrypted,
+  localEncryptedRecord,
+  remoteEncryptedRecord,
 });
 addChunkPlan("slabs-of-whole-rows", [0, 0], [64, 256], 4, 16 * 1024);
 addChunkPlan("last-slab-takes-what-is-left", [0, 0], [7, 4], 2, 24);
@@ -3130,6 +3226,41 @@ addChunkPlan("limits-half-a-local-packet", [0, 0], [64, 256], 4, 32768, limitsOf
 addChunkPlan("limits-half-a-remote-packet", [0, 0], [64, 256], 4, 20000, limitsOf(MIB, 4 * MIB, 65536, 4 * MIB, 40001));
 addChunkPlan("limits-chunk-size", [0, 0], [64, 256], 4, 4096, limitsOf(4096, 16384, 65536, 8192, 65536));
 addChunkPlan("limits-chunk-size-of-zero", [0], [3], 4, 1, limitsOf(0, 0, 0, 0, 0));
+// docs/tensor-arguments.md, "Chunks": half of an encrypted record, when it is below half a packet.
+addChunkPlan(
+  "limits-half-a-local-encrypted-record",
+  [0, 0],
+  [64, 256],
+  4,
+  12000,
+  limitsOf(MIB, 4 * MIB, 8 * MIB, 4 * MIB, 8 * MIB, true, 24000, 8 * MIB + 1024),
+);
+addChunkPlan(
+  "limits-half-a-remote-encrypted-record",
+  [0, 0],
+  [64, 256],
+  4,
+  10000,
+  limitsOf(MIB, 4 * MIB, 8 * MIB, 4 * MIB, 8 * MIB, true, 8 * MIB + 1024, 20001),
+);
+// The default record limit, 8 MiB + 1024, against a default chunk of 1 MiB: the chunk is kept.
+addChunkPlan(
+  "limits-encrypted-record-above-the-chunk",
+  [0, 0],
+  [512, 1024],
+  4,
+  MIB,
+  limitsOf(MIB, 64 * MIB, 64 * MIB, 64 * MIB, 64 * MIB, true, 8 * MIB + 1024, 8 * MIB + 1024),
+);
+// Not encrypted: the record limits do not count.
+addChunkPlan(
+  "limits-record-limits-without-encryption",
+  [0, 0],
+  [64, 256],
+  4,
+  32768,
+  limitsOf(MIB, 4 * MIB, 65536, 4 * MIB, 8 * MIB, false, 1000, 1000),
+);
 
 // ---- regionLogs ---------------------------------------------------------------
 //
@@ -3950,6 +4081,1211 @@ DOTNET.forEach(([produced, expected], at) => {
   if (produced !== expected) throw new Error(`Vector ${at} is not what esiur-dotnet composes: ${produced}, not ${expected}.`);
 });
 
+// ---- leases (docs/tensor-arguments.md) -----------------------------------------
+//
+// Tensors above the limits as arguments and return values. A tensor that does
+// not travel inline is a head, paired in byte order with a lease id of the
+// `Leases` item of its message; the receiver reads its elements with
+// GetLeaseRegion. Packets are whole: the header byte [method:2][hasValue:1]
+// [code:5], the callback id (UInt32, little-endian) of a request or reply, then
+// the value.
+//
+// A value in `arguments` and `value` is tagged:
+//
+//   { lease, head: { dtype, shape } }   a head, paired with the lease id `lease`
+//   { text } and { tensor }             as in the journal sections
+//   { record: { typeDefId, fields } }   a Record: its fields in declared order,
+//                                       its type in the entry's `records`
+//   { tuple: { types, elements } }      a Tuple: the TRU of each element (hex)
+//                                       and the elements
+//
+// `records` gives each record type an entry uses: { typeDefId, name, fields:
+// [{ name, type }] }, `type` the TRU of the field in hex. The TypeDef is local
+// to the sender, written as LocalType8 (0x40) and its id.
+//
+// `opened` says whether the sender of the message opened the connection: its
+// lease ids are then even, and odd otherwise (docs/tensor-arguments.md, "Lease
+// ids"). A head whose id has the receiver's parity is a return to owner
+// (`returned`). Each head is listed in `heads` with the argument it is in (null
+// in a reply) and the field or element (`member`, null when the head is the
+// argument or the value itself).
+
+const {
+  LeaseRef,
+  composeCallRequest,
+  readCallRequest,
+  composeLeasedReply,
+  readLeasedReply,
+  chooseLeases,
+  composeLeaseRegionRequest,
+  readLeaseRegionRequest,
+  composeRegionReply,
+  readRegionReply,
+  composeLeaseEnded,
+  readLeaseEnded,
+  LeaseErrors,
+  callTargetCount,
+  isLeasedAnswerable,
+  EpPacket,
+  EpPacketRequest,
+  EpPacketReply,
+  EpPacketNotification,
+  ExceptionCode,
+  Record: LibRecord,
+  MemberType,
+  typedTuple,
+} = lib;
+
+// The codes of the document, checked against the library's.
+const CODES = {
+  request: { InvokeFunction: 0x0, GetPropertyRegion: 0x6, GetLeaseRegion: 0x7, ProcedureCall: 0x19, StaticCall: 0x1a },
+  reply: { Completed: 0x0, Leased: 0x3, PermissionError: 0x4, ExecutionError: 0x5, Chunk: 0x9 },
+  notification: { EventOccurred: 0x1, LeaseEnded: 0xc },
+  exception: { RuntimeException: 0, ParseError: 36, Timeout: 37, ParserLimitExceeded: 42, LeaseNotFound: 48, TransferFailed: 49 },
+};
+for (const [name, code] of Object.entries(CODES.request))
+  if (EpPacketRequest[name] !== code) throw new Error(`The library's ${name} is ${EpPacketRequest[name]}.`);
+for (const [name, code] of Object.entries(CODES.reply))
+  if (EpPacketReply[name] !== code) throw new Error(`The library's ${name} is ${EpPacketReply[name]}.`);
+for (const [name, code] of Object.entries(CODES.notification))
+  if (EpPacketNotification[name] !== code) throw new Error(`The library's ${name} is ${EpPacketNotification[name]}.`);
+for (const [name, code] of Object.entries(CODES.exception))
+  if (ExceptionCode[name] !== code) throw new Error(`The library's ${name} is ${ExceptionCode[name]}.`);
+
+const HAS_VALUE = 0x20;
+const referenceRequest = (code, callbackId, value) => concat([0x40 | HAS_VALUE | code], u32(callbackId), value);
+const referenceReply = (code, callbackId, value) => concat([0x80 | HAS_VALUE | code], u32(callbackId), value);
+const referenceNotification = (code, value) => concat([HAS_VALUE | code], value);
+/** `Leases`: Null without heads, a TypedList<UInt32> otherwise. */
+const referenceLeases = (ids) => (ids.length === 0 ? [0x00] : referenceUInt32List(ids));
+
+const UINT8_TRU = 0x03;
+const DYNAMIC_TRU = 0x01;
+const STRING_TRU = 0x12;
+const TUPLE_TRU = { 2: 0x50, 3: 0x58, 4: 0x60 };
+const LOCAL_TYPE8 = 0x40;
+
+// A declared type: { tensor: { dtype, shape } } (shape null for any rank), "String" or "Dynamic".
+const declaredTensor = (element, shape) => ({ tensor: { dtype: DTYPES[element], shape } });
+function referenceDeclared(type) {
+  if (type === "String") return [STRING_TRU];
+  if (type === "Dynamic") return [DYNAMIC_TRU];
+  const { dtype, shape } = type.tensor;
+  return descriptor(ELEMENT_OF_DTYPE[dtype], false, shape === null ? null : shape.length, shape ?? []);
+}
+function libDeclared(type) {
+  if (type === "String") return t.string;
+  if (type === "Dynamic") return t.dynamic;
+  const { dtype, shape } = type.tensor;
+  return libDescriptor(ELEMENT_OF_DTYPE[dtype], false, shape === null ? null : shape.length, shape ?? []);
+}
+
+/** A record class of the library, declared without decorators: the metadata they would leave. */
+function libRecordClass(name, fields) {
+  const Class = { [name]: class extends LibRecord {} }[name];
+  Object.defineProperty(Class, Symbol.metadata, {
+    value: {
+      [Symbol.for("esiur.members")]: fields.map(([field, type]) => ({
+        kind: MemberType.Property,
+        name: field,
+        type: libDeclared(type),
+      })),
+    },
+  });
+  return Class;
+}
+
+// The record types, registered in this order: their TypeDef ids are 1 and 2.
+const LEASE_WAREHOUSE = new Warehouse();
+const RECORD_TYPES = {
+  LeasedLayer: [
+    ["weights", declaredTensor("Float32", [2048, 1024])],
+    ["moments", declaredTensor("Float32", null)],
+    ["bias", declaredTensor("Float32", [2])],
+    ["label", "String"],
+  ],
+  LeasedOuter: [
+    ["inner", "Dynamic"],
+    ["step", "String"],
+  ],
+};
+const RECORDS = {};
+Object.entries(RECORD_TYPES).forEach(([name, fields], at) => {
+  const Class = libRecordClass(name, fields);
+  const typeDef = LEASE_WAREHOUSE.getLocalTypeDefByType(Class);
+  if (Number(typeDef.id) !== at + 1) throw new Error(`leases: the record ${name} is TypeDef ${typeDef.id}.`);
+  RECORDS[name] = { typeDefId: at + 1, Class, fields };
+});
+const recordOf = (name) => Object.entries(RECORDS).find(([, record]) => record.typeDefId === name)?.[0];
+const recordDefinition = (name) => ({
+  typeDefId: RECORDS[name].typeDefId,
+  name,
+  fields: RECORDS[name].fields.map(([field, type]) => ({ name: field, type: hex(referenceDeclared(type)) })),
+});
+
+// Tagged values.
+const leaseV = (lease, element, shape) => ({ lease, head: { dtype: DTYPES[element], shape } });
+const recordV = (name, fields) => ({ record: { typeDefId: RECORDS[name].typeDefId, fields } });
+const tupleV = (types, elements) => ({ tuple: { types: types.map((type) => hex(referenceDeclared(type))), elements, declared: types } });
+/** A List<Int32> (TypedList<Int32>); the reference writes values 0 to 63, one zigzag byte each. */
+const int32ListV = (values) => ({ int32List: values });
+
+/**
+ * The type and the content of a value whose TDU is Typed, apart; null for any other value and
+ * for a head, which is always written in full and is never the type a continuation takes.
+ */
+function referenceTypedParts(value) {
+  if ("tensor" in value)
+    return {
+      metadata: descriptor(ELEMENT_OF_DTYPE[value.tensor.dtype], false, value.tensor.shape.length, value.tensor.shape),
+      content: bytesOf(value.tensor.data),
+    };
+  if ("int32List" in value) {
+    if (value.int32List.some((v) => !Number.isInteger(v) || v < 0 || v > 63))
+      throw new Error("The reference writes Int32 list values 0 to 63 only.");
+    return { metadata: [LIST_DESCRIPTOR, INT32], content: value.int32List.map((v) => v * 2) };
+  }
+  if ("record" in value || "tuple" in value) {
+    const full = referenceArgument(value);
+    const metadata =
+      "record" in value
+        ? [LOCAL_TYPE8, value.record.typeDefId]
+        : [TUPLE_TRU[value.tuple.declared.length], ...value.tuple.declared.flatMap(referenceDeclared)];
+    const lengthBytes = (full[0] >> 3) & 0x7;
+    return { metadata, content: full.slice(1 + lengthBytes + metadata.length) };
+  }
+  return null;
+}
+
+/**
+ * The items of a list or of the value block of a TypedMap<UInt8, Dynamic>, as every composer
+ * writes them: a Typed item whose type is that of the item before it is a TypeContinuation, its
+ * content alone. A head is written in full and breaks the run: the item after it is complete.
+ */
+function referenceItems(values) {
+  const out = [];
+  let previous = null;
+  for (const value of values) {
+    const parts = "lease" in value ? null : referenceTypedParts(value);
+    if (parts && previous && same(parts.metadata, previous)) out.push(...tdu(TYPE_CONTINUATION, parts.content));
+    else out.push(...referenceArgument(value));
+    previous = parts ? parts.metadata : null;
+  }
+  return out;
+}
+
+/** Whether a tensor value is written as TypeOfTarget where `type` is declared: every size fixed and equal. */
+function fitsDeclared(type, value) {
+  if (typeof type !== "object" || !("tensor" in value)) return false;
+  const declared = type.tensor;
+  return declared.shape !== null && declared.dtype === value.tensor.dtype && same(declared.shape, value.tensor.shape);
+}
+
+/** Reference encoding of a member (a field or a tuple element) declared as `type`. A head is always complete. */
+function referenceMember(type, value) {
+  if (fitsDeclared(type, value)) return tdu(TYPE_OF_TARGET, bytesOf(value.tensor.data));
+  return referenceArgument(value);
+}
+
+function referenceArgument(value) {
+  if ("lease" in value) return referenceHead(ELEMENT_OF_DTYPE[value.head.dtype], value.head.shape);
+  if ("int32List" in value) {
+    const { metadata, content } = referenceTypedParts(value);
+    return tdu(TYPED, concat(metadata, content));
+  }
+  if ("record" in value) {
+    const name = recordOf(value.record.typeDefId);
+    const fields = RECORDS[name].fields;
+    return tdu(
+      TYPED,
+      concat(
+        [LOCAL_TYPE8, value.record.typeDefId],
+        ...value.record.fields.map((field, at) => referenceMember(fields[at][1], field)),
+      ),
+    );
+  }
+  if ("tuple" in value) {
+    const { declared, elements: members } = value.tuple;
+    return tdu(
+      TYPED,
+      concat(
+        [TUPLE_TRU[declared.length]],
+        ...declared.map(referenceDeclared),
+        ...members.map((member, at) => referenceMember(declared[at], member)),
+      ),
+    );
+  }
+  return referenceValue(value);
+}
+
+function libArgument(value) {
+  if ("lease" in value) return new LeaseRef(value.lease, libHead(value.head));
+  if ("record" in value) {
+    const name = recordOf(value.record.typeDefId);
+    const record = new RECORDS[name].Class();
+    RECORDS[name].fields.forEach(([field], at) => (record[field] = libArgument(value.record.fields[at])));
+    return record;
+  }
+  if ("tuple" in value) return typedTuple(value.tuple.declared.map(libDeclared), value.tuple.elements.map(libArgument));
+  if ("int32List" in value) return typedList(t.i32, value.int32List);
+  return libValue(value);
+}
+
+/** What the library read, as a tagged value. */
+function taggedArgument(value) {
+  if (value instanceof LeaseRef) return leaseV(value.leaseId, TruIdentifier[value.head.element], [...value.head.shape]);
+  for (const [name, record] of Object.entries(RECORDS))
+    if (value instanceof record.Class)
+      return recordV(
+        name,
+        record.fields.map(([field]) => taggedArgument(value[field])),
+      );
+  // A List<Int32> reads as an array of numbers; a tuple here never holds a bare number.
+  if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "number"))
+    return int32ListV(value);
+  if (Array.isArray(value)) return { tuple: value.map(taggedArgument) };
+  return taggedValue(value);
+}
+
+/** The tagged value as it is compared with what was read: a tuple by its elements alone. */
+function comparable(value) {
+  if ("tuple" in value) return { tuple: value.tuple.elements.map(comparable) };
+  if ("record" in value) return { record: { typeDefId: value.record.typeDefId, fields: value.record.fields.map(comparable) } };
+  return value;
+}
+
+/** The tagged value as the fixture holds it. */
+function stored(value) {
+  if ("tuple" in value) return { tuple: { types: value.tuple.types, elements: value.tuple.elements.map(stored) } };
+  if ("record" in value) return { record: { typeDefId: value.record.typeDefId, fields: value.record.fields.map(stored) } };
+  return value;
+}
+
+/** The heads of a value in byte order, with the member each is in. */
+function headsOf(value, argument, receiverParity) {
+  const head = (lease, member) => ({
+    leaseId: lease.lease,
+    argument,
+    member,
+    returned: (lease.lease & 1) === receiverParity,
+    dtype: lease.head.dtype,
+    shape: lease.head.shape,
+  });
+  if ("lease" in value) return [head(value, null)];
+  const members = "record" in value ? value.record.fields : "tuple" in value ? value.tuple.elements : [];
+  return members.flatMap((member, at) => ("lease" in member ? [head(member, at)] : []));
+}
+
+const recordsUsed = (values) => {
+  const names = new Set();
+  const walk = (value) => {
+    if ("record" in value) {
+      names.add(recordOf(value.record.typeDefId));
+      value.record.fields.forEach(walk);
+    }
+    if ("tuple" in value) value.tuple.elements.forEach(walk);
+  };
+  values.forEach(walk);
+  return [...names].map(recordDefinition);
+};
+
+const libLeases = (leases) =>
+  leases.map((lease) => ({
+    leaseId: lease.leaseId,
+    argument: lease.position.argument,
+    member: lease.position.member,
+    returned: lease.returned,
+    dtype: DTYPES[TruIdentifier[lease.head.element]],
+    shape: [...lease.head.shape],
+  }));
+
+/** The thrown message, or null when nothing is thrown. */
+async function thrown(run) {
+  try {
+    await run();
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  return null;
+}
+
+// ---- leasedCalls --------------------------------------------------------------
+//
+// Call requests whose arguments hold heads. `request` names the request and
+// `target` the items before Arguments: { resourceId, index } for
+// InvokeFunction, { typeId, index } for StaticCall (typeId a decimal string),
+// { procedure } for ProcedureCall. `form` is "list" (a positional List) or
+// "map" (a TypedMap<UInt8, Dynamic> keyed by argument index); `arguments` is
+// [{ index, value }] in byte order. `leases` is the Leases item, [] for Null.
+
+const leasedCalls = [];
+
+function referenceCallTarget(request, target) {
+  if (request === "InvokeFunction") return concat(unsigned(BigInt(target.resourceId)), unsigned(BigInt(target.index)));
+  if (request === "StaticCall") return concat(unsigned(BigInt(target.typeId)), unsigned(BigInt(target.index)));
+  return tdu(STRING, [...Buffer.from(target.procedure, "utf8")]);
+}
+function libCallTarget(request, target) {
+  if (request === "InvokeFunction") return [uint32(target.resourceId), u16(target.index)];
+  if (request === "StaticCall") return [u64(BigInt(target.typeId)), u16(target.index)];
+  return [target.procedure];
+}
+
+/** Reference Arguments: items of one type in a row are continuations, in a list and in the value block of a map. */
+function referenceArguments(form, args) {
+  const values = args.map(({ value }) => value);
+  if (form === "list") return tdu(LIST, referenceItems(values));
+  return tdu(
+    TYPED,
+    concat(
+      [MAP_DESCRIPTOR, UINT8_TRU, DYNAMIC_TRU],
+      // UInt8 keys are each a UInt8 TDU, as in any TypedList<UInt8>.
+      tdu(TYPE_OF_TARGET, concat(...args.map(({ index }) => unsigned(BigInt(index))))),
+      tdu(TYPE_OF_TARGET, referenceItems(values)),
+    ),
+  );
+}
+
+function referenceCall(request, callbackId, target, form, args, leases, argumentBytes = null) {
+  return referenceRequest(
+    CODES.request[request],
+    callbackId,
+    tdu(LIST, concat(referenceCallTarget(request, target), argumentBytes ?? referenceArguments(form, args), referenceLeases(leases))),
+  );
+}
+
+function libCall(request, callbackId, target, form, args, opened) {
+  const values = form === "list" ? args.map(({ value }) => libArgument(value)) : new Map(args.map(({ index, value }) => [index, libArgument(value)]));
+  const composed = composeCallRequest(libCallTarget(request, target), values, {
+    warehouse: LEASE_WAREHOUSE,
+    senderParity: opened ? 0 : 1,
+  });
+  return { packet: EpPacket.composeRequest(EpPacketRequest[request], callbackId, composed.value), leases: composed.leases };
+}
+
+async function addLeasedCall(name, { request = "InvokeFunction", callbackId = 5, opened = true, target, form = "list", args, argumentBytes = null }) {
+  if (form === "list" && args.some(({ index }, at) => index !== at)) throw new Error(`leasedCalls/${name}: a list is positional.`);
+  const receiverParity = opened ? 1 : 0;
+  const heads = args.flatMap(({ index, value }) => headsOf(value, index, receiverParity));
+  const leases = heads.map((head) => head.leaseId);
+
+  const reference = referenceCall(request, callbackId, target, form, args, leases, argumentBytes);
+  const lib = libCall(request, callbackId, target, form, args, opened);
+  const packet = agree(`leasedCalls/${name}`, reference, lib.packet);
+  if (!same(lib.leases, leases)) throw new Error(`leasedCalls/${name}: the library names the leases ${lib.leases}.`);
+
+  // The node reads it back: the target, the arguments, and each head with its id.
+  const read = await readCallRequest(Uint8Array.from(reference), 5, callTargetCount(EpPacketRequest[request]), {
+    senderParity: opened ? 0 : 1,
+    warehouse: LEASE_WAREHOUSE,
+  });
+  const readArgs =
+    read.form === "list"
+      ? read.arguments.map((value, index) => ({ index, value: taggedArgument(value) }))
+      : [...read.arguments].map(([index, value]) => ({ index, value: taggedArgument(value) }));
+  if (
+    read.form !== form ||
+    !same(readArgs, args.map(({ index, value }) => ({ index, value: comparable(value) }))) ||
+    !same(libLeases(read.leases), heads) ||
+    read.target.length !== libCallTarget(request, target).length
+  )
+    throw new Error(`leasedCalls/${name}: does not read back.\n  ${JSON.stringify({ form: read.form, readArgs, leases: libLeases(read.leases) })}`);
+  checked++;
+
+  const values = args.map(({ value }) => value);
+  leasedCalls.push({
+    name,
+    request,
+    callbackId,
+    opened,
+    target,
+    form,
+    arguments: args.map(({ index, value }) => ({ index, value: stored(value) })),
+    leases,
+    heads,
+    records: recordsUsed(values),
+    packet,
+  });
+  return packet;
+}
+
+const HEAD_8MIB = leaseV(2, "Float32", [2048, 1024]);
+const at0 = (...values) => values.map((value, index) => ({ index, value }));
+const sixFloatsTensor = tensorV("Float32", [2, 3], sixFloats);
+const INVOKE_7_0 = { resourceId: 7, index: 0 };
+
+// docs/tensor-arguments.md, "Bytes": the first example.
+const DOC_CALL = "6005000000" + "4a18" + "0807" + "0800" + "4a0d" + "880b490a02" + "0008000000040000" + "8803480802";
+const docCall = await addLeasedCall("doc-example", { target: INVOKE_7_0, args: at0(HEAD_8MIB) });
+if (docCall !== DOC_CALL) throw new Error(`leasedCalls/doc-example: the document has ${DOC_CALL}, the rules give ${docCall}.`);
+// The same call with an argument that fits: Leases is Null.
+const inlineCall = await addLeasedCall("inline-argument", { target: INVOKE_7_0, args: at0(sixFloatsTensor) });
+if (!inlineCall.endsWith("00")) throw new Error("leasedCalls/inline-argument: Leases is not Null.");
+await addLeasedCall("map-head-at-index-1", { target: INVOKE_7_0, form: "map", args: [{ index: 1, value: HEAD_8MIB }] });
+await addLeasedCall("map-inline-and-head", {
+  target: INVOKE_7_0,
+  form: "map",
+  args: [
+    { index: 0, value: textV("adam") },
+    { index: 3, value: leaseV(2, "Float16", [4096, 1024]) },
+  ],
+});
+await addLeasedCall("two-heads-inline-between", {
+  target: INVOKE_7_0,
+  args: at0(HEAD_8MIB, sixFloatsTensor, leaseV(4, "Int8", [8 * MIB + 1])),
+});
+// A head breaks a run of type continuations: the tensor after it is complete.
+await addLeasedCall("continuation-broken-by-a-head", {
+  target: INVOKE_7_0,
+  args: at0(sixFloatsTensor, sixFloatsTensor, leaseV(2, "Float32", [2, 3]), sixFloatsTensor),
+  argumentBytes: tdu(
+    LIST,
+    concat(
+      tensorValue("Float32", [2, 3], sixFloats),
+      tdu(TYPE_CONTINUATION, sixFloats),
+      referenceHead("Float32", [2, 3]),
+      tensorValue("Float32", [2, 3], sixFloats),
+    ),
+  ),
+});
+const twoFloats = elements("Float32", [1.5, -2]);
+// The field is declared with every size fixed; the head is complete all the same, the bias is TypeOfTarget.
+await addLeasedCall("record-field", {
+  target: INVOKE_7_0,
+  args: at0(recordV("LeasedLayer", [HEAD_8MIB, sixFloatsTensor, tensorV("Float32", [2], twoFloats), textV("dense")])),
+});
+await addLeasedCall("tuple-element", {
+  target: INVOKE_7_0,
+  args: at0(tupleV([declaredTensor("Float32", [4096, 1024]), "String"], [leaseV(2, "Float32", [4096, 1024]), textV("q")])),
+});
+await addLeasedCall("static-call", {
+  request: "StaticCall",
+  target: { typeId: "1234605616436508552", index: 3 },
+  args: at0(HEAD_8MIB),
+});
+await addLeasedCall("procedure-call", { request: "ProcedureCall", target: { procedure: "train" }, args: at0(textV("x"), HEAD_8MIB) });
+// From the side that accepted the connection: odd ids.
+await addLeasedCall("from-the-accepting-side", { opened: false, callbackId: 70000, target: { resourceId: 70000, index: 300 }, args: at0(leaseV(3, "Float64", [1024, 1024])) });
+await addLeasedCall("return-to-owner", { target: INVOKE_7_0, args: at0(leaseV(1, "Float32", [4096, 1024])) });
+await addLeasedCall("return-to-owner-twice", {
+  target: INVOKE_7_0,
+  args: at0(leaseV(1, "Float32", [4096, 1024]), leaseV(1, "Float32", [4096, 1024])),
+});
+await addLeasedCall("own-and-returned", {
+  target: INVOKE_7_0,
+  args: at0(leaseV(1, "Float32", [4096, 1024]), HEAD_8MIB),
+});
+await addLeasedCall("far-lease-id", { target: INVOKE_7_0, args: at0(leaseV(0xfffffffe, "UInt8", [5 * MIB])) });
+await addLeasedCall("no-head", { target: INVOKE_7_0, args: at0(textV("x"), sixFloatsTensor) });
+await addLeasedCall("no-arguments", { target: INVOKE_7_0, args: [] });
+
+// Three or more arguments of one type in a row: every composer chains them as continuations,
+// in a list and in the value block of a map alike, and a head breaks the run. The tensors
+// differ in their elements so that a reader that takes them in the wrong order is caught.
+const floats2x3 = (first) => tensorV("Float32", [2, 3], elements("Float32", [0, 1, 2, 3, 4, 5].map((i) => first + i)));
+const [tensorA, tensorB, tensorC, tensorD] = [10, 20, 30, 40].map(floats2x3);
+const LEASE_2X3 = leaseV(2, "Float32", [2, 3]);
+const continuationCalls = {
+  "three-int32-lists": [int32ListV([1, 2, 3]), int32ListV([4, 5]), int32ListV([6, 63, 0])],
+  "three-tensors-then-a-head": [tensorA, tensorB, tensorC, LEASE_2X3],
+  "head-between-two-pairs": [tensorA, tensorB, LEASE_2X3, tensorC, tensorD],
+};
+for (const [name, values] of Object.entries(continuationCalls))
+  for (const form of ["list", "map"])
+    await addLeasedCall(`continuations-${name}${form === "map" ? "-map" : ""}`, { target: INVOKE_7_0, form, args: at0(...values) });
+
+// ---- leasedReplies ------------------------------------------------------------
+//
+// Leased (0x3) replies: `value` is the result, `leases` the Leases item. The
+// sender is the node.
+
+const leasedReplies = [];
+async function addLeasedReply(name, { callbackId = 5, opened = false, value }) {
+  const receiverParity = opened ? 1 : 0;
+  const heads = headsOf(value, null, receiverParity);
+  const leases = heads.map((head) => head.leaseId);
+  if (leases.length === 0) throw new Error(`leasedReplies/${name}: a result without a head is Completed.`);
+
+  const reference = referenceReply(CODES.reply.Leased, callbackId, tdu(LIST, concat(referenceArgument(value), referenceLeases(leases))));
+  const composed = composeLeasedReply(libArgument(value), { warehouse: LEASE_WAREHOUSE, senderParity: opened ? 0 : 1 });
+  const packet = agree(`leasedReplies/${name}`, reference, EpPacket.composeReply(EpPacketReply.Leased, callbackId, composed.value));
+  if (!same(composed.leases, leases)) throw new Error(`leasedReplies/${name}: the library names the leases ${composed.leases}.`);
+
+  const read = await readLeasedReply(Uint8Array.from(reference), 5, { senderParity: opened ? 0 : 1, warehouse: LEASE_WAREHOUSE });
+  if (!same(taggedArgument(read.value), comparable(value)) || !same(libLeases(read.leases), heads))
+    throw new Error(`leasedReplies/${name}: does not read back.`);
+  checked++;
+
+  leasedReplies.push({ name, callbackId, opened, value: stored(value), leases, heads, records: recordsUsed([value]), packet });
+  return packet;
+}
+
+const DOC_LEASED = "a305000000" + "4a12" + "880b490a02" + "0010000000040000" + "8803480801";
+const docLeased = await addLeasedReply("doc-example", { value: leaseV(1, "Float32", [4096, 1024]) });
+if (docLeased !== DOC_LEASED) throw new Error(`leasedReplies/doc-example: the document has ${DOC_LEASED}, the rules give ${docLeased}.`);
+await addLeasedReply("record-two-heads-one-inline", {
+  value: recordV("LeasedLayer", [
+    leaseV(1, "Float32", [2048, 1024]),
+    leaseV(3, "Float32", [64, 4096, 8]),
+    tensorV("Float32", [2], twoFloats),
+    textV("dense"),
+  ]),
+});
+await addLeasedReply("tuple", {
+  value: tupleV(
+    [declaredTensor("Float32", null), declaredTensor("Float32", [2, 3]), "String"],
+    [leaseV(1, "Float32", [4096, 1024]), sixFloatsTensor, textV("loss")],
+  ),
+});
+// A tuple is not a list: its elements are never continuations, so three equal inline tensors
+// are each written in full, and so is the head after them.
+await addLeasedReply("tuple-three-equal-inline-tensors-and-a-head", {
+  value: tupleV(
+    [declaredTensor("Float32", null), declaredTensor("Float32", null), declaredTensor("Float32", null), declaredTensor("Float32", null)],
+    [tensorA, tensorB, tensorC, leaseV(1, "Float32", [2, 3])],
+  ),
+});
+// The node returns the caller's own lease: the caller uses its tensor.
+await addLeasedReply("return-to-owner", { value: leaseV(2, "Float32", [2048, 1024]) });
+await addLeasedReply("from-the-opening-side", { opened: true, callbackId: 1, value: leaseV(2, "BFloat16", [3 * MIB]) });
+
+// ---- leaseReads ---------------------------------------------------------------
+//
+// `kind` "read": a GetLeaseRegion (`request`, a whole packet) of the region
+// `offset`/`size` of a lease holding `shape`, and the Completed reply [Age,
+// Value] (`reply`), Age 0, as `regionReads` has them; `whole` and `region` are
+// raw little-endian elements in hex. For a lease too large to write here,
+// `whole`, `region` and `reply` are null.
+//
+// `kind` "ended": a LeaseEnded `packet` with its `leases` and `code` (null for
+// a release), sent `from` the owner or the holder.
+
+const leaseReads = [];
+async function addLeaseRead(name, { leaseId, callbackId = 9 }, element, shape, offset, size, withReply = true) {
+  if (!referenceFits(shape, offset, size)) throw new Error(`leaseReads/${name}: the region does not exist.`);
+  const request = agree(
+    `leaseReads/${name} (request)`,
+    referenceRequest(
+      CODES.request.GetLeaseRegion,
+      callbackId,
+      tdu(LIST, concat(unsigned(BigInt(leaseId)), referenceUInt32List(offset), referenceUInt32List(size, true))),
+    ),
+    EpPacket.composeRequest(EpPacketRequest.GetLeaseRegion, callbackId, composeLeaseRegionRequest(leaseId, offset, size)),
+  );
+  const asked = await readLeaseRegionRequest(Uint8Array.from(bytesOf(request)), 5);
+  if (asked.leaseId !== leaseId || !same(asked.offset, offset) || !same(asked.size, size))
+    throw new Error(`leaseReads/${name}: the request does not read back.`);
+
+  let whole = null;
+  let region = null;
+  let reply = null;
+  if (withReply) {
+    const width = ELEMENTS[element][1];
+    const wholeData = elements(element, distinct(element, product(shape)));
+    const positions = referencePositions(shape, offset, size);
+    const regionData = new Uint8Array(positions.length * width);
+    positions.forEach((position, at) => regionData.set(wholeData.subarray(position * width, (position + 1) * width), at * width));
+    reply = agree(
+      `leaseReads/${name} (reply)`,
+      referenceReply(CODES.reply.Completed, callbackId, tdu(LIST, concat(unsigned(0n), tensorValue(element, size, regionData)))),
+      EpPacket.composeReply(
+        EpPacketReply.Completed,
+        callbackId,
+        composeRegionReply(0, libTensor(element, shape, wholeData).copyRegion(offset, size)),
+      ),
+    );
+    const answered = readRegionReply(Codec.parse(Uint8Array.from(bytesOf(reply)), 5));
+    if (answered.age !== 0n || !same(taggedValue(answered.value), tensorV(element, size, regionData)))
+      throw new Error(`leaseReads/${name}: the reply does not read back.`);
+    whole = hex(wholeData);
+    region = hex(regionData);
+  }
+  checked++;
+  leaseReads.push({ name, kind: "read", leaseId, callbackId, dtype: DTYPES[element], shape, whole, offset, size, region, request, reply });
+  return { request, reply };
+}
+
+async function addLeaseEnded(name, from, leases, code) {
+  const packet = agree(
+    `leaseReads/${name}`,
+    referenceNotification(CODES.notification.LeaseEnded, tdu(LIST, concat(referenceUInt32List(leases), code === null ? [0x00] : unsigned(BigInt(code))))),
+    EpPacket.composeNotification(EpPacketNotification.LeaseEnded, composeLeaseEnded(leases, code)),
+  );
+  const read = await readLeaseEnded(Uint8Array.from(bytesOf(packet)), 1);
+  if (!same(read, { leases, code })) throw new Error(`leaseReads/${name}: does not read back.`);
+  checked++;
+  leaseReads.push({ name, kind: "ended", from, leases, code, packet });
+  return packet;
+}
+
+// docs/tensor-arguments.md, "Bytes": the read of a small lease and its end.
+const DOC_READ = "67090000004a0c0801880448080000c8020203";
+const DOC_REPLY = "a0090000004a2708008823490a020200000003000000";
+const docRead = await addLeaseRead("doc-float32-whole", { leaseId: 1 }, "Float32", [2, 3], [0, 0], [2, 3]);
+if (docRead.request !== DOC_READ) throw new Error(`leaseReads/doc-float32-whole: the document has ${DOC_READ}, the rules give ${docRead.request}.`);
+if (!docRead.reply.startsWith(DOC_REPLY) || docRead.reply.length !== DOC_REPLY.length + 48)
+  throw new Error(`leaseReads/doc-float32-whole: the document's reply starts ${DOC_REPLY}, the rules give ${docRead.reply}.`);
+// The reply of a lease read is the reply of a property read at age 0.
+const propertyRead = regionReads.find((entry) => entry.name === "float32-whole");
+if (propertyRead.age !== "0" || docRead.reply.slice(10) !== propertyRead.reply)
+  throw new Error("leaseReads/doc-float32-whole: the reply is not the float32-whole reply of regionReads.");
+const DOC_FIRST_CHUNK = "6709000000" + "4a0f" + "0801" + "880448080000" + "c805850001" + "0004";
+const docChunk = await addLeaseRead("doc-first-chunk", { leaseId: 1 }, "Float32", [4096, 1024], [0, 0], [256, 1024], false);
+if (docChunk.request !== DOC_FIRST_CHUNK)
+  throw new Error(`leaseReads/doc-first-chunk: the document has ${DOC_FIRST_CHUNK}, the rules give ${docChunk.request}.`);
+await addLeaseRead("float32-interior", { leaseId: 3, callbackId: 10 }, "Float32", [4, 5], [1, 1], [2, 3]);
+await addLeaseRead("float32-one-element", { leaseId: 2, callbackId: 11 }, "Float32", [4, 5], [3, 4], [1, 1]);
+await addLeaseRead("uint8-far-rows", { leaseId: 0x80000001, callbackId: 70000 }, "UInt8", [300, 2], [200, 0], [100, 2]);
+await addLeaseRead("int16-rank0", { leaseId: 5 }, "Int16", [], [], []);
+await addLeaseRead("float16-3x4-interior", { leaseId: 7 }, "Float16", [3, 4], [1, 1], [2, 2]);
+await addLeaseRead("bfloat16-3x4-interior", { leaseId: 9 }, "BFloat16", [3, 4], [1, 1], [2, 2]);
+await addLeaseRead("float64-rank3", { leaseId: 4 }, "Float64", [3, 4, 5], [1, 1, 1], [1, 2, 3]);
+
+const DOC_ENDED_RELEASE = "2c4a06880348080100";
+const DOC_ENDED_TIMEOUT = "2c4a078803480801" + "0825";
+if ((await addLeaseEnded("doc-released-by-the-holder", "holder", [1], null)) !== DOC_ENDED_RELEASE)
+  throw new Error("leaseReads/doc-released-by-the-holder: the document disagrees.");
+if ((await addLeaseEnded("doc-ended-by-the-owner", "owner", [1], CODES.exception.Timeout)) !== DOC_ENDED_TIMEOUT)
+  throw new Error("leaseReads/doc-ended-by-the-owner: the document disagrees.");
+await addLeaseEnded("several-released", "holder", [1, 3, 5], null);
+await addLeaseEnded("several-ended", "owner", [2, 4, 300], CODES.exception.Timeout);
+// A code this library does not know is kept as its number.
+await addLeaseEnded("unknown-code", "owner", [1], 999);
+await addLeaseEnded("far-ids", "holder", [0x80000001, 0xfffffffe], null);
+
+// ---- leaseChoices -------------------------------------------------------------
+//
+// docs/tensor-arguments.md, "Sender: head or inline", rules 1 to 3. `limits`
+// are the peer's MaximumAllocationSize and MaximumPacketSize, the sender's
+// InlineTensorLimit (0 for none of them) and the bytes of tensor elements the
+// message holds inline besides these tensors (`alreadyInline`). `byteLengths`
+// are the bytes of the elements of each tensor in byte order, and `leased`
+// says which of them are leased.
+
+/** Reference choice, by the rules of the document. */
+function referenceChoice(byteLengths, limits) {
+  const leased = byteLengths.map(
+    (bytes) =>
+      bytes > 0 &&
+      ((limits.maximumAllocationSize > 0 && bytes > limits.maximumAllocationSize) ||
+        (limits.inlineTensorLimit > 0 && bytes > limits.inlineTensorLimit)),
+  );
+  const inlineTotal = () => byteLengths.reduce((sum, bytes, at) => (leased[at] ? sum : sum + bytes), limits.alreadyInline);
+  if (limits.maximumPacketSize > 0)
+    while (inlineTotal() > Math.floor(limits.maximumPacketSize / 2)) {
+      let largest = -1;
+      byteLengths.forEach((bytes, at) => {
+        if (!leased[at] && bytes > 0 && (largest < 0 || bytes > byteLengths[largest])) largest = at;
+      });
+      if (largest < 0) break;
+      leased[largest] = true;
+    }
+  return leased;
+}
+
+const leaseChoices = [];
+function addLeaseChoice(name, [maximumAllocationSize, maximumPacketSize, inlineTensorLimit, alreadyInline = 0], byteLengths) {
+  const limits = { maximumAllocationSize, maximumPacketSize, inlineTensorLimit, alreadyInline };
+  const leased = referenceChoice(byteLengths, limits);
+  const chosen = chooseLeases(byteLengths, limits);
+  if (!same(chosen, leased)) throw new Error(`leaseChoices/${name}: the library leases ${JSON.stringify(chosen)}.`);
+  checked++;
+  leaseChoices.push({ name, limits, byteLengths, leased });
+}
+
+const DEFAULTS = [4 * MIB, 8 * MIB, 0];
+addLeaseChoice("default-limits-8mib-argument", DEFAULTS, [8 * MIB]);
+addLeaseChoice("default-limits-small-arguments", DEFAULTS, [24, 1000, 4096]);
+addLeaseChoice("default-limits-at-the-allocation-limit", DEFAULTS, [4 * MIB]);
+addLeaseChoice("default-limits-one-byte-above", DEFAULTS, [4 * MIB + 1]);
+addLeaseChoice("default-limits-two-of-3mib", DEFAULTS, [3 * MIB, 3 * MIB]);
+addLeaseChoice("default-limits-16mib-result", DEFAULTS, [16 * MIB]);
+addLeaseChoice("above-the-inline-limit", [0, 0, 1000], [24, 1001, 1000]);
+addLeaseChoice("half-a-packet-largest-first", [0, 1000, 0], [300, 400, 200]);
+addLeaseChoice("half-a-packet-two-leased", [0, 1000, 0], [300, 300, 300]);
+addLeaseChoice("equal-largest-earlier-first", [0, 1000, 0], [250, 260, 260]);
+addLeaseChoice("exactly-half-a-packet", [0, 1000, 0], [250, 250]);
+addLeaseChoice("no-elements-never-leased", [0, 0, 1], [0, 5, 0]);
+addLeaseChoice("already-inline-counts", [0, 1000, 0, 450], [100]);
+addLeaseChoice("already-inline-above-half", [0, 1000, 0, 600], [10, 20]);
+addLeaseChoice("rules-together", [4096, 10000, 2048], [5000, 3000, 2049, 2048, 2000, 1000]);
+addLeaseChoice("no-limits", [0, 0, 0], [2 ** 31, 24]);
+addLeaseChoice("no-tensors", DEFAULTS, []);
+
+// ---- leaseRejects -------------------------------------------------------------
+//
+// Messages a receiver refuses. `message` names the message: a request is
+// answered with the Management error ParseError, a reply fails its request
+// with ParseError, a notification is dropped; the connection stays open.
+// `answers` names the request a reply answers. `opened` says whether the
+// sender opened the connection. `error` is the message the refusal carries
+// when the document gives it, null where the general parser refuses the value
+// (the text is each library's own).
+
+const leaseRejects = [];
+async function addLeaseReject(name, { message, answers = null, opened = true, packet, error = null, reason }) {
+  const data = Uint8Array.from(packet);
+  const senderParity = opened ? 0 : 1;
+  let refusal;
+  if (message in CODES.request) {
+    refusal = await thrown(() =>
+      readCallRequest(data, 5, callTargetCount(EpPacketRequest[message]), { senderParity, warehouse: LEASE_WAREHOUSE }),
+    );
+  } else if (message === "Leased") {
+    refusal = await thrown(() => readLeasedReply(data, 5, { senderParity, warehouse: LEASE_WAREHOUSE }));
+    // A Leased reply to a request that is no call is refused for that alone.
+    if (refusal === null && !isLeasedAnswerable(EpPacketRequest[answers])) refusal = "";
+  } else {
+    const at = message in CODES.notification ? 1 : 5;
+    refusal = await thrown(() => Codec.parseAsync(data, at, LEASE_WAREHOUSE, undefined, null));
+  }
+  if (refusal === null) throw new Error(`leaseRejects/${name}: the library accepted it.`);
+  if (error !== null && refusal !== error) throw new Error(`leaseRejects/${name}: the library says "${refusal}", not "${error}".`);
+  checked++;
+  leaseRejects.push({ name, message, answers, opened, packet: hex(data), error, reason });
+}
+
+const call = (args, leases, { request = "InvokeFunction", target = INVOKE_7_0 } = {}) =>
+  referenceRequest(CODES.request[request], 5, tdu(LIST, concat(referenceCallTarget(request, target), args, leases)));
+const listOf = (...items) => tdu(LIST, concat(...items));
+
+// Formerly headRejects/as-an-argument: the same bytes with the Leases item, Null.
+await addLeaseReject("head-with-leases-null", {
+  message: "InvokeFunction",
+  packet: call(listOf(HEAD_2X3), [0x00]),
+  error: LeaseErrors.leasesNull(1),
+  reason: "A head in Arguments beside Leases Null.",
+});
+await addLeaseReject("more-ids-than-heads", {
+  message: "InvokeFunction",
+  packet: call(listOf(HEAD_2X3), referenceLeases([2, 4])),
+  error: LeaseErrors.leasesCount(2, 1),
+  reason: "Leases names two ids for one head.",
+});
+await addLeaseReject("fewer-ids-than-heads", {
+  message: "InvokeFunction",
+  packet: call(listOf(HEAD_2X3, HEAD_2X3), referenceLeases([2])),
+  error: LeaseErrors.leasesCount(1, 2),
+  reason: "Leases names one id for two heads.",
+});
+await addLeaseReject("ids-without-a-head", {
+  message: "InvokeFunction",
+  packet: call(listOf(tensorValue("Float32", [2, 3], sixFloats)), referenceLeases([2])),
+  error: LeaseErrors.leasesCount(1, 0),
+  reason: "Leases names an id and Arguments has no head.",
+});
+await addLeaseReject("empty-leases-without-a-head", {
+  message: "InvokeFunction",
+  packet: call(listOf(tdu(STRING, [0x78])), referenceUInt32List([])),
+  error: LeaseErrors.leasesEmpty,
+  reason: "Leases is an empty list; it is Null when there is no head.",
+});
+await addLeaseReject("repeated-id-of-the-sender", {
+  message: "InvokeFunction",
+  packet: call(listOf(HEAD_2X3, HEAD_2X3), referenceLeases([2, 2])),
+  error: LeaseErrors.leaseRepeated(2),
+  reason: "The sender names its own lease 2 twice.",
+});
+await addLeaseReject("repeated-id-of-the-sender-that-accepted", {
+  message: "InvokeFunction",
+  opened: false,
+  packet: call(listOf(HEAD_2X3, HEAD_2X3), referenceLeases([3, 3])),
+  error: LeaseErrors.leaseRepeated(3),
+  reason: "The sender that accepted the connection names its own lease 3 twice.",
+});
+await addLeaseReject("id-zero", {
+  message: "InvokeFunction",
+  packet: call(listOf(HEAD_2X3), referenceLeases([0])),
+  error: LeaseErrors.leaseZero,
+  reason: "0 is no lease id.",
+});
+await addLeaseReject("leases-a-list", {
+  message: "InvokeFunction",
+  packet: call(listOf(HEAD_2X3), listOf(unsigned(2n))),
+  error: LeaseErrors.leasesType,
+  reason: "Leases is a List, not a TypedList<UInt32>.",
+});
+await addLeaseReject("leases-of-uint16", {
+  message: "InvokeFunction",
+  packet: call(listOf(HEAD_2X3), tdu(TYPED, concat([LIST_DESCRIPTOR, 0x06], [0x02]))),
+  error: LeaseErrors.leasesType,
+  reason: "Leases is a TypedList<UInt16>.",
+});
+await addLeaseReject("leases-missing", {
+  message: "InvokeFunction",
+  packet: referenceRequest(CODES.request.InvokeFunction, 5, listOf(unsigned(7n), unsigned(0n), listOf(HEAD_2X3))),
+  error: LeaseErrors.callItems(3, 4),
+  reason: "The request has no Leases item.",
+});
+await addLeaseReject("head-as-the-bare-arguments", {
+  message: "InvokeFunction",
+  packet: call(HEAD_2X3, referenceLeases([2])),
+  error: LeaseErrors.arguments,
+  reason: "Arguments is a head, not a list or an indexed map.",
+});
+await addLeaseReject("arguments-a-bare-value", {
+  message: "InvokeFunction",
+  packet: call(tdu(STRING, [0x78]), [0x00]),
+  error: LeaseErrors.arguments,
+  reason: "Arguments is a String.",
+});
+await addLeaseReject("arguments-map-twice-the-same-index", {
+  message: "InvokeFunction",
+  packet: call(
+    tdu(
+      TYPED,
+      concat([MAP_DESCRIPTOR, UINT8_TRU, DYNAMIC_TRU], tdu(TYPE_OF_TARGET, concat(unsigned(1n), unsigned(1n))), tdu(TYPE_OF_TARGET, concat(HEAD_2X3, tdu(STRING, [0x78])))),
+    ),
+    referenceLeases([2]),
+  ),
+  error: LeaseErrors.argumentRepeated(1),
+  reason: "The indexed map names argument 1 twice.",
+});
+await addLeaseReject("head-in-a-list-in-an-argument", {
+  message: "InvokeFunction",
+  packet: call(listOf(listOf(HEAD_2X3)), referenceLeases([2])),
+  reason: "A head as an item of a list that is an argument.",
+});
+await addLeaseReject("head-in-a-map-in-an-argument", {
+  message: "InvokeFunction",
+  packet: call(
+    listOf(tdu(TYPED, concat([MAP_DESCRIPTOR, UINT8_TRU, DYNAMIC_TRU], tdu(TYPE_OF_TARGET, unsigned(0n)), tdu(TYPE_OF_TARGET, HEAD_2X3)))),
+    referenceLeases([2]),
+  ),
+  reason: "A head as a value of a TypedMap<UInt8, Dynamic> that is an argument.",
+});
+const innerLayer = tdu(
+  TYPED,
+  concat([LOCAL_TYPE8, RECORDS.LeasedLayer.typeDefId], referenceHead("Float32", [2048, 1024]), tensorValue("Float32", [2, 3], sixFloats), tdu(TYPE_OF_TARGET, twoFloats), tdu(STRING, [0x78])),
+);
+await addLeaseReject("head-two-records-deep", {
+  message: "InvokeFunction",
+  packet: call(listOf(tdu(TYPED, concat([LOCAL_TYPE8, RECORDS.LeasedOuter.typeDefId], innerLayer, tdu(STRING, [0x31])))), referenceLeases([2])),
+  reason: "A head as a field of a record that is a field of the argument.",
+});
+await addLeaseReject("head-as-type-of-target", {
+  message: "InvokeFunction",
+  packet: call(
+    listOf(
+      tdu(
+        TYPED,
+        concat([LOCAL_TYPE8, RECORDS.LeasedLayer.typeDefId], [TYPE_OF_TARGET], tensorValue("Float32", [2, 3], sixFloats), tdu(TYPE_OF_TARGET, twoFloats), tdu(STRING, [0x78])),
+      ),
+    ),
+    referenceLeases([2]),
+  ),
+  reason: "The field declared Tensor<Float32>[2048,1024] is TypeOfTarget without content: a tensor without its elements, not a head.",
+});
+await addLeaseReject("head-as-a-continuation-in-a-tuple", {
+  message: "InvokeFunction",
+  packet: call(
+    listOf(
+      tdu(
+        TYPED,
+        concat(
+          [TUPLE_TRU[2]],
+          referenceDeclared(declaredTensor("Float32", null)),
+          referenceDeclared(declaredTensor("Float32", null)),
+          tensorValue("Float32", [2, 3], sixFloats),
+          [TYPE_CONTINUATION],
+        ),
+      ),
+    ),
+    referenceLeases([2]),
+  ),
+  reason: "The second element continues the type of the first and has no content: not a head.",
+});
+await addLeaseReject("head-in-a-static-call-with-leases-null", {
+  message: "StaticCall",
+  packet: call(listOf(HEAD_2X3), [0x00], { request: "StaticCall", target: { typeId: "1234605616436508552", index: 3 } }),
+  error: LeaseErrors.leasesNull(1),
+  reason: "A head in the Arguments of a StaticCall beside Leases Null.",
+});
+await addLeaseReject("head-in-a-procedure-call-with-leases-null", {
+  message: "ProcedureCall",
+  packet: call(listOf(HEAD_2X3, HEAD_2X3), [0x00], { request: "ProcedureCall", target: { procedure: "train" } }),
+  error: LeaseErrors.leasesNull(2),
+  reason: "Two heads in the Arguments of a ProcedureCall beside Leases Null.",
+});
+await addLeaseReject("head-in-completed", {
+  message: "Completed",
+  answers: "InvokeFunction",
+  opened: false,
+  packet: referenceReply(CODES.reply.Completed, 5, HEAD_2X3),
+  reason: "A head as the value of Completed.",
+});
+await addLeaseReject("head-in-chunk", {
+  message: "Chunk",
+  answers: "InvokeFunction",
+  opened: false,
+  packet: referenceReply(CODES.reply.Chunk, 5, HEAD_2X3),
+  reason: "A head as a Chunk of a stream.",
+});
+await addLeaseReject("head-in-event-occurred", {
+  message: "EventOccurred",
+  opened: false,
+  packet: referenceNotification(CODES.notification.EventOccurred, listOf(notificationStart, unsigned(0n), HEAD_2X3)),
+  reason: "A head as the value of an event.",
+});
+await addLeaseReject("head-as-a-lease-region", {
+  message: "Completed",
+  answers: "GetLeaseRegion",
+  opened: false,
+  packet: referenceReply(CODES.reply.Completed, 9, listOf(unsigned(0n), HEAD_2X3)),
+  reason: "A head as the Value of the reply to GetLeaseRegion.",
+});
+await addLeaseReject("head-as-a-property-region", {
+  message: "Completed",
+  answers: "GetPropertyRegion",
+  opened: false,
+  packet: referenceReply(CODES.reply.Completed, 9, listOf(unsigned(12n), HEAD_2X3)),
+  reason: "A head as the Value of the reply to GetPropertyRegion.",
+});
+await addLeaseReject("leased-without-a-head", {
+  message: "Leased",
+  answers: "InvokeFunction",
+  opened: false,
+  packet: referenceReply(CODES.reply.Leased, 5, listOf(tensorValue("Float32", [2, 3], sixFloats), [0x00])),
+  error: LeaseErrors.noHead,
+  reason: "A Leased reply whose value has no head.",
+});
+await addLeaseReject("leased-without-a-head-with-ids", {
+  message: "Leased",
+  answers: "InvokeFunction",
+  opened: false,
+  packet: referenceReply(CODES.reply.Leased, 5, listOf(tensorValue("Float32", [2, 3], sixFloats), referenceLeases([1]))),
+  error: LeaseErrors.noHead,
+  reason: "A Leased reply whose value has no head, with an id.",
+});
+await addLeaseReject("leased-head-with-leases-null", {
+  message: "Leased",
+  answers: "InvokeFunction",
+  opened: false,
+  packet: referenceReply(CODES.reply.Leased, 5, listOf(HEAD_2X3, [0x00])),
+  error: LeaseErrors.leasesNull(1),
+  reason: "A Leased reply with a head beside Leases Null.",
+});
+await addLeaseReject("leased-head-in-a-list", {
+  message: "Leased",
+  answers: "InvokeFunction",
+  opened: false,
+  packet: referenceReply(CODES.reply.Leased, 5, listOf(listOf(HEAD_2X3), referenceLeases([1]))),
+  reason: "A head as an item of a list that is the value of a Leased reply.",
+});
+await addLeaseReject("leased-answering-a-property-read", {
+  message: "Leased",
+  answers: "GetPropertyRegion",
+  opened: false,
+  packet: referenceReply(CODES.reply.Leased, 9, listOf(HEAD_2X3, referenceLeases([1]))),
+  reason: "Leased answers only a call request of a function that does not stream.",
+});
+
+// ---- leaseScripts -------------------------------------------------------------
+//
+// What one side does with the packets it receives. `side` is the role of the
+// side under test: "owner" (it owns the leases in `leases`, results of an
+// earlier call, each holding `dtype`/`shape` with the elements `distinct`
+// gives, as in regionReads), "caller" or "node". `opened` says whether that
+// side opened the connection. `limits` are its own MaximumAllocationSize and
+// MaximumPacketSize (0: none). `steps` are the packets in order, each
+// `from` "peer" (received) or "self" (sent by the side under test, as its
+// behaviour requires). `expect` is the outcome of the last step:
+//
+//   { kind: "error", on, errorType, code, message }  an error: `on` "reply"
+//        when the side answers the last packet with it, "call" when it ends
+//        the call of the script (callback id 5): a node answers that call
+//        with it, a caller fails it with it. errorType "Management"
+//        (PermissionError) or "Exception" (ExecutionError); message null
+//        where the document gives none
+//   { kind: "reply", packet }                    the side answers with these bytes
+//   { kind: "ownTensor", leaseId }               the call's result is the
+//        side's own tensor of that lease, and nothing is read
+//   { kind: "ignored" }                          nothing is sent, nothing fails
+
+const leaseScripts = [];
+function addLeaseScript(name, { side, opened, leases = [], limits = { maximumAllocationSize: 0, maximumPacketSize: 0 }, steps, expect }) {
+  leaseScripts.push({
+    name,
+    side,
+    opened,
+    leases: leases.map(({ leaseId, element, shape }) => ({ leaseId, dtype: DTYPES[element], shape })),
+    limits,
+    steps,
+    expect,
+  });
+}
+
+const LEASE_1 = { leaseId: 1, element: "Float32", shape: [2, 3] };
+const readPacket = (leaseId, offset, size, callbackId = 9) =>
+  agree(
+    "leaseScripts (GetLeaseRegion)",
+    referenceRequest(
+      CODES.request.GetLeaseRegion,
+      callbackId,
+      tdu(LIST, concat(unsigned(BigInt(leaseId)), referenceUInt32List(offset), referenceUInt32List(size, true))),
+    ),
+    EpPacket.composeRequest(EpPacketRequest.GetLeaseRegion, callbackId, composeLeaseRegionRequest(leaseId, offset, size)),
+  );
+const endedPacket = (ids, code) =>
+  agree(
+    "leaseScripts (LeaseEnded)",
+    referenceNotification(CODES.notification.LeaseEnded, tdu(LIST, concat(referenceUInt32List(ids), code === null ? [0x00] : unsigned(BigInt(code))))),
+    EpPacket.composeNotification(EpPacketNotification.LeaseEnded, composeLeaseEnded(ids, code)),
+  );
+const callPacket = (args, opened = true, callbackId = 5) =>
+  agree(
+    "leaseScripts (InvokeFunction)",
+    referenceCall("InvokeFunction", callbackId, INVOKE_7_0, "list", at0(...args), args.flatMap((value) => headsOf(value, 0, 0).map((head) => head.leaseId))),
+    libCall("InvokeFunction", callbackId, INVOKE_7_0, "list", at0(...args), opened).packet,
+  );
+const notHeld = (leaseId) => ({
+  kind: "error",
+  errorType: "Management",
+  code: CODES.exception.LeaseNotFound,
+  message: LeaseErrors.leaseNotFound(leaseId),
+});
+const transferFailed = { kind: "error", errorType: "Management", code: CODES.exception.TransferFailed, message: null };
+const wholeOf = (element, shape) => elements(element, distinct(element, product(shape)));
+
+addLeaseScript("read-after-lease-ended", {
+  side: "owner",
+  opened: false,
+  leases: [LEASE_1],
+  steps: [
+    { from: "peer", packet: endedPacket([1], null) },
+    { from: "peer", packet: readPacket(1, [0, 0], [2, 3]) },
+  ],
+  expect: { ...notHeld(1), on: "reply" },
+});
+addLeaseScript("read-of-an-id-of-the-readers-parity", {
+  side: "owner",
+  opened: false,
+  leases: [LEASE_1],
+  steps: [{ from: "peer", packet: readPacket(2, [0, 0], [2, 3]) }],
+  expect: { ...notHeld(2), on: "reply" },
+});
+addLeaseScript("read-of-lease-zero", {
+  side: "owner",
+  opened: false,
+  leases: [LEASE_1],
+  steps: [{ from: "peer", packet: readPacket(0, [0, 0], [2, 3]) }],
+  expect: { ...notHeld(0), on: "reply" },
+});
+addLeaseScript("region-outside-the-shape", {
+  side: "owner",
+  opened: false,
+  leases: [LEASE_1],
+  steps: [{ from: "peer", packet: readPacket(1, [1, 0], [1, 4]) }],
+  expect: {
+    kind: "error",
+    on: "reply",
+    errorType: "Exception",
+    code: CODES.exception.RuntimeException,
+    message: LeaseErrors.leaseRegion(1, new TensorHead(TruIdentifier.Float32, [2, 3]), [1, 0], [1, 4]),
+  },
+});
+if (leaseScripts.at(-1).expect.message !== "Lease 1 is Tensor<Float32>[2,3] and has no region of size [1,4] at offset [1,0].")
+  throw new Error("leaseScripts/region-outside-the-shape: the message is not the document's.");
+// An argument lease ends with the call's ending reply.
+addLeaseScript("read-after-the-ending-reply", {
+  side: "caller",
+  opened: true,
+  steps: [
+    { from: "self", packet: callPacket([leaseV(2, "Float32", [2, 3])]) },
+    { from: "peer", packet: agree("leaseScripts (Completed)", referenceReply(CODES.reply.Completed, 5, [0x00]), EpPacket.composeReply(EpPacketReply.Completed, 5, Codec.compose(null))) },
+    { from: "peer", packet: readPacket(2, [0, 0], [2, 3]) },
+  ],
+  expect: { ...notHeld(2), on: "reply" },
+});
+const loadStart = [
+  { from: "peer", packet: callPacket([leaseV(2, "Float32", [2, 3])]) },
+  { from: "self", packet: readPacket(2, [0, 0], [2, 3], 1) },
+];
+addLeaseScript("lease-ended-by-the-owner-during-a-load", {
+  side: "node",
+  opened: false,
+  steps: [...loadStart, { from: "peer", packet: endedPacket([2], null) }],
+  expect: { ...transferFailed, on: "call" },
+});
+addLeaseScript("lease-read-with-an-age-other-than-0", {
+  side: "node",
+  opened: false,
+  steps: [
+    ...loadStart,
+    {
+      from: "peer",
+      packet: agree(
+        "leaseScripts (region reply)",
+        referenceReply(CODES.reply.Completed, 1, tdu(LIST, concat(unsigned(1n), tensorValue("Float32", [2, 3], wholeOf("Float32", [2, 3]))))),
+        EpPacket.composeReply(EpPacketReply.Completed, 1, composeRegionReply(1, libTensor("Float32", [2, 3], wholeOf("Float32", [2, 3])))),
+      ),
+    },
+  ],
+  expect: { ...transferFailed, on: "call" },
+});
+addLeaseScript("unknown-return-to-owner", {
+  side: "node",
+  opened: false,
+  steps: [{ from: "peer", packet: callPacket([leaseV(3, "Float32", [2, 3])]) }],
+  expect: { ...transferFailed, on: "call" },
+});
+addLeaseScript("leased-returns-an-argument-lease", {
+  side: "caller",
+  opened: true,
+  steps: [
+    { from: "self", packet: callPacket([leaseV(2, "Float32", [2, 3])]) },
+    {
+      from: "peer",
+      packet: agree(
+        "leaseScripts (Leased)",
+        referenceReply(CODES.reply.Leased, 5, tdu(LIST, concat(referenceHead("Float32", [2, 3]), referenceLeases([2])))),
+        EpPacket.composeReply(EpPacketReply.Leased, 5, composeLeasedReply(new LeaseRef(2, new TensorHead(TruIdentifier.Float32, [2, 3]))).value),
+      ),
+    },
+  ],
+  expect: { kind: "ownTensor", leaseId: 2 },
+});
+addLeaseScript("region-above-the-owners-bound", {
+  side: "owner",
+  opened: false,
+  leases: [LEASE_1],
+  limits: { maximumAllocationSize: 16, maximumPacketSize: 0 },
+  steps: [{ from: "peer", packet: readPacket(1, [0, 0], [2, 3]) }],
+  expect: { kind: "error", on: "reply", errorType: "Exception", code: CODES.exception.ParserLimitExceeded, message: null },
+});
+addLeaseScript("region-above-half-the-owners-packet", {
+  side: "owner",
+  opened: false,
+  leases: [LEASE_1],
+  limits: { maximumAllocationSize: 0, maximumPacketSize: 40 },
+  steps: [{ from: "peer", packet: readPacket(1, [0, 0], [2, 3]) }],
+  expect: { kind: "error", on: "reply", errorType: "Exception", code: CODES.exception.ParserLimitExceeded, message: null },
+});
+addLeaseScript("lease-ended-for-an-unknown-id", {
+  side: "owner",
+  opened: false,
+  leases: [LEASE_1],
+  steps: [{ from: "peer", packet: endedPacket([7], null) }],
+  expect: { kind: "ignored" },
+});
+addLeaseScript("read-after-an-unknown-id-ended", {
+  side: "owner",
+  opened: false,
+  leases: [LEASE_1],
+  steps: [
+    { from: "peer", packet: endedPacket([7], null) },
+    { from: "peer", packet: readPacket(1, [0, 0], [2, 3]) },
+  ],
+  expect: { kind: "reply", packet: docRead.reply },
+});
+addLeaseScript("read-of-a-lease", {
+  side: "owner",
+  opened: false,
+  leases: [{ leaseId: 3, element: "Float32", shape: [4, 5] }],
+  steps: [{ from: "peer", packet: readPacket(3, [1, 1], [2, 3], 10) }],
+  expect: { kind: "reply", packet: leaseReads.find((entry) => entry.name === "float32-interior").reply },
+});
+
 const sections = {
   descriptors,
   tensors,
@@ -3974,6 +5310,12 @@ const sections = {
   regionReads,
   regionWrites,
   reattach,
+  leasedCalls,
+  leasedReplies,
+  leaseReads,
+  leaseChoices,
+  leaseRejects,
+  leaseScripts,
 };
 for (const [section, entries] of Object.entries(sections))
   if (new Set(entries.map((entry) => entry.name)).size !== entries.length)

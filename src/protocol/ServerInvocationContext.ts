@@ -36,6 +36,8 @@ export class ServerInvocationContext {
   private ended = false;
   private halted = false;
   private resumeDeferred: Deferred<void> | undefined;
+  private readonly endCallbacks: Array<() => void> = [];
+  private finished = false;
 
   constructor(
     source: AsyncIterable<unknown> | Iterable<unknown>,
@@ -59,21 +61,50 @@ export class ServerInvocationContext {
     return this.ended;
   }
 
+  /**
+   * Runs `callback` once the stream has ended: its source is exhausted, it threw, or it was
+   * terminated. What a call holds until its end (its argument leases) is released there.
+   */
+  whenEnded(callback: () => void): void {
+    if (this.finished) callback();
+    else this.endCallbacks.push(callback);
+  }
+
+  private finish(): void {
+    if (this.finished) return;
+    this.finished = true;
+    for (const callback of this.endCallbacks.splice(0)) callback();
+  }
+
   /** Advance the iterator by one item, waiting out any active halt first. */
   async pullAsync(): Promise<PullResult> {
     if (this.ended) return { done: true };
     await this.waitWhileHalted();
     if (this.ended) return { done: true };
 
-    const r = await this.iterator.next();
-    if (r.done) this.ended = true;
+    let r: IteratorResult<unknown>;
+    try {
+      r = await this.iterator.next();
+    } catch (error) {
+      this.ended = true;
+      this.finish();
+      throw error;
+    }
+    if (r.done) {
+      this.ended = true;
+      this.finish();
+    }
     return { done: !!r.done, value: r.value };
   }
 
   /** Stop the stream: aborts {@link signal}, releases any halt wait, and closes the iterator. */
   async terminate(): Promise<void> {
-    if (this.ended) return;
+    if (this.ended) {
+      this.finish();
+      return;
+    }
     this.ended = true;
+    this.finish();
     this.abort.abort();
     this.resumeDeferred?.resolve();
     this.resumeDeferred = undefined;

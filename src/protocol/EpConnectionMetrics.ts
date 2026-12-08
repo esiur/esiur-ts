@@ -32,6 +32,11 @@ export interface EpConnectionRuntimeMetricsSnapshot {
    * covered by the whole value the property is sent as once the connection has drained.
    */
   conflatedNotifications: number;
+  /**
+   * Events not sent on this connection because the peer's limits refuse their argument
+   * (docs/tensor-arguments.md, "Events and stream items"). The other subscribers received them.
+   */
+  refusedEvents: number;
   bytesPerSecond: number;
   packetsPerSecond: number;
   notificationsPerSecond: number;
@@ -67,7 +72,7 @@ export type EpConnectionRuntimeState = Omit<
   | "sentNotifications" | "receivedNotifications"
   | "sentPropertyModifications" | "receivedPropertyModifications"
   | "sentEvents" | "receivedEvents" | "sentErrors" | "receivedErrors"
-  | "conflatedNotifications"
+  | "conflatedNotifications" | "refusedEvents"
   | "bytesPerSecond" | "packetsPerSecond" | "notificationsPerSecond"
   | "propertyModificationsPerSecond" | "eventsPerSecond"
 >;
@@ -78,7 +83,7 @@ type Counters = {
   sentNotifications: number; receivedNotifications: number;
   sentPropertyModifications: number; receivedPropertyModifications: number;
   sentEvents: number; receivedEvents: number; sentErrors: number; receivedErrors: number;
-  conflatedNotifications: number;
+  conflatedNotifications: number; refusedEvents: number;
 };
 
 const emptyCounters = (): Counters => ({
@@ -87,7 +92,7 @@ const emptyCounters = (): Counters => ({
   sentNotifications: 0, receivedNotifications: 0,
   sentPropertyModifications: 0, receivedPropertyModifications: 0,
   sentEvents: 0, receivedEvents: 0, sentErrors: 0, receivedErrors: 0,
-  conflatedNotifications: 0,
+  conflatedNotifications: 0, refusedEvents: 0,
 });
 
 /** Internal counter store used only while connection monitoring is enabled. */
@@ -110,6 +115,7 @@ export class EpConnectionMetricsCollector {
     if (eventOccurred) this.counters.sentEvents++;
   }
   conflatedNotification(): void { this.counters.conflatedNotifications++; }
+  refusedEvent(): void { this.counters.refusedEvents++; }
   receivedPacket(method: "request" | "reply" | "notification", detail?: "property" | "event" | "error"): void {
     this.counters.receivedPackets++;
     if (method === "request") this.counters.receivedRequests++;

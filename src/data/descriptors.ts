@@ -39,6 +39,8 @@ export const t = {
   f64: new TruPrimitive(TruIdentifier.Float64),
   /** IEEE-754 binary16. Valid only as a tensor element: `t.tensor(t.f16, ...)`. */
   f16: new TruPrimitive(TruIdentifier.Float16),
+  /** bfloat16, the upper half of a binary32. Valid only as a tensor element: `t.tensor(t.bf16, ...)`. */
+  bf16: new TruPrimitive(TruIdentifier.BFloat16),
   decimal: new TruPrimitive(TruIdentifier.Decimal),
   string: new TruPrimitive(TruIdentifier.String),
   rawData: new TruPrimitive(TruIdentifier.RawData),

@@ -475,7 +475,7 @@ describe("every request is answered", () => {
 
   it("answers a request it does not know with NotSupported", async () => {
     const { client, stop } = await start();
-    const error = await failure(client.sendRequest(0x07 as EpPacketRequest, 1));
+    const error = await failure(client.sendRequest(0x16 as EpPacketRequest, 1));
     expect(error.type).toBe(ErrorType.Management);
     expect(error.code).toBe(ExceptionCode.NotSupported);
     await stop();

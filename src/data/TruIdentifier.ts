@@ -33,6 +33,8 @@ export enum TruIdentifier {
   Map = 0x17,
   /** IEEE-754 binary16. Valid only as the element type of a {@link TruIdentifier.Tensor}. */
   Float16 = 0x18,
+  /** bfloat16, the upper half of an IEEE-754 binary32. Valid only as the element type of a {@link TruIdentifier.Tensor}. */
+  BFloat16 = 0x19,
 
   LocalType8 = 0x40,
   RemoteType8 = 0x41,

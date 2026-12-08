@@ -6,9 +6,10 @@ import * as D from "./DataDeserializer.js";
 import { Decimal128 } from "./Decimal128.js";
 import { Uuid } from "./Uuid.js";
 import { merge } from "./DC.js";
-import { Tru, TruComposite, canUseTypeOfTarget, type RemoteTypeDefResolver } from "./Tru.js";
+import { Tru, TruComposite, TruTypeDef, canUseTypeOfTarget, type RemoteTypeDefResolver } from "./Tru.js";
 import { Tensor } from "./Tensor.js";
 import { TensorHead } from "./TensorHead.js";
+import { LeaseRef } from "./LeaseRef.js";
 import { castContained, isCastDeclaration } from "./TensorCast.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import {
@@ -61,12 +62,99 @@ import {
  *
  * Collections, maps, records and resources require the type registry and
  * connection context and are added in the Phase 2 continuation.
+ *
+ * A {@link LeaseRef} composes only inside {@link composeLeased}, as its head.
  */
 export function composeInternal(
   value: unknown,
   warehouse: unknown = null,
   connection: unknown = null,
 ): Tdu {
+  if (leaseScope !== null) return composeInLeaseScope(leaseScope, value, warehouse, connection);
+  if (value instanceof LeaseRef)
+    throw new Error("A leased tensor is composed only as an argument of a call or as the value of a Leased reply.");
+  return composeValue(value, warehouse, connection);
+}
+
+// ---- leased values (docs/tensor-arguments.md) ---------------------------------
+
+interface LeaseScope {
+  /** The lease ids of the heads written so far, in byte order. */
+  readonly ids: number[];
+  /** For every value being composed, outermost first: the heads written directly inside it. */
+  readonly frames: number[];
+}
+
+let leaseScope: LeaseScope | null = null;
+
+const MISPLACED_LEASE =
+  "A leased tensor is an argument, the value of a Leased reply, or a field or element of a record or tuple that is one; it cannot be inside anything else.";
+
+/**
+ * Composes the values `compose` composes through {@link composeInternal} where a leased value
+ * may be (docs/tensor-arguments.md, "Where a head is valid"): each such value may be a
+ * {@link LeaseRef}, or a record or tuple with `LeaseRef` fields or elements, and nothing deeper.
+ * A `LeaseRef` is written as its head, always in the complete typed form; a `TensorHead` that
+ * is no lease is refused. The ids come back in the order of the heads in the bytes.
+ *
+ * @internal
+ */
+export function composeLeased<T>(compose: () => T): { result: T; leases: number[] } {
+  const outer = leaseScope;
+  const scope: LeaseScope = { ids: [], frames: [] };
+  leaseScope = scope;
+  try {
+    return { result: compose(), leases: scope.ids };
+  } finally {
+    leaseScope = outer;
+  }
+}
+
+function composeInLeaseScope(scope: LeaseScope, value: unknown, warehouse: unknown, connection: unknown): Tdu {
+  const depth = scope.frames.length;
+  if (value instanceof LeaseRef) {
+    if (depth > 1) throw new Error(MISPLACED_LEASE);
+    // One level down: the value around it has to be a record or a tuple, checked when it ends.
+    if (depth === 1) scope.frames[0]++;
+    scope.ids.push(value.leaseId);
+    return S.tensorHeadComposer(value.head, connection);
+  }
+  if (value instanceof TensorHead)
+    throw new Error("A tensor head that no lease serves is neither an argument nor a returned value.");
+
+  scope.frames.push(0);
+  let heads = 0;
+  let tdu: Tdu;
+  try {
+    tdu = composeValue(value, warehouse, connection);
+  } finally {
+    heads = scope.frames.pop() ?? 0;
+  }
+  if (heads > 0 && !(depth === 0 && holdsMembers(tdu))) throw new Error(MISPLACED_LEASE);
+  return tdu;
+}
+
+/** A record or a tuple: what may hold a head one level down. */
+function holdsMembers(tdu: Tdu): boolean {
+  if (tdu.identifier !== TduIdentifier.Typed) return false;
+  const tru = tdu.metadata;
+  return (
+    tru instanceof TruTypeDef ||
+    (tru instanceof TruComposite && TUPLE_IDENTIFIERS.has(tru.identifier))
+  );
+}
+
+/** The tuple identifiers, tested one by one: TypedMap (0x51) lies between Tuple2 and Tuple3. */
+const TUPLE_IDENTIFIERS: ReadonlySet<TruIdentifier> = new Set([
+  TruIdentifier.Tuple2,
+  TruIdentifier.Tuple3,
+  TruIdentifier.Tuple4,
+  TruIdentifier.Tuple5,
+  TruIdentifier.Tuple6,
+  TruIdentifier.Tuple7,
+]);
+
+function composeValue(value: unknown, warehouse: unknown, connection: unknown): Tdu {
   if (value === null || value === undefined)
     return new Tdu(TduIdentifier.Null, null, 0);
 
@@ -173,24 +261,51 @@ function listComposer(
   warehouse: unknown,
   connection: unknown,
 ): Tdu {
+  const items: Tdu[] = [];
+  for (const el of value) {
+    ensureRemoteCollectionCount(connection, items.length + 1, 8);
+    items.push(composeInternal(el, warehouse, connection));
+  }
+
+  const content = joinItems(items, null);
+  return new Tdu(identifier, content, content.length);
+}
+
+/**
+ * The content of a container whose items are `items`, composed: an item whose type is the one
+ * the container declares (`declared`, `null` for a dynamic container) is written as
+ * `TypeOfTarget`, one whose type is that of the item before it as `TypeContinuation`, and any
+ * other in full. A tensor head is always written in full, and the item after it is not a
+ * continuation of it (docs/tensor-arguments.md, "Where a head is valid").
+ *
+ * @internal
+ */
+export function joinItems(items: readonly Tdu[], declared: Tru | null): Uint8Array {
   const parts: Uint8Array[] = [];
   let previous: Tdu | null = null;
-  let count = 0;
-
-  for (const el of value) {
-    ensureRemoteCollectionCount(connection, ++count, 8);
-    const tdu = composeInternal(el, warehouse, connection);
-    if (previous && tdu.matchType(previous)) {
+  for (const tdu of items) {
+    if (
+      declared !== null &&
+      !tdu.head &&
+      tdu.tduClass === TduClass.Typed &&
+      tdu.metadata &&
+      canUseTypeOfTarget(declared, tdu.metadata as Tru)
+    ) {
+      // Element's type matches the declared element type: strip its metadata.
+      // A tensor qualifies only when the declaration fixes every size
+      // (docs/tensor-type.md, "Inside other values"); `matchType` below
+      // compares tensor descriptors shape included.
+      const d = tdu.composed.subarray(tdu.contentOffset);
+      parts.push(new Tdu(TduIdentifier.TypeOfTarget, d, d.length).composed);
+    } else if (previous && !tdu.head && tdu.matchType(previous)) {
       const d = tdu.composed.subarray(tdu.contentOffset);
       parts.push(new Tdu(TduIdentifier.TypeContinuation, d, d.length).composed);
     } else {
       parts.push(tdu.composed);
     }
-    previous = tdu;
+    previous = tdu.head ? null : tdu;
   }
-
-  const content = merge(...parts);
-  return new Tdu(identifier, content, content.length);
+  return merge(...parts);
 }
 
 /** Compose a dynamic Map TDU as alternating key/value self-describing TDUs. */
@@ -256,8 +371,7 @@ function typedArrayComposer(
       composed = GroupUInt64Codec.encode(values as bigint[]);
       break;
     default: {
-      const parts: Uint8Array[] = [];
-      let previous: Tdu | null = null;
+      const items: Tdu[] = [];
       // The tensor casting rules (docs/tensor-type.md, "Casting") apply to an
       // element declared as a tensor or as a list: a list of numbers becomes
       // the rank-1 tensor, a rank-1 tensor becomes the list, and a tensor of
@@ -276,27 +390,9 @@ function typedArrayComposer(
         // signed/narrowed representation. This is especially important for
         // IndexedStructure keys (`TypedMap<u8, dynamic>`): .NET materializes
         // those keys as byte[], and cannot unbox a signed Int8 as a UInt8.
-        const tdu = composeTypedPrimitive(v, element, warehouse, connection);
-        if (
-          tdu.tduClass === TduClass.Typed &&
-          tdu.metadata &&
-          canUseTypeOfTarget(element, tdu.metadata as Tru)
-        ) {
-          // Element's type matches the declared element type: strip its metadata.
-          // A tensor qualifies only when the declaration fixes every size
-          // (docs/tensor-type.md, "Inside other values"); `matchType` below
-          // compares tensor descriptors shape included.
-          const d = tdu.composed.subarray(tdu.contentOffset);
-          parts.push(new Tdu(TduIdentifier.TypeOfTarget, d, d.length).composed);
-        } else if (previous && tdu.matchType(previous)) {
-          const d = tdu.composed.subarray(tdu.contentOffset);
-          parts.push(new Tdu(TduIdentifier.TypeContinuation, d, d.length).composed);
-        } else {
-          parts.push(tdu.composed);
-        }
-        previous = tdu;
+        items.push(composeTypedPrimitive(v, element, warehouse, connection));
       }
-      composed = merge(...parts);
+      composed = joinItems(items, element);
       break;
     }
   }
@@ -455,7 +551,9 @@ function tupleComposer(value: TypedTuple, warehouse: unknown, connection: unknow
       warehouse,
       connection,
     );
+    // A head is written in full, even where the declared element fixes every size.
     if (
+      !tdu.head &&
       tdu.tduClass === TduClass.Typed &&
       tdu.metadata &&
       canUseTypeOfTarget(target, tdu.metadata as Tru)

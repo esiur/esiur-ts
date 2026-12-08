@@ -47,6 +47,12 @@ export class Tdu {
   readonly contentOffset: number = 0;
   /** Type metadata for {@link TduClass.Typed} units. */
   readonly metadata: ComposableTru | null;
+  /**
+   * @internal True for a tensor head (docs/tensor-large.md, "Head"). A container writes a head
+   * in its complete typed form, never as `TypeOfTarget` or `TypeContinuation`, and the item
+   * after it in its own form too (docs/tensor-arguments.md, "Where a head is valid").
+   */
+  head = false;
 
   constructor(
     identifier: TduIdentifier,

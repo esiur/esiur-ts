@@ -26,7 +26,7 @@ import { ParsedTdu } from "../data/ParsedTdu.js";
 import { ParserLimitException, RemoteParserLimitException } from "../data/ParserGuard.js";
 import { TypeDefKind, type ITypeDef } from "../data/types/ITypeDef.js";
 import { StreamMode } from "../data/types/StreamMode.js";
-import { Tru, TruComposite, TruTypeDef, type RemoteTypeDefResolver } from "../data/Tru.js";
+import { Tru, TruComposite, TruTensor, TruTypeDef, type RemoteTypeDefResolver } from "../data/Tru.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
 import { getUint32, getUint64, merge, uint32ToBytes } from "../data/DC.js";
 import { Endian } from "../data/Endian.js";
@@ -70,7 +70,7 @@ import {
   ParserConfiguration,
   ResourceAttachmentConfiguration,
 } from "../resource/WarehouseConfiguration.js";
-import { TypeDef, type MemberTemplate, type FunctionTemplate } from "../resource/template.js";
+import { TypeDef, type ArgumentTemplate, type MemberTemplate, type FunctionTemplate } from "../resource/template.js";
 import type { IResource } from "../resource/IResource.js";
 import "../resource/resources.js";
 import {
@@ -82,9 +82,30 @@ import { LocalTypeDef } from "../resource/typedef.js";
 import { typeDefInfoFromTypeDef } from "../resource/typeDefInfoCompose.js";
 import { ResourceCursor } from "../resource/ResourceCursor.js";
 import { castArguments, castPropertyValue, castReturnValue } from "../resource/declaredValues.js";
-import { TensorDeclarationError, castToDeclared, isCastDeclaration } from "../data/TensorCast.js";
+import { TensorDeclarationError, castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
+import { TensorChunks } from "../data/TensorChunks.js";
+import {
+  CallValueError,
+  LeaseErrors,
+  callTargetCount,
+  chooseLeases,
+  composeCallRequest,
+  composeLeasedReply,
+  isLeasedAnswerable,
+  leaseParity,
+  readCallRequest,
+  readLeasedReply,
+  readRegionRequestTail,
+  regionRequestTail,
+  type CallRequestRead,
+  type LeaseParity,
+  type LeasedReplyRead,
+} from "../data/Leases.js";
+import { LeaseRef } from "../data/LeaseRef.js";
+import { ConnectionLeases, TensorLease, type LeaseAdmission, type LeaseHost, type LeaseOwnership } from "./EpConnectionLeases.js";
+import { leasePositions, replaceLeaseRefs, type LeaseSlot } from "./EpCallLeases.js";
 import { TensorRegion, readRegionOffset } from "../data/TensorRegion.js";
 import type { Instance, PropertyModificationInfo, PropertyState } from "../resource/Instance.js";
 import { SharedPropertyPacket, sharedModification } from "./SharedPropertyPacket.js";
@@ -108,6 +129,7 @@ import {
   type TypeDefSyncInfo,
 } from "./TypeDefSync.js";
 import { toIndexedMap } from "../data/IndexedStructureCodec.js";
+import { IndexedStructure } from "../data/IndexedStructure.js";
 import type { TypeDefInfo } from "../data/types/TypeDefInfo.js";
 import { computeTypeDefSignature, localTypeDefSignature } from "./typeDefSigning.js";
 import { adaptContract } from "./contractBinding.js";
@@ -195,9 +217,80 @@ export interface EpConnectionOptions {
   tensorChunkSize?: number;
   /** See {@link EpConnection.tensorFetchWindow}. Default 4. */
   tensorFetchWindow?: number;
+  /** See {@link EpConnection.inlineTensorLimit}. Default 0: unset. */
+  inlineTensorLimit?: number;
+  /** See {@link EpConnection.maximumArgumentLoad}. Default 256 MiB. */
+  maximumArgumentLoad?: number;
+  /** See {@link EpConnection.maximumResultLoad}. Default 256 MiB. */
+  maximumResultLoad?: number;
+  /** See {@link EpConnection.maximumLeasedBytes}. Default 256 MiB. */
+  maximumLeasedBytes?: number;
+  /** See {@link EpConnection.maximumLeases}. Default 1024. */
+  maximumLeases?: number;
+  /** See {@link EpConnection.leaseIdleTimeout}. Default 60 seconds. */
+  leaseIdleTimeout?: number;
+  /** See {@link EpConnection.maximumPendingLeaseReads}. Default 64. */
+  maximumPendingLeaseReads?: number;
+  /** See {@link EpConnection.leaseCopies}. Default false. */
+  leaseCopies?: boolean;
+  /** See {@link EpConnection.leaseReadWindow}. Default 4. */
+  leaseReadWindow?: number;
+  /** See {@link EpConnection.leaseStallTimeout}. Default 30 seconds. */
+  leaseStallTimeout?: number;
   /** See {@link EpConnection.reattachWithAges}. Default false. */
   reattachWithAges?: boolean;
 }
+
+/**
+ * How a call is sent and how its result is given (docs/tensor-arguments.md, "Caller").
+ */
+export interface EpCallOptions {
+  /**
+   * The handle API: a `Leased` result resolves at once with a {@link TensorLease} in place of
+   * each leased tensor, and nothing is read. Releasing the handles is the caller's job; the
+   * node's idle timeout, and the garbage collector here, are the safety nets.
+   */
+  leased?: boolean;
+  /** The declared return type the heads of a `Leased` result are checked against before any read. */
+  returnType?: Tru;
+  /** The name of the function, for the message of that check. */
+  functionName?: string;
+  /**
+   * @internal A relay: a handle of another connection is composed as a forwarding lease and
+   * not loaded, and the result's handles are kept unloaded (docs/tensor-arguments.md, "Relay").
+   */
+  forward?: boolean;
+  /** @internal The connection whose `maximumLeases` forwarding leases count against. */
+  countAgainst?: EpConnection;
+}
+
+/** A call this side sent and has no ending reply to (docs/tensor-arguments.md, "Caller"). */
+interface CallState {
+  readonly action: EpPacketRequest;
+  /** What the argument leases of the call belong to. */
+  readonly call: object;
+  readonly options: EpCallOptions;
+  /** Handles of this session the call returns to their owner; not released until it ends. */
+  pinned: TensorLease[];
+}
+
+/** What the node does at the end of a call it serves (docs/tensor-arguments.md, "Node"). */
+interface ServedCall {
+  /** A relay: handles are forwarded, and errors from upstream are passed on as they are. */
+  readonly relay: boolean;
+  /**
+   * The lease session the call arrived on (`ConnectionLeases.sessionToken`), `null` for a call
+   * with no lease: a call whose session ended is not answered, and its result is not leased.
+   */
+  readonly session: object | null;
+  /** Ends the argument handles and the admission of the call, after its ending reply. */
+  readonly end: () => void;
+}
+
+const NO_SERVED_CALL: ServedCall = { relay: false, session: null, end: () => undefined };
+
+/** Elements a tensor of this library holds at most (docs/tensor-arguments.md, "Caller", step 4). */
+const MAXIMUM_TENSOR_ELEMENTS = 0x7fff_ffff;
 
 /** .NET-compatible connection context accepted by `Warehouse.get` and `EpConnection.connect`. */
 export class EpConnectionContext implements EpConnectionOptions {
@@ -259,6 +352,8 @@ export class EpConnection extends NetworkConnection {
   onNotification?: NotificationHandler;
 
   private readonly requests = new Map<number, AsyncReply>();
+  /** The calls among {@link requests}, with their argument leases. */
+  private readonly calls = new Map<number, CallState>();
   private runtimeMetrics?: EpConnectionMetricsCollector;
   private callbackCounter = 0;
   private readonly packet = new EpPacket();
@@ -385,28 +480,78 @@ export class EpConnection extends NetworkConnection {
   reattachWithAges = false;
   /**
    * A tensor of more bytes than this is sent to the peer as a head, without its elements,
-   * whatever the peer allows (docs/tensor-large.md). 0, the default, leaves the decision to the
-   * limits the peer advertises. A server gives its own value to the connections it accepts.
+   * whatever the peer allows: a property value (docs/tensor-large.md), an argument or a return
+   * value, which is leased (docs/tensor-arguments.md, "Sender: head or inline"). 0, the
+   * default, leaves the decision to the limits the peer advertises. A server gives its own
+   * value to the connections it accepts; a client sets its own.
    */
   inlineTensorLimit = 0;
 
+  // ---- tensors above the limits as arguments and return values ----
+  // (docs/tensor-arguments.md, "Limits and memory bounds"; each is local to this side, and 0
+  // is no bound unless said otherwise)
+
+  /** Node: bytes of leased arguments loaded for the calls in progress on this connection. */
+  maximumArgumentLoad = 256 * 1024 * 1024;
+  /** Caller: bytes of the leased tensors of one result loaded by default. */
+  maximumResultLoad = 256 * 1024 * 1024;
+  /** Owner: bytes of the result leases held for this connection. */
+  maximumLeasedBytes = 256 * 1024 * 1024;
+  /** Owner: result and forwarding leases held for this connection. */
+  maximumLeases = 1024;
+  /**
+   * Owner: milliseconds after which a result or forwarding lease with no read and no call
+   * naming it ends, with `LeaseEnded` `Timeout`. 0: never.
+   */
+  leaseIdleTimeout = 60_000;
+  /** Owner: lease reads of this connection waiting behind the sender guard. */
+  maximumPendingLeaseReads = 64;
+  /**
+   * Owner: copy a tensor when it is leased. Without it (the default) a leased tensor is
+   * served by reference and must not change while it is leased.
+   */
+  leaseCopies = false;
+  /** Holder: lease reads outstanding on this connection, shared by every load and handle read. */
+  leaseReadWindow = 4;
+  /**
+   * Holder: milliseconds a lease read, or a call waiting for argument admission, may go
+   * without progress before it fails with `Timeout`. 0: no limit.
+   */
+  leaseStallTimeout = 30_000;
+
+  /**
+   * Told of an event this connection was not sent because the peer's limits refuse its
+   * argument (docs/tensor-arguments.md, "Events and stream items"). The other subscribers
+   * still receive it, and nothing is thrown into the code that raised it. The count is the
+   * `refusedEvents` metric.
+   */
+  onEventRefused?: (refused: { resourceId: number; eventIndex: number; reason: string }) => void;
+
+  /**
+   * @internal The leases this side owns and holds on this connection, for the session that is
+   * open (docs/tensor-arguments.md, "Implementation notes").
+   */
+  readonly leases: ConnectionLeases = new ConnectionLeases(this.createLeaseHost());
+
   /**
    * @internal The size of a chunk on this connection: the configured target, and never more
-   * than what either side accepts in one value or in half a packet.
+   * than what either side accepts in one value or in half a packet, nor, on an encrypted
+   * session, in half an encrypted record (`TensorChunks.chunkBytes`).
    */
   get chunkBytes(): number {
-    let bytes = Math.max(Math.trunc(this.tensorChunkSize), 1);
-    const bound = (limit: number, divisor: number): void => {
-      if (limit > 0 && Math.floor(limit / divisor) < bytes) bytes = Math.floor(limit / divisor);
-    };
-
     const local = this.warehouse?.configuration.parser ?? this.defaultParserConfiguration;
-    bound(local.maximumAllocationSize, 1);
-    bound(local.maximumPacketSize, 2);
-    bound(this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize), 1);
-    bound(this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize), 2);
-
-    return Math.max(bytes, 1);
+    return TensorChunks.chunkBytes({
+      chunkSize: this.tensorChunkSize,
+      localAllocation: local.maximumAllocationSize,
+      localPacket: local.maximumPacketSize,
+      remoteAllocation: this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize),
+      remotePacket: this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize),
+      encrypted: this.encryptionActive,
+      localEncryptedRecord:
+        this.warehouse?.configuration.encryption.maximumRecordSize ??
+        this.defaultEncryptionConfiguration.maximumRecordSize,
+      remoteEncryptedRecord: this.remoteLimit(EpAuthPacketHeader.MaximumEncryptedRecordSize),
+    });
   }
 
   /** Requests whose reply is handed over in the order of the notifications. */
@@ -699,6 +844,17 @@ export class EpConnection extends NetworkConnection {
     if (options.maximumTensorSize != null) this.maximumTensorSize = options.maximumTensorSize;
     if (options.tensorChunkSize != null) this.tensorChunkSize = options.tensorChunkSize;
     if (options.tensorFetchWindow != null) this.tensorFetchWindow = options.tensorFetchWindow;
+    if (options.inlineTensorLimit != null) this.inlineTensorLimit = options.inlineTensorLimit;
+    if (options.maximumArgumentLoad != null) this.maximumArgumentLoad = options.maximumArgumentLoad;
+    if (options.maximumResultLoad != null) this.maximumResultLoad = options.maximumResultLoad;
+    if (options.maximumLeasedBytes != null) this.maximumLeasedBytes = options.maximumLeasedBytes;
+    if (options.maximumLeases != null) this.maximumLeases = options.maximumLeases;
+    if (options.leaseIdleTimeout != null) this.leaseIdleTimeout = options.leaseIdleTimeout;
+    if (options.maximumPendingLeaseReads != null)
+      this.maximumPendingLeaseReads = options.maximumPendingLeaseReads;
+    if (options.leaseCopies != null) this.leaseCopies = options.leaseCopies;
+    if (options.leaseReadWindow != null) this.leaseReadWindow = options.leaseReadWindow;
+    if (options.leaseStallTimeout != null) this.leaseStallTimeout = options.leaseStallTimeout;
     if (options.reattachWithAges != null) this.reattachWithAges = options.reattachWithAges;
   }
 
@@ -1425,6 +1581,9 @@ export class EpConnection extends NetworkConnection {
 
   /** Send a request and return a reply that settles when the peer responds. */
   sendRequest(action: EpPacketRequest, ...args: unknown[]): AsyncReply {
+    // A call composes its tensors through the head-or-inline decision (docs/tensor-arguments.md).
+    if (args.length === 1 && args[0] instanceof CallPayload)
+      return this.sendCall(action, args[0], () => new AsyncReply());
     const reply = new AsyncReply();
     if (!this.isConnected) {
       reply.triggerError(
@@ -1437,7 +1596,7 @@ export class EpConnection extends NetworkConnection {
       return reply;
     }
 
-    const callbackId = ++this.callbackCounter;
+    const callbackId = this.nextCallbackId();
     this.requests.set(callbackId, reply);
     this.runtimeMetrics?.sentRequest();
     try {
@@ -1464,15 +1623,429 @@ export class EpConnection extends NetworkConnection {
     return reply;
   }
 
+  /**
+   * The callback id of the next request: the id as it travels, a `UInt32`, by which the
+   * pending request is kept (docs/tensor-arguments.md, "Implementation notes", TypeScript). It
+   * wraps after 2^32 requests and skips ids still pending.
+   */
+  private nextCallbackId(): number {
+    for (let tries = 0; tries < 0x1_0000_0000; tries++) {
+      this.callbackCounter = (this.callbackCounter + 1) >>> 0;
+      if (!this.requests.has(this.callbackCounter)) return this.callbackCounter;
+    }
+    throw new RangeError("Every callback id is pending.");
+  }
+
+  /**
+   * Sends a request whose value is already composed, keeps it pending, and gives its callback
+   * id with the reply.
+   *
+   * @throws when the connection is not available or the socket refuses the packet
+   */
+  private sendComposedRequest(action: EpPacketRequest, value: Uint8Array): { callbackId: number; reply: AsyncReply } {
+    if (!this.isConnected) throw new Error("Connection is not available while the transport reconnects.");
+    const reply = new AsyncReply();
+    const callbackId = this.nextCallbackId();
+    this.requests.set(callbackId, reply);
+    this.runtimeMetrics?.sentRequest();
+    try {
+      this.send(EpPacket.composeRequest(action, callbackId, value));
+    } catch (error) {
+      this.requests.delete(callbackId);
+      throw error;
+    }
+    return { callbackId, reply };
+  }
+
+  /** What the lease tables need of this connection (see {@link leases}). */
+  private createLeaseHost(): LeaseHost {
+    return {
+      connection: this,
+      // The side that opened the connection allocates even ids, the side that accepted it odd.
+      parity: () => leaseParity(this.direction !== "responder"),
+      isOpen: () => this.isConnected,
+      unsentBytes: () => this.outstandingStateBytes,
+      guardBound: () => this.stateHighMark,
+      drainPollMs: () => EpConnection.StaleFlushPollMs,
+      ownReadBound: () => {
+        const parser = this.warehouse?.configuration.parser ?? this.defaultParserConfiguration;
+        let bound = 0;
+        const take = (limit: number, divisor: number): void => {
+          if (limit > 0 && (bound === 0 || Math.floor(limit / divisor) < bound)) bound = Math.floor(limit / divisor);
+        };
+        take(parser.maximumAllocationSize, 1);
+        take(parser.maximumPacketSize, 2);
+        if (this.encryptionActive)
+          take(
+            this.warehouse?.configuration.encryption.maximumRecordSize ??
+              this.defaultEncryptionConfiguration.maximumRecordSize,
+            2,
+          );
+        return bound;
+      },
+      remoteAllocation: () => this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize),
+      sendRequest: (action, value) => this.sendComposedRequest(action, value),
+      forgetRequest: (callbackId) => {
+        this.requests.delete(callbackId);
+        this.orderedRequests.delete(callbackId);
+        this.chunkDecodeQueues.delete(callbackId);
+      },
+      sendNotification: (action, value) => {
+        this.runtimeMetrics?.sentNotification(false, false);
+        this.send(EpPacket.composeNotification(action, value));
+      },
+      warehouseConfiguration: () => this.warehouse?.configuration,
+    };
+  }
+
   /** Invoke function `index` on the resource with `instanceId`, resolving its result. */
   invoke(instanceId: number, index: number, ...args: unknown[]): AsyncReply {
-    // The member index is a byte (UInt8) on the wire — C# casts it as `(byte)`.
-    return this.sendRequest(EpPacketRequest.InvokeFunction, instanceId, u16(index), args);
+    // The member index is unsigned in the fewest bytes on the wire, as the resource id is.
+    return this.sendRequest(EpPacketRequest.InvokeFunction, new CallPayload([u32(instanceId), u16(index)], args));
+  }
+
+  /**
+   * As {@link invoke}, with the handle API (docs/tensor-arguments.md, "Caller", step 5): a
+   * leased result resolves at once with a {@link TensorLease} in place of each leased tensor,
+   * and nothing is read. The caller releases the handles.
+   */
+  invokeLeased(instanceId: number, index: number, ...args: unknown[]): AsyncReply {
+    return this.invokeWith(instanceId, index, args, { leased: true });
+  }
+
+  /**
+   * Invoke function `index` with the arguments in either form (an array, or a `Map` of
+   * argument index to value) and the options of the call.
+   */
+  invokeWith(instanceId: number, index: number, args: unknown, options: EpCallOptions): AsyncReply {
+    return this.sendRequest(
+      EpPacketRequest.InvokeFunction,
+      new CallPayload([u32(instanceId), u16(index)], args, options),
+    );
   }
 
   /** Invoke a `static` exported function `index` on TypeDef `typeId` — no resource instance involved. */
   staticCall(typeId: bigint, index: number, ...args: unknown[]): AsyncReply {
-    return this.sendRequest(EpPacketRequest.StaticCall, u64(typeId), u16(index), args);
+    return this.sendRequest(EpPacketRequest.StaticCall, new CallPayload([u64(typeId), u16(index)], args));
+  }
+
+  /** As {@link staticCall}, with the handle API of {@link invokeLeased}. */
+  staticCallLeased(typeId: bigint, index: number, ...args: unknown[]): AsyncReply {
+    return this.sendRequest(
+      EpPacketRequest.StaticCall,
+      new CallPayload([u64(typeId), u16(index)], args, { leased: true }),
+    );
+  }
+
+  /** The low bit of the lease ids the peer allocates. */
+  private get peerLeaseParity(): LeaseParity {
+    return leaseParity(this.direction === "responder");
+  }
+
+  /** The low bit of the lease ids this side allocates. */
+  private get ownLeaseParity(): LeaseParity {
+    return leaseParity(this.direction !== "responder");
+  }
+
+  /** The fields of a record as it is composed, for finding the tensors among them. */
+  private readonly recordFields = (record: object): readonly string[] | null => {
+    if (!this.warehouse) return null;
+    try {
+      const typeDef = this.warehouse.getLocalTypeDefByType(record.constructor) as LocalTypeDef;
+      return typeDef.template.properties.map((property) => property.name);
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Sends a call (docs/tensor-arguments.md, "Caller"). Its tensors in positions 5 and 6 are
+   * leased or inline by the sender's rule; a handle of another connection is loaded first and a
+   * handle of this session is returned to its owner. The leases are registered before the
+   * request is queued and end with the call, after its ending reply's returns to owner are
+   * resolved. A caller that gives up (the reply fails here, by a timeout or a cancel, before
+   * the node answers) ends them and sends `LeaseEnded`.
+   */
+  private sendCall<R extends AsyncReply>(
+    action: EpPacketRequest,
+    payload: CallPayload,
+    makeReply: (callbackId: number) => R,
+  ): R {
+    if (!this.isConnected) {
+      const reply = makeReply(0);
+      reply.triggerError(
+        new AsyncException(
+          ErrorType.Management,
+          ExceptionCode.HostNotReachable,
+          "Connection is not available while the transport reconnects.",
+        ),
+      );
+      return reply;
+    }
+
+    const callbackId = this.nextCallbackId();
+    const reply = makeReply(callbackId);
+    const state: CallState = { action, call: {}, options: payload.options, pinned: [] };
+    this.requests.set(callbackId, reply);
+    this.calls.set(callbackId, state);
+    // A reply that fails here while the request is still pending is the caller giving up.
+    reply.error(() => {
+      if (this.requests.get(callbackId) === reply) this.giveUpCall(callbackId);
+    });
+
+    let args: unknown[] | Map<number, unknown>;
+    try {
+      args = callArguments(payload.args);
+    } catch (error) {
+      this.requests.delete(callbackId);
+      this.calls.delete(callbackId);
+      reply.triggerError(AsyncException.from(error));
+      return reply;
+    }
+    const keys = args instanceof Map ? [...args.keys()] : null;
+    const values = args instanceof Map ? [...args.values()] : args;
+    // The handles of this session among them are pinned now, not when the call is composed: a
+    // release while other handles load waits for the call's end, as it would without them
+    // (docs/tensor-arguments.md, "Caller", step 5).
+    state.pinned = values.flatMap((value) =>
+      leasePositions(value, this.recordFields).slots.flatMap(({ value: slot }) =>
+        slot instanceof TensorLease && this.leases.isSessionHandle(slot) ? [slot] : [],
+      ),
+    );
+    this.leases.pinHandles(state.pinned);
+    this.loadForeignHandles(
+      values,
+      payload.options.forward === true,
+      (loaded) => {
+        if (this.requests.get(callbackId) !== reply) return; // given up, or closed, while loading
+        this.composeCall(callbackId, reply, state, payload.target, keys, loaded);
+      },
+      (error) => {
+        if (this.requests.get(callbackId) !== reply) return;
+        this.requests.delete(callbackId);
+        this.calls.delete(callbackId);
+        this.endCallState(state);
+        reply.triggerError(error);
+      },
+    );
+    return reply;
+  }
+
+  private composeCall(
+    callbackId: number,
+    reply: AsyncReply,
+    state: CallState,
+    target: unknown[],
+    keys: number[] | null,
+    values: unknown[],
+  ): void {
+    // The call's argument leases end, and its pins with them, on every path that fails it.
+    const fail = (error: AsyncException): void => {
+      this.requests.delete(callbackId);
+      this.calls.delete(callbackId);
+      this.endCallState(state);
+      reply.triggerError(error);
+    };
+
+    let value: Uint8Array;
+    try {
+      const prepared = this.prepareLeases(values, { call: state.call }, state.options.forward === true, state.options.countAgainst);
+      // What is returned to its owner stays pinned until the call ends; the rest was pinned
+      // only while the call waited for its loads.
+      const early = state.pinned;
+      state.pinned = prepared.returned;
+      this.leases.pinHandles(state.pinned);
+      this.leases.unpinHandles(early);
+      const args = keys ? new Map(keys.map((key, i) => [key, prepared.values[i]])) : prepared.values;
+      value = composeCallRequest(target, args, {
+        warehouse: this.warehouse,
+        connection: this,
+        senderParity: this.ownLeaseParity,
+      }).value;
+    } catch (error) {
+      fail(
+        error instanceof AsyncException
+          ? error
+          : error instanceof RemoteParserLimitException
+            ? new AsyncException(ErrorType.Management, ExceptionCode.ParserLimitExceeded, error.message)
+            : new AsyncException(
+                ErrorType.Management,
+                ExceptionCode.HostNotReachable,
+                error instanceof Error ? error.message : "Connection closed.",
+              ),
+      );
+      return;
+    }
+
+    this.runtimeMetrics?.sentRequest();
+    try {
+      this.send(EpPacket.composeRequest(state.action, callbackId, value));
+    } catch (error) {
+      // A browser WebSocket can become CLOSING between the isConnected check and the send.
+      fail(
+        new AsyncException(
+          ErrorType.Management,
+          ExceptionCode.HostNotReachable,
+          error instanceof Error ? error.message : "Connection closed.",
+        ),
+      );
+    }
+  }
+
+  /**
+   * The caller gives up a call (docs/tensor-arguments.md, "Caller", step 3): it is forgotten,
+   * so a late reply is one to an unknown id, and its argument leases end with `LeaseEnded`, so
+   * a node still loading them stops and never runs the function.
+   */
+  private giveUpCall(callbackId: number): void {
+    const state = this.calls.get(callbackId);
+    this.requests.delete(callbackId);
+    this.calls.delete(callbackId);
+    this.chunkDecodeQueues.delete(callbackId);
+    if (!state) return;
+    this.leases.endCallLeases(state.call, { giveUp: true });
+    this.leases.unpinHandles(state.pinned);
+  }
+
+  /** The call ended with a reply or a failure: its argument leases end, with no packet. */
+  private endCall(callbackId: number): void {
+    const state = this.calls.get(callbackId);
+    if (!state) return;
+    this.calls.delete(callbackId);
+    this.endCallState(state);
+  }
+
+  private endCallState(state: CallState): void {
+    this.leases.endCallLeases(state.call);
+    this.leases.unpinHandles(state.pinned);
+    state.pinned = [];
+  }
+
+  /**
+   * Loads the handles of other connections in positions 5 to 8 of a message, before it is
+   * composed (docs/tensor-arguments.md, "Sender: head or inline", rule 4): each is then a
+   * tensor like any other. A load that fails fails the message with `TransferFailed`, and
+   * nothing is sent. A relay forwards them instead (`forward`). `then` runs at once when there
+   * is nothing to load.
+   */
+  private loadForeignHandles(
+    values: readonly unknown[],
+    forward: boolean,
+    then: (values: unknown[]) => void,
+    fail: (error: AsyncException) => void,
+  ): void {
+    const positions = values.map((value) => leasePositions(value, this.recordFields));
+    const loads: LeaseSlot[] = [];
+    for (const { slots } of positions)
+      for (const slot of slots) {
+        const handle = slot.value;
+        if (!(handle instanceof TensorLease) || forward || this.leases.isSessionHandle(handle)) continue;
+        if (handle.isDead) {
+          fail(leaseTransferFailed(`Lease ${handle.leaseId} belongs to a session that has closed.`));
+          return;
+        }
+        loads.push(slot);
+      }
+    if (loads.length === 0) {
+      then([...values]);
+      return;
+    }
+
+    let remaining = loads.length;
+    let failed = false;
+    for (const slot of loads) {
+      const handle = slot.value as TensorLease;
+      handle.load().then(
+        (tensor) => {
+          if (failed) return;
+          slot.replacement = tensor;
+          if (--remaining === 0) then(positions.map((position) => position.rebuild()));
+        },
+        (error: AsyncException) => {
+          if (failed) return;
+          failed = true;
+          fail(leaseTransferFailed(`Lease ${handle.leaseId} could not be loaded: ${error.message}`));
+        },
+      );
+    }
+  }
+
+  /**
+   * Decides, for the values of a message in positions 5 to 8, which tensors are leased
+   * (docs/tensor-arguments.md, "Sender: head or inline"): a handle of this session is returned
+   * to its owner; a relay's handle of another connection becomes a forwarding lease; a tensor
+   * is leased by the rule of `chooseLeases`. The leases are registered here, before the message
+   * is queued.
+   *
+   * @throws AsyncException `TransferFailed` for a handle that cannot be composed
+   * @throws RemoteParserLimitException when the leases would pass this side's bounds
+   */
+  private prepareLeases(
+    values: readonly unknown[],
+    ownership: LeaseOwnership,
+    forward: boolean,
+    countAgainst?: EpConnection,
+  ): { values: unknown[]; registered: number[]; returned: TensorLease[] } {
+    const positions = values.map((value) => leasePositions(value, this.recordFields));
+    const tensors: Array<{ slot: LeaseSlot; tensor: Tensor }> = [];
+    const forwarded: LeaseSlot[] = [];
+    const returned: TensorLease[] = [];
+
+    for (const { slots } of positions)
+      for (const slot of slots) {
+        const value = slot.value;
+        if (value instanceof Tensor) {
+          tensors.push({ slot, tensor: value });
+          continue;
+        }
+        if (value.isDead)
+          throw leaseTransferFailed(`Lease ${value.leaseId} belongs to a session that has closed.`);
+        if (this.leases.isSessionHandle(value) && !value.isReleased && !value.isEnded) {
+          // A return to owner: the owner's own id, and no element moves.
+          slot.replacement = new LeaseRef(value.leaseId, value.head);
+          returned.push(value);
+          continue;
+        }
+        if (forward && !this.leases.isSessionHandle(value)) {
+          forwarded.push(slot);
+          continue;
+        }
+        // A handle released or ended here, or one of another connection: its loaded copy.
+        const copy = value.isLoaded ? value.load().result : undefined;
+        if (!(copy instanceof Tensor))
+          throw leaseTransferFailed(
+            `Lease ${value.leaseId} is ${value.isReleased ? "released" : "ended"} and was not loaded; it cannot be sent.`,
+          );
+        tensors.push({ slot, tensor: copy });
+      }
+
+    const leased = chooseLeases(
+      tensors.map(({ tensor }) => tensor.data.byteLength),
+      {
+        maximumAllocationSize: this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize),
+        maximumPacketSize: this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize),
+        inlineTensorLimit: this.inlineTensorLimit,
+      },
+    );
+    const sources: Array<Tensor | TensorLease> = [];
+    const targets: LeaseSlot[] = [];
+    tensors.forEach(({ slot, tensor }, i) => {
+      if (leased[i]) {
+        sources.push(tensor);
+        targets.push(slot);
+      } else slot.replacement = tensor;
+    });
+    for (const slot of forwarded) {
+      sources.push(slot.value);
+      targets.push(slot);
+    }
+
+    const ids = sources.length > 0 ? this.leases.registerOwnedLeases(sources, ownership, { countAgainst }) : [];
+    targets.forEach((slot, i) => {
+      const source = sources[i];
+      slot.replacement = new LeaseRef(ids[i], source instanceof Tensor ? TensorHead.of(source) : source.head);
+    });
+    return { values: positions.map((position) => position.rebuild()), registered: ids, returned };
   }
 
   /**
@@ -1485,14 +2058,18 @@ export class EpConnection extends NetworkConnection {
     action: EpPacketRequest,
     ...args: unknown[]
   ): AsyncStreamReply<T> {
-    const callbackId = ++this.callbackCounter;
-    const reply = new AsyncStreamReply<T>(
-      streamMode,
-      () => this.sendRequest(EpPacketRequest.PullStream, callbackId),
-      () => this.sendRequest(EpPacketRequest.TerminateExecution, callbackId),
-      () => this.sendRequest(EpPacketRequest.HaltExecution, callbackId),
-      () => this.sendRequest(EpPacketRequest.ResumeExecution, callbackId),
-    );
+    const streamReply = (callbackId: number): AsyncStreamReply<T> =>
+      new AsyncStreamReply<T>(
+        streamMode,
+        () => this.sendRequest(EpPacketRequest.PullStream, callbackId),
+        () => this.sendRequest(EpPacketRequest.TerminateExecution, callbackId),
+        () => this.sendRequest(EpPacketRequest.HaltExecution, callbackId),
+        () => this.sendRequest(EpPacketRequest.ResumeExecution, callbackId),
+      );
+    if (args.length === 1 && args[0] instanceof CallPayload) return this.sendCall(action, args[0], streamReply);
+
+    const callbackId = this.nextCallbackId();
+    const reply = streamReply(callbackId);
     this.requests.set(callbackId, reply);
     this.runtimeMetrics?.sentRequest();
     try {
@@ -1517,15 +2094,20 @@ export class EpConnection extends NetworkConnection {
     return this.sendStreamRequest<T>(
       streamMode,
       EpPacketRequest.InvokeFunction,
-      instanceId,
-      u16(index),
-      args,
+      new CallPayload([u32(instanceId), u16(index)], args),
     );
   }
 
-  /** Invoke function `index` with an already-shaped argument payload. */
+  /**
+   * Invoke function `index` with an already-shaped argument payload: an array of the arguments
+   * in order, or a `Map` of argument index to value (sent as `TypedMap<UInt8, Dynamic>`); a
+   * `TypedMap<UInt8, Dynamic>` or an `IndexedStructure` is taken as that indexed form.
+   */
   invokeWithArguments(instanceId: number, index: number, args: unknown): AsyncReply {
-    return this.sendRequest(EpPacketRequest.InvokeFunction, instanceId, u16(index), args ?? []);
+    return this.sendRequest(
+      EpPacketRequest.InvokeFunction,
+      new CallPayload([u32(instanceId), u16(index)], shapedArguments(args)),
+    );
   }
 
   /** Set property `index` on the resource with `instanceId`. */
@@ -1573,8 +2155,7 @@ export class EpConnection extends NetworkConnection {
       EpPacketRequest.GetPropertyRegion,
       u32(instanceId),
       u16(index),
-      typedList(t.u32, [...offset]),
-      typedList(t.u32, [...size]),
+      ...regionRequestTail(offset, size),
     );
     // A request that was sent has the newest callback id.
     if (this.callbackCounter !== before && this.requests.get(this.callbackCounter) === request)
@@ -2645,8 +3226,11 @@ export class EpConnection extends NetworkConnection {
     return reply;
   }
 
-  /** Send a reply to a peer request. */
-  sendReply(action: EpPacketReply, callbackId: number, ...args: unknown[]): void {
+  /**
+   * Send a reply to a peer request. A value that cannot be composed for the peer is answered
+   * with an execution error instead, and the result is false.
+   */
+  sendReply(action: EpPacketReply, callbackId: number, ...args: unknown[]): boolean {
     const isErrorReply =
       action === EpPacketReply.PermissionError ||
       action === EpPacketReply.ExecutionError ||
@@ -2669,19 +3253,22 @@ export class EpConnection extends NetworkConnection {
           : ExceptionCode.RuntimeException,
         error instanceof Error ? error.message : String(error),
       );
-      return;
+      return false;
     }
     this.send(packet);
+    return true;
   }
 
   /** Send a notification (no reply expected). */
   sendNotification(action: EpPacketNotification, ...args: unknown[]): void {
+    // Counted once sent: a notification the peer's limits refuse is not, and an event is
+    // counted as refused instead (docs/tensor-arguments.md, "Events and stream items").
+    this.send(EpPacket.composeNotification(action, this.composeArgs(args)));
     this.runtimeMetrics?.sentNotification(
       action === EpPacketNotification.PropertyModified ||
         action === EpPacketNotification.PropertyRegionModified,
       action === EpPacketNotification.EventOccurred,
     );
-    this.send(EpPacket.composeNotification(action, this.composeArgs(args)));
   }
 
   /** Send an error/warning reply. */
@@ -2699,6 +3286,9 @@ export class EpConnection extends NetworkConnection {
 
   /** Encode request/reply arguments: one value as-is, multiple as a list, none → no TDU. */
   private composeArgs(args: unknown[]): Uint8Array | undefined {
+    // A call is composed by sendCall, which decides its leases; nothing else composes one.
+    if (args.some((arg) => arg instanceof CallPayload))
+      throw new TypeError("A call request is composed with its leases when it is sent; it is not a value.");
     if (args.length === 0) return undefined;
     if (args.length === 1) return compose(args[0], this.warehouse, this);
     return compose(args, this.warehouse, this);
@@ -2827,38 +3417,19 @@ export class EpConnection extends NetworkConnection {
    * @param alreadyInline bytes of tensor elements the reply holds besides these values
    */
   private applyHeads(values: Array<{ value: unknown }>, alreadyInline = 0): void {
-    const allocation = this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize);
-    const packet = this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize);
-    const inlineLimit = this.inlineTensorLimit;
-
-    const inline: Array<{ index: number; bytes: number }> = [];
-    let total = alreadyInline;
-
-    for (let i = 0; i < values.length; i++) {
-      const value = values[i].value;
-      const bytes = value instanceof Tensor ? value.data.byteLength : 0;
-      if (bytes === 0) continue;
-
-      if ((allocation > 0 && bytes > allocation) || (inlineLimit > 0 && bytes > inlineLimit)) {
-        values[i].value = TensorHead.of(value as Tensor);
-        continue;
-      }
-
-      inline.push({ index: i, bytes });
-      total += bytes;
-    }
-
-    const half = Math.floor(packet / 2);
-    if (inline.length === 0 || packet <= 0 || total <= half) return;
-
-    // Largest first; among equals the earlier property, as a stable sort leaves them.
-    inline.sort((a, b) => b.bytes - a.bytes);
-
-    for (const { index, bytes } of inline) {
-      values[index].value = TensorHead.of(values[index].value as Tensor);
-      total -= bytes;
-      if (total <= half) break;
-    }
+    // The rule a call or a result leases by (docs/tensor-arguments.md, "Sender: head or inline").
+    const heads = chooseLeases(
+      values.map(({ value }) => (value instanceof Tensor ? value.data.byteLength : 0)),
+      {
+        maximumAllocationSize: this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize),
+        maximumPacketSize: this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize),
+        inlineTensorLimit: this.inlineTensorLimit,
+        alreadyInline,
+      },
+    );
+    heads.forEach((head, i) => {
+      if (head) values[i].value = TensorHead.of(values[i].value as Tensor);
+    });
   }
 
   /**
@@ -3084,6 +3655,12 @@ export class EpConnection extends NetworkConnection {
             ? "property"
             : packet.notification === EpPacketNotification.EventOccurred ? "event" : undefined,
         );
+        // Handled at the connection level, outside the queue that orders the notifications of
+        // resources (docs/tensor-arguments.md, "Notification: LeaseEnded").
+        if (packet.notification === EpPacketNotification.LeaseEnded) {
+          void this.leases.receiveLeaseEnded(packet.tdu);
+          break;
+        }
         this.enqueueNotification(packet.notification, packet.tdu);
         break;
       case EpPacketMethod.Extension:
@@ -3096,6 +3673,12 @@ export class EpConnection extends NetworkConnection {
     // Answered with or without a warehouse: it concerns the connection and no resource.
     if (action === EpPacketRequest.KeepAlive) {
       this.epRequestKeepAlive(callbackId, tdu);
+      return;
+    }
+    // A lease read is the connection's too, so a pure client serves the leases of its calls; no
+    // manager sees it (docs/tensor-arguments.md, "Request: GetLeaseRegion").
+    if (action === EpPacketRequest.GetLeaseRegion) {
+      void this.leases.serveRead(callbackId, tdu);
       return;
     }
     if (this.warehouse) {
@@ -4182,15 +4765,22 @@ export class EpConnection extends NetworkConnection {
       recordedAt: Date;
     }): void => {
       if (info.event.subscribable && !this.eventSubscriptions.get(instanceId)?.has(info.event.index)) return;
-      this.sendNotification(
-        EpPacketNotification.EventOccurred,
-        instanceId,
-        info.cursor.generation.data,
-        u64(info.cursor.revision),
-        info.recordedAt,
-        u16(info.event.index),
-        declaredWireValue(info.event.argType, info.value),
-      );
+      try {
+        this.sendNotification(
+          EpPacketNotification.EventOccurred,
+          instanceId,
+          info.cursor.generation.data,
+          u64(info.cursor.revision),
+          info.recordedAt,
+          u16(info.event.index),
+          declaredWireValue(info.event.argType, info.value),
+        );
+      } catch (error) {
+        // An argument the peer's limits refuse is not sent on this connection; the other
+        // subscribers still receive it, and nothing is thrown into the code that raised it
+        // (docs/tensor-arguments.md, "Events and stream items").
+        this.refuseEvent(instanceId, info.event.index, error);
+      }
     };
     instance.propertyModified.add(onProp);
     instance.eventOccurred.add(onEvent);
@@ -4199,6 +4789,20 @@ export class EpConnection extends NetworkConnection {
       instance.eventOccurred.remove(onEvent);
       this.takeStaleProperties(instanceId);
     });
+  }
+
+  /** An event this connection was not sent: counted, and told to {@link onEventRefused}. */
+  private refuseEvent(resourceId: number, eventIndex: number, error: unknown): void {
+    this.runtimeMetrics?.refusedEvent();
+    try {
+      this.onEventRefused?.({
+        resourceId,
+        eventIndex,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    } catch {
+      /* a listener of this connection does not reach the emitter either */
+    }
   }
 
   /** Forget the event subscriptions of an attachment that is being replaced. */
@@ -4526,12 +5130,14 @@ export class EpConnection extends NetworkConnection {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
       return;
     }
+    // The session the call arrived on: its ids mean nothing in the next one.
+    const session = this.leases.sessionToken;
 
-    const parsed = await this.decodeRequestArguments(callbackId, tdu);
-    if (!parsed) return;
+    const read = await this.readCall(callbackId, tdu, EpPacketRequest.InvokeFunction);
+    if (!read) return;
 
-    const resourceId = Number(parsed[0]);
-    const index = memberIndexFromWire(parsed[1]);
+    const resourceId = Number(read.target[0]);
+    const index = memberIndexFromWire(read.target[1]);
 
     const resource = this.warehouse.getById(resourceId);
     if (!resource?.instance) {
@@ -4558,12 +5164,18 @@ export class EpConnection extends NetworkConnection {
     )
       return;
 
+    // A relay keeps leased arguments as handles and forwards them (docs/tensor-arguments.md, "Relay").
+    const relay = resource instanceof EpResource;
+    const bound = await this.bindCall(callbackId, ft, read, relay, session);
+    if (!bound) return;
+
     // A tensor that the declared argument does not accept is answered with an execution error
     // naming the argument (docs/tensor-type.md, "Shape validation").
     let args: unknown[];
     try {
-      args = castArguments(ft, toIndexedArguments(parsed[2], ft.args.length), true) as unknown[];
+      args = castArguments(ft, bound.args, true) as unknown[];
     } catch (e) {
+      bound.call.end();
       this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
       return;
     }
@@ -4575,44 +5187,390 @@ export class EpConnection extends NetworkConnection {
       // the upstream connection it's a proxy for.
       result =
         resource instanceof EpResource
-          ? resource.invoke(index, args)
+          ? resource.invoke(index, args, { leased: true, forward: true, countAgainst: this })
           : (resource as unknown as Record<string, (...a: unknown[]) => unknown>)[ft.name](
               ...args,
             );
     } catch (e) {
+      bound.call.end();
       this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
       return;
     }
 
-    this.replyWithFunctionResult(callbackId, ft, result);
+    this.replyWithFunctionResult(callbackId, ft, result, bound.call);
   }
 
-  /** Shared invoke-result reply tail for {@link epRequestInvokeFunction} and {@link epRequestStaticCall}. */
-  private replyWithFunctionResult(callbackId: number, ft: FunctionTemplate, result: unknown): void {
-    if (ft.streamMode !== StreamMode.None) {
-      this.beginStreamedReply(callbackId, ft, result);
-      return;
-    }
-    if (isThenable(result)) {
-      result.then(
-        (r) => this.sendFunctionResult(EpPacketReply.Completed, callbackId, ft, r),
-        (e) =>
-          this.sendError(
-            ErrorType.Exception,
-            callbackId,
-            ExceptionCode.RuntimeException,
-            executionErrorMessage(e),
-          ),
-      );
-    } else {
-      this.sendFunctionResult(EpPacketReply.Completed, callbackId, ft, result);
+  /**
+   * Reads a call request (docs/tensor-arguments.md, "Call requests"): the target, the
+   * arguments in either form, with a `LeaseRef` where a head is, and `Leases`. A value that
+   * breaks a rule, or cannot be decoded, is answered `ParseError`; an inline value above this
+   * side's limits `ParserLimitExceeded`.
+   */
+  private async readCall(
+    callbackId: number,
+    tdu: PlainTdu,
+    action: EpPacketRequest,
+  ): Promise<CallRequestRead | null> {
+    try {
+      return await readCallRequest(tdu.data, tdu.tduOffset, callTargetCount(action), {
+        senderParity: this.peerLeaseParity,
+        warehouse: this.warehouse,
+        resolver: this.valueResolver,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (error instanceof ParserLimitException)
+        this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParserLimitExceeded, message);
+      else this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError, message);
+      return null;
     }
   }
 
   /**
-   * Answers a call with its result (or one item of a streamed result), or with an execution
-   * error when the result is a tensor that the declared return type does not accept
-   * (docs/tensor-type.md, "Shape validation"). Returns false when it sent the error.
+   * Binds the arguments of a call this node serves, once its managers passed
+   * (docs/tensor-arguments.md, "Node", steps 2 to 6): returns to owner are resolved; every head
+   * is checked against its declaration, the parameter's declared maximum and what a tensor here
+   * holds, before any read; the heads to load are admitted against `maximumArgumentLoad` and
+   * loaded. A parameter declared as a lease, and every argument at a relay, gets the handle;
+   * every other one the loaded tensor. A failure is answered here, and the function is not
+   * called.
+   *
+   * Nothing is resolved, held or answered once `session`, the one the call arrived on, has
+   * ended: its ids may name other leases in the next session, and its callback id is not one
+   * of that session's (docs/tensor-arguments.md, "Failure, timeout and connection loss").
+   */
+  private async bindCall(
+    callbackId: number,
+    ft: FunctionTemplate,
+    read: CallRequestRead,
+    relay: boolean,
+    session: object,
+  ): Promise<{ args: unknown[]; call: ServedCall } | null> {
+    const params = ft.args;
+    const answer = (type: ErrorType, code: number, message: string): null => {
+      // A call whose connection closed while it loaded is not answered.
+      if (this.leases.isSession(session)) {
+        try {
+          this.sendError(type, callbackId, code, message);
+        } catch {
+          /* the connection is gone, and the request with it */
+        }
+      }
+      return null;
+    };
+
+    // A call whose session ended while its managers ran is dropped, unanswered.
+    if (!this.leases.isSession(session)) return null;
+
+    // Returns to owner: this side's own leases, used as they are; they are not idle while the call runs.
+    const bound = new Map<LeaseRef, unknown>();
+    const returned: number[] = [];
+    for (const ref of read.leases) {
+      if (!ref.returned) continue;
+      const source = this.leases.resolveReturned(ref.leaseId);
+      if (source === null)
+        return answer(ErrorType.Management, ExceptionCode.TransferFailed, LeaseErrors.leaseNotFound(ref.leaseId));
+      bound.set(ref, source);
+      returned.push(ref.leaseId);
+    }
+    const releaseNamed = this.leases.nameInCall(returned);
+
+    // Every head, before any read.
+    const asHandle = (ref: LeaseRef): boolean =>
+      relay || (ref.position.member === null && params[ref.position.argument ?? -1]?.lease === true);
+    // A forwarding lease of this side returned to it, where a tensor is wanted, is loaded through
+    // the connection it forwards: a load like any other, checked and admitted with them.
+    const forwardedLoads: Array<{ ref: LeaseRef; source: TensorLease }> = [];
+    for (const ref of read.leases) {
+      const source = bound.get(ref);
+      if (ref.returned && source instanceof TensorLease && !asHandle(ref)) forwardedLoads.push({ ref, source });
+    }
+    for (const ref of read.leases) {
+      if (ref.returned) continue;
+      const refused = this.checkArgumentHead(ft, params[ref.position.argument ?? -1], ref, asHandle(ref));
+      if (refused) {
+        releaseNamed();
+        return answer(refused.type, refused.code, refused.message);
+      }
+    }
+    for (const { ref, source } of forwardedLoads) {
+      // Its own head, which this side knows, not the one the message carried.
+      const own = new LeaseRef(ref.leaseId, source.head, ref.position, true);
+      const refused = this.checkArgumentHead(ft, params[ref.position.argument ?? -1], own, false);
+      if (refused) {
+        releaseNamed();
+        return answer(refused.type, refused.code, refused.message);
+      }
+    }
+
+    const held: Array<{ ref: LeaseRef; handle: TensorLease }> = [];
+    let admission: LeaseAdmission | null = null;
+    let ended = false;
+    const call: ServedCall = {
+      relay,
+      session,
+      end: () => {
+        if (ended) return;
+        ended = true;
+        this.leases.endHandles(held.map(({ handle }) => handle));
+        admission?.release();
+        releaseNamed();
+      },
+    };
+
+    try {
+      for (const ref of read.leases)
+        if (!ref.returned) held.push({ ref, handle: this.leases.createHandle(ref, "argument") });
+    } catch (error) {
+      call.end();
+      return answer(
+        ErrorType.Management,
+        ExceptionCode.TransferFailed,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    for (const { ref, handle } of held) bound.set(ref, handle);
+
+    // Admission and loads; a handle parameter allocates only what it reads.
+    const loads = held.filter(({ ref }) => !asHandle(ref));
+    const forwardedBytes = forwardedLoads.reduce((total, { source }) => total + source.head.byteLength, 0);
+    if (loads.length > 0 || forwardedLoads.length > 0) {
+      try {
+        const loaded = await this.leases.loadArguments(
+          loads.map(({ handle }) => handle),
+          forwardedBytes,
+        );
+        admission = loaded.admission;
+        loads.forEach(({ ref }, i) => bound.set(ref, loaded.tensors[i]));
+      } catch (error) {
+        call.end();
+        const failure = AsyncException.from(error);
+        return answer(failure.type, failure.code, failure.message);
+      }
+    }
+    // A forwarding lease of this side returned to it, where a tensor is wanted: its tensor, read
+    // for this call and not kept in the handle.
+    for (const { ref, source } of forwardedLoads) {
+      if (ended || !this.leases.isSession(session)) break;
+      try {
+        bound.set(ref, await source.getRegion(new Array<number>(source.head.rank).fill(0), source.head.shape));
+      } catch (error) {
+        call.end();
+        const failure = AsyncException.from(error);
+        return answer(ErrorType.Management, ExceptionCode.TransferFailed, failure.message);
+      }
+    }
+    if (ended || !this.leases.isSession(session)) {
+      call.end();
+      return null;
+    }
+
+    const leasedArguments = new Set(read.leases.map((ref) => ref.position.argument));
+    const bind = (argument: number, value: unknown): unknown =>
+      leasedArguments.has(argument) ? replaceLeaseRefs(value, (ref) => bound.get(ref)) : value;
+    const args =
+      read.arguments instanceof Map
+        ? toIndexedArguments(
+            new Map([...read.arguments].map(([key, value]) => [key, bind(key, value)])),
+            params.length,
+          )
+        : read.arguments.map((value, i) => bind(i, value));
+    return { args, call };
+  }
+
+  /**
+   * The checks of a leased argument before any read (docs/tensor-arguments.md, "Node", step 3):
+   * the declared type (Execution `RuntimeException`), and, as sizes, the parameter's declared
+   * maximum and what a tensor of this library holds (Management `ParserLimitExceeded`).
+   */
+  private checkArgumentHead(
+    ft: FunctionTemplate,
+    param: ArgumentTemplate | undefined,
+    ref: LeaseRef,
+    asHandle: boolean,
+  ): { type: ErrorType; code: number; message: string } | null {
+    const member = ref.position.member;
+    const start = param
+      ? declaredMember.argument(param.name, ft.name)
+      : `Argument ${ref.position.argument ?? "?"} of \`${ft.name}\``;
+    const place = placeOfHead(start, param?.type, member);
+    const mismatch = describeHeadMismatch(place, declaredAt(param?.type, member), ref.head);
+    if (mismatch) return { type: ErrorType.Exception, code: ExceptionCode.RuntimeException, message: mismatch };
+
+    const maximum = member === null ? (param?.maximumBytes ?? 0) : 0;
+    if (maximum > 0 && ref.head.byteLength > maximum)
+      return {
+        type: ErrorType.Management,
+        code: ExceptionCode.ParserLimitExceeded,
+        message: `${place} is declared at most ${maximum} bytes and cannot hold ${ref.head.toString()} (${ref.head.byteLength} bytes).`,
+      };
+    if (!asHandle && ref.head.length > MAXIMUM_TENSOR_ELEMENTS)
+      return {
+        type: ErrorType.Management,
+        code: ExceptionCode.ParserLimitExceeded,
+        message: `${place}: ${ref.head.toString()} has more elements than a tensor holds here.`,
+      };
+    return null;
+  }
+
+  /** Shared invoke-result reply tail for {@link epRequestInvokeFunction} and {@link epRequestStaticCall}. */
+  private replyWithFunctionResult(
+    callbackId: number,
+    ft: FunctionTemplate,
+    result: unknown,
+    call: ServedCall = NO_SERVED_CALL,
+  ): void {
+    if (ft.streamMode !== StreamMode.None) {
+      this.beginStreamedReply(callbackId, ft, result, call);
+      return;
+    }
+    if (isThenable(result)) {
+      result.then(
+        (r) => this.sendCallResult(callbackId, ft, r, call),
+        (e) => {
+          // A call whose session ended is not answered.
+          if (!this.answers(call)) {
+            call.end();
+            return;
+          }
+          // A relay passes the upstream error on as it is (docs/tensor-arguments.md, "Relay", errors).
+          if (call.relay && e instanceof AsyncException) this.sendError(e.type, callbackId, e.code, e.message);
+          else
+            this.sendError(
+              ErrorType.Exception,
+              callbackId,
+              ExceptionCode.RuntimeException,
+              executionErrorMessage(e),
+            );
+          call.end();
+        },
+      );
+    } else {
+      this.sendCallResult(callbackId, ft, result, call);
+    }
+  }
+
+  /**
+   * Answers a call with its result (docs/tensor-arguments.md, "Node", step 7): the head rule
+   * decides which tensors in positions 7 and 8 are leased; with a lease the reply is `Leased`,
+   * the leases registered before it is queued, and `Completed` otherwise. A result lease past
+   * this side's bounds is not created, and the answer is Execution `ParserLimitExceeded`. The
+   * call ends after the reply. A call whose session ended is not answered, and nothing of its
+   * result is leased (docs/tensor-arguments.md, "Failure, timeout and connection loss").
+   */
+  private sendCallResult(callbackId: number, ft: FunctionTemplate, result: unknown, call: ServedCall): void {
+    if (!this.answers(call)) {
+      this.releaseForwarded(result, call);
+      call.end();
+      return;
+    }
+    let value: unknown;
+    try {
+      value = castReturnValue(ft, result);
+    } catch (e) {
+      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
+      call.end();
+      return;
+    }
+    this.loadForeignHandles(
+      [value],
+      call.relay,
+      ([loaded]) => {
+        this.sendResult(callbackId, loaded, call);
+        call.end();
+      },
+      (error) => {
+        this.sendError(error.type, callbackId, error.code, error.message);
+        call.end();
+      },
+    );
+  }
+
+  /**
+   * Whether a call can still be answered: its connection is open and in the session the call
+   * arrived on. A reply to it in another session would carry an old callback id, and its result
+   * leases would outlive their holder.
+   */
+  private answers(call: ServedCall): boolean {
+    return call.session === null ? this.isConnected : this.leases.isSession(call.session);
+  }
+
+  /** Handles of another connection that a relay would have forwarded: released when they are not. */
+  private releaseForwarded(value: unknown, call: ServedCall): void {
+    if (!call.relay) return;
+    let handles: TensorLease[];
+    try {
+      handles = leasePositions(value, this.recordFields).slots.flatMap(({ value: slot }) =>
+        slot instanceof TensorLease && !this.leases.isSessionHandle(slot) ? [slot] : [],
+      );
+    } catch {
+      return;
+    }
+    for (const handle of handles) handle.release();
+  }
+
+  private sendResult(callbackId: number, value: unknown, call: ServedCall): void {
+    const releaseForwarded = (): void => this.releaseForwarded(value, call);
+    if (!this.answers(call)) {
+      releaseForwarded();
+      return;
+    }
+    const refuse = (error: unknown): void => {
+      if (error instanceof AsyncException) this.sendError(error.type, callbackId, error.code, error.message);
+      else
+        this.sendError(
+          ErrorType.Exception,
+          callbackId,
+          error instanceof RemoteParserLimitException
+            ? ExceptionCode.ParserLimitExceeded
+            : ExceptionCode.RuntimeException,
+          error instanceof Error ? error.message : String(error),
+        );
+    };
+
+    let prepared: { values: unknown[]; registered: number[]; returned: TensorLease[] };
+    try {
+      prepared = this.prepareLeases([value], { idle: true }, call.relay);
+    } catch (error) {
+      releaseForwarded();
+      refuse(error);
+      return;
+    }
+    if (prepared.registered.length === 0 && prepared.returned.length === 0) {
+      this.sendReply(EpPacketReply.Completed, callbackId, prepared.values[0]);
+      return;
+    }
+
+    let packet: Uint8Array;
+    try {
+      const composed = composeLeasedReply(prepared.values[0], {
+        warehouse: this.warehouse,
+        connection: this,
+        senderParity: this.ownLeaseParity,
+      });
+      packet = EpPacket.composeReply(EpPacketReply.Leased, callbackId, composed.value);
+    } catch (error) {
+      // Ending a forwarding lease releases the handle it reads.
+      this.leases.endOwnedLeases(prepared.registered);
+      refuse(error);
+      return;
+    }
+    this.runtimeMetrics?.sentReply(false);
+    try {
+      this.send(packet);
+    } catch {
+      this.leases.endOwnedLeases(prepared.registered);
+      return;
+    }
+    // A socket that closed does not always throw: a reply it dropped leaves nobody to release.
+    if (!this.answers(call)) this.leases.endOwnedLeases(prepared.registered);
+  }
+
+  /**
+   * Answers a call with one item of a streamed result, or with an execution error when the
+   * item is a tensor that the declared return type does not accept (docs/tensor-type.md, "Shape
+   * validation") or one the peer's limits refuse: an item cannot be a head
+   * (docs/tensor-arguments.md, "Events and stream items"). Returns false when it sent the error.
    */
   private sendFunctionResult(
     action: EpPacketReply,
@@ -4634,8 +5592,7 @@ export class EpConnection extends NetworkConnection {
         return false;
       }
     }
-    this.sendReply(action, callbackId, value);
-    return true;
+    return this.sendReply(action, callbackId, value);
   }
 
   /**
@@ -4644,13 +5601,16 @@ export class EpConnection extends NetworkConnection {
    * source is pumped immediately; a `Pull` source just sits registered until
    * an explicit `PullStream` request drives it.
    */
-  private beginStreamedReply(callbackId: number, ft: FunctionTemplate, result: unknown): void {
+  private beginStreamedReply(callbackId: number, ft: FunctionTemplate, result: unknown, call: ServedCall): void {
     if (!isIterableResult(result)) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotSupported);
+      call.end();
       return;
     }
 
     const context = new ServerInvocationContext(result, ft.streamMode, ft.pausable, ft);
+    // The argument leases of a streamed call end with the stream.
+    context.whenEnded(call.end);
     this.invocations.set(callbackId, context);
     this.sendReply(EpPacketReply.Stream, callbackId);
 
@@ -4674,7 +5634,22 @@ export class EpConnection extends NetworkConnection {
       this.sendReply(EpPacketReply.Completed, executionCallbackId);
     } catch (e) {
       this.invocations.delete(executionCallbackId);
-      this.sendError(ErrorType.Exception, executionCallbackId, ExceptionCode.RuntimeException, String(e));
+      // The stream ends here, and the argument leases and admission of its call with it.
+      await this.terminateQuietly(context);
+      try {
+        this.sendError(ErrorType.Exception, executionCallbackId, ExceptionCode.RuntimeException, String(e));
+      } catch {
+        /* the connection cannot send; the stream ended all the same */
+      }
+    }
+  }
+
+  /** Ends a stream whose sending failed; an iterator that throws as it closes changes nothing. */
+  private async terminateQuietly(context: ServerInvocationContext): Promise<void> {
+    try {
+      await context.terminate();
+    } catch {
+      /* the context finished before the iterator was asked to close */
     }
   }
 
@@ -4719,6 +5694,7 @@ export class EpConnection extends NetworkConnection {
       this.sendReply(EpPacketReply.Completed, callbackId);
     } catch (e) {
       this.invocations.delete(executionCallbackId);
+      await this.terminateQuietly(context);
       this.sendError(ErrorType.Exception, executionCallbackId, ExceptionCode.RuntimeException, String(e));
       this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, String(e));
     }
@@ -4834,13 +5810,14 @@ export class EpConnection extends NetworkConnection {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
       return;
     }
+    // The session the call arrived on: its ids mean nothing in the next one.
+    const session = this.leases.sessionToken;
 
-    const parsed = await this.decodeRequestArguments(callbackId, tdu);
-    if (!parsed) return;
+    const read = await this.readCall(callbackId, tdu, EpPacketRequest.StaticCall);
+    if (!read) return;
 
-    const typeId = asBigInt(parsed[0]);
-    const index = memberIndexFromWire(parsed[1]);
-    const args = (parsed[2] as unknown[]) ?? [];
+    const typeId = asBigInt(read.target[0]);
+    const index = memberIndexFromWire(read.target[1]);
 
     let local: ITypeDef;
     try {
@@ -4873,15 +5850,19 @@ export class EpConnection extends NetworkConnection {
     )
       return;
 
+    const bound = await this.bindCall(callbackId, ft, read, false, session);
+    if (!bound) return;
+
     let result: unknown;
     try {
-      result = local.invokeStaticFunction(ft.name, castArguments(ft, args, true) as unknown[]);
+      result = local.invokeStaticFunction(ft.name, castArguments(ft, bound.args, true) as unknown[]);
     } catch (e) {
+      bound.call.end();
       this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
       return;
     }
 
-    this.replyWithFunctionResult(callbackId, ft, result);
+    this.replyWithFunctionResult(callbackId, ft, result, bound.call);
   }
 
   /** Server handler: resolve the resource and set a property by index. */
@@ -5064,8 +6045,8 @@ export class EpConnection extends NetworkConnection {
 
     const resourceId = Number(parsed[0]);
     const index = memberIndexFromWire(parsed[1]);
-    const offset = readRegionOffset(parsed[2]);
-    const size = readRegionOffset(parsed[3]);
+    // The tail GetLeaseRegion shares (docs/tensor-arguments.md, "Room for F, Q2 and I").
+    const { offset, size } = readRegionRequestTail(parsed, 2);
 
     const resource = this.warehouse.getById(resourceId);
     if (!resource?.instance) {
@@ -5250,15 +6231,21 @@ export class EpConnection extends NetworkConnection {
           return;
         }
         for (const entry of page.entries) {
-          this.sendNotification(
-            EpPacketNotification.EventOccurred,
-            resourceId,
-            entry.cursor.generation.data,
-            u64(entry.cursor.revision),
-            entry.recordedAt,
-            u16(entry.memberIndex),
-            declaredWireValue(et.argType, entry.value),
-          );
+          try {
+            this.sendNotification(
+              EpPacketNotification.EventOccurred,
+              resourceId,
+              entry.cursor.generation.data,
+              u64(entry.cursor.revision),
+              entry.recordedAt,
+              u16(entry.memberIndex),
+              declaredWireValue(et.argType, entry.value),
+            );
+          } catch (error) {
+            // A replayed event is an event: one the peer's limits refuse is skipped and counted,
+            // and the replay goes on (docs/tensor-arguments.md, "Events and stream items").
+            this.refuseEvent(resourceId, entry.memberIndex, error);
+          }
         }
         if (!page.hasMore) break;
         if (page.next.equals(replayAfter)) {
@@ -5677,6 +6664,9 @@ export class EpConnection extends NetworkConnection {
         case EpPacketReply.Completed:
           this.replyCompleted(callbackId, tdu);
           break;
+        case EpPacketReply.Leased:
+          this.replyLeased(callbackId, tdu);
+          break;
         case EpPacketReply.Stream:
           this.replyStream(callbackId);
           break;
@@ -5733,6 +6723,7 @@ export class EpConnection extends NetworkConnection {
     this.orderedRequests.delete(callbackId);
     this.chunkDecodeQueues.delete(callbackId);
     req?.triggerError(error);
+    this.endCall(callbackId);
   }
 
   /** Decodes the arguments of an error, progress, warning or propagation reply. */
@@ -5817,6 +6808,8 @@ export class EpConnection extends NetworkConnection {
     const req = this.requests.get(callbackId);
     if (!req) return;
     this.requests.delete(callbackId);
+    // A call ends at its ending reply, and its argument leases with it; `Completed` returns none.
+    this.endCall(callbackId);
     const pendingChunks = this.chunkDecodeQueues.get(callbackId) ?? Promise.resolve();
     void pendingChunks.then(async () => {
       try {
@@ -5827,11 +6820,183 @@ export class EpConnection extends NetworkConnection {
         if (req instanceof AsyncStreamReply) req.triggerStreamCompleted();
         req.trigger(value);
       } catch (error) {
-        req.triggerError(AsyncException.from(error));
+        req.triggerError(decodeFailure(error));
       } finally {
         this.chunkDecodeQueues.delete(callbackId);
       }
     });
+  }
+
+  /**
+   * A `Leased` reply (docs/tensor-arguments.md, "Reply: Leased", "Caller", steps 3 to 5): it
+   * ends a call of a function that does not stream. A reply to a call this side no longer
+   * tracks (it gave up) is still read for its `Leases`, which are released.
+   */
+  private replyLeased(callbackId: number, tdu: PlainTdu | null): void {
+    const req = this.requests.get(callbackId);
+    if (!req) {
+      void this.releaseLeasedReply(tdu);
+      return;
+    }
+    const state = this.calls.get(callbackId);
+    if (!state || req instanceof AsyncStreamReply || !isLeasedAnswerable(state.action)) {
+      this.failRequest(
+        callbackId,
+        new AsyncException(
+          ErrorType.Management,
+          ExceptionCode.ParseError,
+          "A Leased reply answers a call of a function that does not stream.",
+        ),
+      );
+      void this.releaseLeasedReply(tdu);
+      return;
+    }
+    this.requests.delete(callbackId);
+    this.calls.delete(callbackId);
+    void this.receiveLeased(req, state, tdu);
+  }
+
+  /** Releases the leases a `Leased` reply names, when nothing waits for its value. */
+  private async releaseLeasedReply(tdu: PlainTdu | null): Promise<void> {
+    if (!tdu) return;
+    const session = this.leases.sessionToken;
+    let read: LeasedReplyRead;
+    try {
+      read = await readLeasedReply(tdu.data, tdu.tduOffset, {
+        senderParity: this.peerLeaseParity,
+        warehouse: this.warehouse,
+        resolver: this.valueResolver,
+      });
+    } catch {
+      return; // nothing this side can name; the node's idle timeout ends them
+    }
+    // The leases ended with their session; the ids may be another session's now.
+    if (!this.leases.isSession(session)) return;
+    this.leases.releaseIds(read.leases.map((ref) => ref.leaseId));
+  }
+
+  private async receiveLeased(req: AsyncReply, state: CallState, tdu: PlainTdu | null): Promise<void> {
+    const session = this.leases.sessionToken;
+    let read: LeasedReplyRead;
+    try {
+      if (!tdu) throw new CallValueError(LeaseErrors.callItems(0, 2));
+      read = await readLeasedReply(tdu.data, tdu.tduOffset, {
+        senderParity: this.peerLeaseParity,
+        warehouse: this.warehouse,
+        resolver: this.valueResolver,
+      });
+    } catch (error) {
+      this.endCallState(state);
+      req.triggerError(decodeFailure(error));
+      return;
+    }
+    // The connection closed while the reply was read: its ids name nothing of this session, and
+    // the call fails as the calls still pending at the close did.
+    if (!this.leases.isSession(session)) {
+      this.endCallState(state);
+      req.triggerError(new AsyncException(ErrorType.Management, ExceptionCode.HostNotReachable, "Connection closed."));
+      return;
+    }
+
+    // Returns to owner first, while the call's argument leases are live: a reply may return
+    // an argument lease of the call it answers (docs/tensor-arguments.md, "Lease ids").
+    const values = new Map<LeaseRef, unknown>();
+    const held: Array<{ ref: LeaseRef; handle: TensorLease }> = [];
+    let failure: AsyncException | null = null;
+    for (const ref of read.leases) {
+      try {
+        if (ref.returned) {
+          const source = this.leases.resolveReturned(ref.leaseId);
+          if (source === null) throw leaseTransferFailed(LeaseErrors.leaseNotFound(ref.leaseId));
+          values.set(ref, source);
+        } else {
+          const handle = this.leases.createHandle(ref, "result");
+          held.push({ ref, handle });
+          values.set(ref, handle);
+        }
+      } catch (error) {
+        failure = AsyncException.from(error);
+        break;
+      }
+    }
+    this.endCallState(state);
+
+    const handles = held.map(({ handle }) => handle);
+    if (failure || req.ready || req.failed) {
+      // The ids of the peer that no handle was made for are released with the handles.
+      const named = new Set(handles.map((handle) => handle.leaseId));
+      this.leases.releaseHandles(handles);
+      this.leases.releaseIds(
+        read.leases.filter((ref) => !ref.returned && !named.has(ref.leaseId)).map((ref) => ref.leaseId),
+      );
+      if (failure) req.triggerError(failure);
+      return;
+    }
+
+    if (state.options.leased) {
+      req.trigger(replaceLeaseRefs(read.value, (ref) => values.get(ref)));
+      return;
+    }
+
+    // Before any read: the declared return type, and what a tensor here holds.
+    for (const { ref } of held) {
+      const refused = this.refuseResultHead(state, ref.position.member, ref.head);
+      if (refused) {
+        this.leases.releaseHandles(handles);
+        req.triggerError(refused);
+        return;
+      }
+    }
+
+    // A forwarding lease of this side returned to it is loaded through the connection it
+    // forwards: checked as a head and counted against maximumResultLoad like the others.
+    const forwarded: Array<{ ref: LeaseRef; source: TensorLease }> = [];
+    for (const ref of read.leases) {
+      const source = values.get(ref);
+      if (ref.returned && source instanceof TensorLease) forwarded.push({ ref, source });
+    }
+    for (const { ref, source } of forwarded) {
+      const refused = this.refuseResultHead(state, ref.position.member, source.head);
+      if (refused) {
+        this.leases.releaseHandles(handles);
+        req.triggerError(refused);
+        return;
+      }
+    }
+    const forwardedBytes = forwarded.reduce((total, { source }) => total + source.head.byteLength, 0);
+
+    // A caller that gives up while the result loads releases what is left of it.
+    req.error(() => this.leases.releaseHandles(handles));
+    try {
+      const tensors = await this.leases.loadResult(handles, forwardedBytes);
+      held.forEach(({ ref }, i) => values.set(ref, tensors[i]));
+      // Read for this result, and not kept in the handle.
+      for (const { ref, source } of forwarded)
+        values.set(ref, await source.getRegion(new Array<number>(source.head.rank).fill(0), source.head.shape));
+    } catch (error) {
+      req.triggerError(AsyncException.from(error));
+      return;
+    }
+    req.trigger(replaceLeaseRefs(read.value, (ref) => values.get(ref)));
+  }
+
+  /**
+   * Why a head of a result cannot be loaded here (docs/tensor-arguments.md, "Caller", step 4):
+   * the declared return type refuses it, or it has more elements than a tensor holds; `null`
+   * when it can.
+   */
+  private refuseResultHead(state: CallState, member: number | null, head: TensorHead): AsyncException | null {
+    const fn = state.options.functionName ?? "the function";
+    const place = placeOfHead(declaredMember.returnValue(fn), state.options.returnType, member);
+    const mismatch = describeHeadMismatch(place, declaredAt(state.options.returnType, member), head);
+    if (mismatch) return new AsyncException(ErrorType.Exception, ExceptionCode.RuntimeException, mismatch);
+    if (head.length > MAXIMUM_TENSOR_ELEMENTS)
+      return new AsyncException(
+        ErrorType.Management,
+        ExceptionCode.ParserLimitExceeded,
+        `${place}: ${head.toString()} has more elements than a tensor holds here.`,
+      );
+    return null;
   }
 
   private replyStream(callbackId: number): void {
@@ -5848,7 +7013,7 @@ export class EpConnection extends NetworkConnection {
         req.triggerChunk(await this.decodeAsync(tdu));
       })
       .catch((error) => {
-        req.triggerError(AsyncException.from(error));
+        req.triggerError(decodeFailure(error));
       });
     this.chunkDecodeQueues.set(callbackId, next);
   }
@@ -5869,6 +7034,7 @@ export class EpConnection extends NetworkConnection {
     if (!req) return;
     this.requests.delete(callbackId);
     this.chunkDecodeQueues.delete(callbackId);
+    this.endCall(callbackId);
     let args: unknown[];
     try {
       args = (this.decode(tdu) as unknown[]) ?? [];
@@ -5917,6 +7083,9 @@ export class EpConnection extends NetworkConnection {
 
   protected override disconnected(): void {
     this.cancelAuthenticationDeadline();
+    // Both lease tables end with the session, before the pending requests fail, so a load in
+    // flight fails with TransferFailed and every handle of the session is dead from now on.
+    this.leases.close();
     const connectionClosed = new AsyncException(
       ErrorType.Management,
       ExceptionCode.HostNotReachable,
@@ -5941,6 +7110,7 @@ export class EpConnection extends NetworkConnection {
 
     const pending = [...this.requests.values()];
     this.requests.clear();
+    this.calls.clear();
     for (const req of pending) req.triggerError(connectionClosed);
 
     for (const request of this.resourceAttachRequests.values())
@@ -6227,6 +7397,123 @@ function declaredWireValue(declared: Tru | undefined, value: unknown): unknown {
   } catch {
     return value;
   }
+}
+
+/**
+ * The value of a call request (docs/tensor-arguments.md, "Call requests"), composed when the
+ * request is sent: the target items, then `Arguments` as a positional `List` or, for a `Map` of
+ * argument index to value, as the indexed `TypedMap<UInt8, Dynamic>`, then `Leases`, `Null`
+ * while no argument is leased.
+ */
+class CallPayload {
+  constructor(
+    readonly target: unknown[],
+    readonly args: unknown,
+    readonly options: EpCallOptions = {},
+  ) {}
+}
+
+/** A leased value could not be read, sent or found (docs/tensor-arguments.md, "Exception codes"). */
+function leaseTransferFailed(message: string): AsyncException {
+  return new AsyncException(ErrorType.Management, ExceptionCode.TransferFailed, message);
+}
+
+/**
+ * The type declared at the position of a head: the declaration itself, or the field of the
+ * record or the element of the tuple it declares.
+ */
+function declaredAt(declared: Tru | undefined, member: number | null): Tru | undefined {
+  if (member === null || declared === undefined) return declared;
+  if (declared instanceof TruTypeDef) return declared.typeDef.properties[member]?.valueType ?? undefined;
+  if (
+    declared instanceof TruComposite &&
+    declared.identifier >= TruIdentifier.Tuple2 &&
+    declared.identifier <= TruIdentifier.Tuple7
+  )
+    return declared.subTypes[member];
+  return undefined;
+}
+
+/** How a member names the place of a head in its errors: the argument, or a field or element of it. */
+function placeOfHead(start: string, declared: Tru | undefined, member: number | null): string {
+  if (member === null) return start;
+  const lowered = start.charAt(0).toLowerCase() + start.slice(1);
+  if (declared instanceof TruTypeDef) {
+    const field = declared.typeDef.properties[member]?.name;
+    if (field !== undefined) return `Field \`${field}\` of ${lowered}`;
+  }
+  return `Element ${member} of ${lowered}`;
+}
+
+/**
+ * Why a head does not fit the type declared at its position (docs/tensor-arguments.md,
+ * `DescribeHeadMismatch`): the sentence of a `TensorDeclarationError`, or `null` when the
+ * declaration accepts it or is no tensor.
+ */
+function describeHeadMismatch(place: string, declared: Tru | undefined, head: TensorHead): string | null {
+  if (!(declared instanceof TruTensor) || declared.accepts(head.descriptor)) return null;
+  const text = declared.toString();
+  return `${place} is declared ${declared.nullable ? text.slice(0, -1) : text} and cannot hold ${head.toString()}.`;
+}
+
+/**
+ * The arguments of a call as the composer takes them (docs/tensor-arguments.md, "Call
+ * requests"): an array, or a `Map` of argument index to value. Nothing is a bare value any more:
+ * one that is neither is the only argument.
+ */
+function callArguments(args: unknown): unknown[] | Map<number, unknown> {
+  if (args == null) return [];
+  if (Array.isArray(args)) return args;
+  if (!(args instanceof Map)) return [args];
+  const indexed = new Map<number, unknown>();
+  for (const [key, value] of args) indexed.set(argumentIndex(key), value);
+  return indexed;
+}
+
+/**
+ * An argument index given as a map key: a number, a bigint or a width wrapper such as `u8(1)`,
+ * as `castArguments` takes them.
+ *
+ * @throws RangeError for a key that is not 0 to 255, which fails the call locally
+ */
+function argumentIndex(key: unknown): number {
+  let index = key;
+  while (index != null && typeof index === "object" && "value" in index) index = (index as { value: unknown }).value;
+  const value = typeof index === "bigint" ? Number(index) : typeof index === "number" ? index : NaN;
+  if (!Number.isInteger(value) || value < 0 || value > 255)
+    throw new RangeError(`An argument index is 0 to 255; ${String(index)} is not one.`);
+  return value;
+}
+
+/**
+ * The arguments of {@link EpConnection.invokeWithArguments}, an already-shaped payload: the
+ * indexed form may also be given as it is composed, a `TypedMap<UInt8, Dynamic>` or an
+ * `IndexedStructure`, and is then sent as that form (docs/tensor-arguments.md, "Call requests").
+ */
+function shapedArguments(args: unknown): unknown {
+  const indexed = args instanceof IndexedStructure ? toIndexedMap(args) : args;
+  if (
+    indexed instanceof TypedMap &&
+    indexed.keyType.identifier === TruIdentifier.UInt8 &&
+    indexed.valueType.identifier === TruIdentifier.Dynamic
+  )
+    return new Map(indexed.entries);
+  return args;
+}
+
+/**
+ * The error a request fails with when the value of its reply cannot be read: `ParserLimitExceeded`
+ * for a value above this side's limits, `ParseError` for one that cannot be decoded, a head where
+ * none may be among them (docs/tensor-arguments.md, "Where a head is valid"). An error the
+ * decoder raised as one of the protocol's, resolving a resource for instance, is kept.
+ */
+function decodeFailure(error: unknown): AsyncException {
+  if (error instanceof AsyncException) return error;
+  return new AsyncException(
+    ErrorType.Management,
+    error instanceof ParserLimitException ? ExceptionCode.ParserLimitExceeded : ExceptionCode.ParseError,
+    error instanceof Error ? error.message : String(error),
+  );
 }
 
 /**

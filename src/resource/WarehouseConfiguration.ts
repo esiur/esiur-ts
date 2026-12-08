@@ -60,4 +60,10 @@ export class WarehouseConfiguration {
   readonly resourceAttachments = new ResourceAttachmentConfiguration();
   readonly connections = new ConnectionConfiguration();
   readonly encryption = new EncryptionConfiguration();
+
+  /**
+   * Bytes of the result leases held by every connection bound to this warehouse together
+   * (docs/tensor-arguments.md, "Limits and memory bounds"). `0`, the default, is unset.
+   */
+  maximumLeasedBytes = 0;
 }

@@ -28,7 +28,8 @@ function f32(shape: number[], values: number[]): Tensor {
 }
 
 describe("heads", () => {
-  const refused = "Tensor content is 0 bytes; Tensor<Int16>[4] requires exactly 8.";
+  // A parse error, not a limit error, whatever the size (docs/tensor-arguments.md, "Where a head is valid").
+  const refused = "Tensor<Int16>[4] requires 8 content bytes; none follow the descriptor.";
 
   it("is the descriptor of its tensor and no content", () => {
     const tensor = Tensor.zeros(t.f32, [2, 3]);

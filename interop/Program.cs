@@ -39,6 +39,15 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         return;
     }
 
+    // Leased arguments and results only, against a node of another port.
+    if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "lease")
+    {
+        await LeaseClient.RunAsync(connection);
+        connection.Destroy();
+        await clientWarehouse.Close();
+        return;
+    }
+
     Console.WriteLine("ESIUR-DOTNET-CLIENT-QUERYING sys/parent");
     var children = await connection.Query("sys/parent");
     if (children.Length != 1 || (children[0] as EpResource)?.ResourceLink != "sys/parent/kid")
@@ -89,6 +98,27 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         throw new InvalidOperationException("The TypeScript event metadata did not survive the wire.");
 
     Console.WriteLine($"ESIUR-DOTNET-TYPEDEF-OK {definition.Name}");
+
+    // BFloat16 from a TypeScript node, both ways (docs/tensor-bfloat16.md).
+    var brain = await connection.Get("sys/brain") as EpResource
+        ?? throw new InvalidOperationException("The TypeScript BFloat16 resource was not attached.");
+    static ushort[] BitsOf(object value) => value is Tensor<BFloat16> tensor
+        ? tensor.Span.ToArray().Select(x => x.Bits).ToArray()
+        : throw new InvalidOperationException($"Expected a Tensor<BFloat16>, received {value?.GetType().Name ?? "null"}.");
+    if (!brain.TryGetPropertyValue(brain.Instance.Definition.GetPropertyDefByName("weights").Index, out var weights)
+        || !BitsOf(weights).SequenceEqual(new ushort[] { 0x3F80, 0x7FC5, 0x8001 }))
+        throw new InvalidOperationException("The BFloat16 property did not arrive as its bits.");
+    // 1, -2, a NaN with payload, the smallest subnormal, -0 and the largest finite value.
+    var input = new Tensor<BFloat16>(
+        new ushort[] { 0x3F80, 0xC000, 0x7FC5, 0x0001, 0x8000, 0x7F7F }.Select(BFloat16.FromBits).ToArray(), 2, 3);
+    var doubled = await brain._Invoke(brain.Instance.Definition.GetFunctionDefByName("twice").Index, new object[] { input });
+    if (doubled is not Tensor<BFloat16> doubledTensor || !doubledTensor.Shape.SequenceEqual(new[] { 2, 3 })
+        || !BitsOf(doubled).SequenceEqual(new ushort[] { 0x4000, 0xC080, 0x7FC5, 0x0002, 0x8000, 0x7F80 }))
+        throw new InvalidOperationException("The BFloat16 tensor did not come back doubled with its NaN intact.");
+    Console.WriteLine("ESIUR-DOTNET-BFLOAT16-OK");
+
+    // Tensors above the limits both ways with a TypeScript node (docs/tensor-arguments.md).
+    await LeaseClient.RunAsync(connection);
     connection.Destroy();
     await clientWarehouse.Close();
     return;
@@ -112,6 +142,8 @@ await wh.Put("sys/server", server);
 await wh.Put("sys/hello", new Hello());
 await wh.Put("sys/hello/kid", new Hello());
 await wh.Put("sys/tensor", new TensorProbe());
+// Leased arguments and results: interop/tensor-calls.test.ts.
+await wh.Put("sys/lease", new LeaseProbe());
 // A tensor above the limits of the client of interop/tensor-large.test.ts, which also writes
 // regions of it: a region write needs the permission to set the property.
 var large = await wh.Put("sys/large", new LargeTensorProbe());

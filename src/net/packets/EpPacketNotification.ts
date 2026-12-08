@@ -10,4 +10,6 @@ export enum EpPacketNotification {
   ResourceReassigned = 0x9,
   ResourceMoved = 0xa,
   SystemFailure = 0xb,
+  /** Leases that end, and why; see docs/tensor-arguments.md. */
+  LeaseEnded = 0xc,
 }

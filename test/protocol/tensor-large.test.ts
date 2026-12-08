@@ -675,10 +675,10 @@ describe("a request this library does not know", () => {
   it("is answered, so that the peer does not wait", async () => {
     const { client } = await start();
 
-    const error = await failure(client.sendRequest(0x07 as EpPacketRequest, 1, 2));
+    const error = await failure(client.sendRequest(0x16 as EpPacketRequest, 1, 2));
     expect(error.type).toBe(ErrorType.Management);
     expect(error.code).toBe(ExceptionCode.NotSupported);
-    expect(error.message).toBe("Request 0x07 is not supported.");
+    expect(error.message).toBe("Request 0x16 is not supported.");
   });
 });
 

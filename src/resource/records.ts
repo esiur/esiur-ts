@@ -45,7 +45,10 @@ export function recordCompose(value: object, warehouse: Warehouse, connection: u
         )
       : bag[pt.name];
     const tdu = composeInternal(field, warehouse, connection);
+    // A head is written in full, even where the declared field fixes every size
+    // (docs/tensor-arguments.md, "Where a head is valid").
     if (
+      !tdu.head &&
       tdu.tduClass === TduClass.Typed &&
       pt.valueType &&
       tdu.metadata &&

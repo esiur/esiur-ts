@@ -1,5 +1,12 @@
 export * from "./EpConnection.js";
 export * from "./EpConnectionMetrics.js";
+export {
+  TensorLease,
+  type LeaseAdmission,
+  type LeaseLoadOptions,
+  type LeaseOwnership,
+  type OwnedLeaseOptions,
+} from "./EpConnectionLeases.js";
 export * from "./EpProtocol.js";
 export * from "./EpMemberUnavailableError.js";
 export * from "./EpResource.js";

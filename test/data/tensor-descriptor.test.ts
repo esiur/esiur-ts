@@ -33,6 +33,7 @@ describe("tensor identifiers", () => {
       [TruIdentifier.Int64, 8],
       [TruIdentifier.Float64, 8],
       [TruIdentifier.Float16, 2],
+      [TruIdentifier.BFloat16, 2],
     ];
     for (const [identifier, width] of widths) expect(tensorElementSize(identifier)).toBe(width);
     for (const other of [
@@ -150,7 +151,7 @@ describe("TruTensor parse", () => {
   });
 
   it("rejects an element type outside the table", () => {
-    for (const element of ["00", "01", "05", "0e", "0f", "10", "11", "12", "13", "14", "15", "16", "17", "19", "48", "49"])
+    for (const element of ["00", "01", "05", "0e", "0f", "10", "11", "12", "13", "14", "15", "16", "17", "1a", "48", "49"])
       expect(() => Tru.parseSync(bytes(`49${element}ff`), 0)).toThrow(/not a tensor element type/);
   });
 
@@ -192,6 +193,29 @@ describe("Float16 outside a tensor", () => {
     expect(() => t.list(t.f16).compose()).toThrow(/Float16/);
     expect(() => t.map(t.string, t.f16).compose()).toThrow(/Float16/);
     expect(() => compose(t.f16)).toThrow(/Float16/);
+  });
+});
+
+describe("BFloat16 outside a tensor", () => {
+  it("is 0x19 and a tensor element", () => {
+    expect(TruIdentifier.BFloat16).toBe(0x19);
+    expect(hex(t.tensor(t.bf16, [2, 3]).compose())).toBe("4919020200000003000000");
+    expect(Tru.parseSync(bytes("4919020200000003000000"), 0).value.toString()).toBe("Tensor<BFloat16>[2,3]");
+  });
+
+  it("is rejected by the parser as a type of its own or inside another composite", () => {
+    expect(() => Tru.parseSync(bytes("19"), 0)).toThrow(/BFloat16/);
+    expect(() => Tru.parseSync(bytes("99"), 0)).toThrow(/BFloat16/); // nullable
+    expect(() => Tru.parseSync(bytes("4819"), 0)).toThrow(/BFloat16/); // TypedList<BFloat16>
+    expect(() => Tru.parseSync(bytes("511219"), 0)).toThrow(/BFloat16/); // TypedMap<String,BFloat16>
+    expect(() => Tru.parseSync(bytes("500919"), 0)).toThrow(/BFloat16/); // Tuple2<Int32,BFloat16>
+    expect(() => parse(bytes("8a0119"))).toThrow(/BFloat16/);
+    expect(() => parse(bytes("88024819"))).toThrow(/BFloat16/);
+  });
+
+  it("cannot be composed as a type of its own or inside another composite", () => {
+    expect(() => t.bf16.compose()).toThrow(/BFloat16/);
+    expect(() => t.list(t.bf16).compose()).toThrow(/BFloat16/);
   });
 });
 

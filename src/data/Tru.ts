@@ -151,7 +151,7 @@ export class TruPrimitive extends Tru {
 
   override compose(): Uint8Array {
     // A tensor writes its element byte itself, so this is only reached for a
-    // Float16 used as a type of its own, which no parser accepts.
+    // Float16 or BFloat16 used as a type of its own, which no parser accepts.
     rejectFloat16OutsideTensor(this.identifier);
     return Uint8Array.of(this.headerByte);
   }
@@ -213,6 +213,7 @@ export function tensorElementSize(identifier: TruIdentifier): number {
     case TruIdentifier.UInt16:
     case TruIdentifier.Int16:
     case TruIdentifier.Float16:
+    case TruIdentifier.BFloat16:
       return 2;
     case TruIdentifier.UInt32:
     case TruIdentifier.Int32:
@@ -228,8 +229,8 @@ export function tensorElementSize(identifier: TruIdentifier): number {
 }
 
 function rejectFloat16OutsideTensor(identifier: TruIdentifier): void {
-  if (identifier === TruIdentifier.Float16)
-    throw new Error("Float16 is valid only as the element type of a tensor.");
+  if (identifier === TruIdentifier.Float16 || identifier === TruIdentifier.BFloat16)
+    throw new Error(`${TruIdentifier[identifier]} is valid only as the element type of a tensor.`);
 }
 
 /** A declared tensor size: a fixed number of elements, or `null` for a free (`*`) size. */

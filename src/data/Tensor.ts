@@ -64,6 +64,9 @@ function dataConstructor(element: TruIdentifier): TypedArrayConstructor {
     case TruIdentifier.Float16:
       // Without a native Float16Array the elements are kept as bit patterns.
       return float16ArrayConstructor() ?? Uint16Array;
+    case TruIdentifier.BFloat16:
+      // No runtime has a bfloat16 array: the elements are bit patterns.
+      return Uint16Array;
     default:
       throw new RangeError(`${TruIdentifier[element] ?? element} is not a tensor element type.`);
   }
@@ -115,6 +118,7 @@ const DTYPES: ReadonlyArray<readonly [TruIdentifier, string]> = [
   [TruIdentifier.UInt64, "uint64"],
   [TruIdentifier.Int64, "int64"],
   [TruIdentifier.Float16, "float16"],
+  [TruIdentifier.BFloat16, "bfloat16"],
   [TruIdentifier.Float32, "float32"],
   [TruIdentifier.Float64, "float64"],
 ];
@@ -185,6 +189,79 @@ export function toFloat16Bits(value: number): number {
   return sign | ((exponent + 15) << 10) | (significand - 1024);
 }
 
+/**
+ * The bfloat16 bit pattern nearest to `value`, a tie going to the even
+ * significand (docs/tensor-bfloat16.md). A magnitude of 2^128 - 2^119 or more
+ * is an infinity, a magnitude below half the smallest subnormal is a zero that
+ * keeps its sign, and a NaN is the quiet NaN `0x7FC0`. The conversion is from
+ * the double directly, so it does not round twice as one through
+ * `Math.fround` would.
+ */
+export function toBFloat16Bits(value: number): number {
+  if (value !== value) return 0x7fc0;
+
+  float64Scratch[0] = value;
+  const high = float64Words[float64HighWord];
+  const sign = (high >>> 31) << 15;
+  const magnitude = Math.abs(value);
+
+  if (magnitude === 0) return sign;
+  // Halfway between the largest finite value, (2 - 2^-7) * 2^127, and 2^128; the tie goes up.
+  if (magnitude >= 3.39617752923046e38) return sign | 0x7f80;
+  // Below 2^-126 the result is subnormal: a count of 2^-133 units. A count
+  // that rounds up to 128 is the smallest normal number, which is the same bits.
+  if (magnitude < 1.1754943508222875e-38) return sign | roundHalfEven(magnitude * 2 ** 133);
+
+  // A normal double, so its exponent field is the exponent. Scaling by a power
+  // of two is exact; the significand lands in [128, 256].
+  let exponent = ((high >>> 20) & 0x7ff) - 1023;
+  let significand = roundHalfEven(magnitude * 2 ** (7 - exponent));
+  if (significand === 256) {
+    significand = 128;
+    exponent++;
+  }
+  return sign | ((exponent + 127) << 7) | (significand - 128);
+}
+
+const float32Scratch = new Float32Array(1);
+const float32Word = new Uint32Array(float32Scratch.buffer);
+
+/** The value of a bfloat16 bit pattern. Exact: every bfloat16 is a binary32. */
+export function fromBFloat16Bits(bits: number): number {
+  float32Word[0] = (bits & 0xffff) << 16;
+  return float32Scratch[0];
+}
+
+/** The bfloat16 bits of binary32 bits: round to nearest even; a NaN keeps its sign and top payload bits. */
+function bfloat16OfSingleBits(single: number): number {
+  if ((single & 0x7f800000) === 0x7f800000 && (single & 0x7fffff) !== 0) {
+    const nan = single >>> 16;
+    // Keep it a NaN even when the payload's top seven bits are zero.
+    return (nan & 0x7f) === 0 ? nan | 1 : nan;
+  }
+  const rest = single & 0xffff;
+  const result = single >>> 16;
+  return rest > 0x8000 || (rest === 0x8000 && (result & 1) !== 0) ? result + 1 : result;
+}
+
+/**
+ * The elements of a `BFloat16` tensor for `values`: each rounded to nearest,
+ * ties to even. A NaN keeps its sign and the top seven bits of its payload.
+ */
+export function bfloat16FromFloat32(values: Float32Array): Uint16Array {
+  const words = new Uint32Array(values.buffer, values.byteOffset, values.length);
+  const bits = new Uint16Array(values.length);
+  for (let i = 0; i < words.length; i++) bits[i] = bfloat16OfSingleBits(words[i]);
+  return bits;
+}
+
+/** The values of bfloat16 bit patterns, such as the data of a `BFloat16` tensor. Exact. */
+export function bfloat16ToFloat32(bits: Uint16Array): Float32Array {
+  const words = new Uint32Array(bits.length);
+  for (let i = 0; i < bits.length; i++) words[i] = bits[i] << 16;
+  return new Float32Array(words.buffer);
+}
+
 const INTEGER_RANGES: Partial<Record<TruIdentifier, readonly [number, number]>> = {
   [TruIdentifier.UInt8]: [0, 0xff],
   [TruIdentifier.Int8]: [-0x80, 0x7f],
@@ -232,6 +309,7 @@ interface ElementWriter {
  *   (a safe integer for the 64-bit types), or a `bigint` within the range;
  * - `Float32` and `Float64` take a number, which is rounded to the type;
  * - `Float16` takes a number, converted by {@link toFloat16Bits};
+ * - `BFloat16` takes a number, converted by {@link toBFloat16Bits};
  * - `Bool` takes `true`/`false`, or a number: 0 is false, anything else true.
  *
  * A NaN, which JSON cannot write but a caller's array can hold, is stored as
@@ -323,6 +401,15 @@ function elementWriter(element: TruIdentifier, count: number): ElementWriter {
           const given = number(value);
           if (given !== given) bits[index] = 0x7ff8000000000000n;
           else data[index] = given;
+        },
+      };
+    }
+    case TruIdentifier.BFloat16: {
+      const data = new Uint16Array(buffer);
+      return {
+        data,
+        set(index, value) {
+          data[index] = toBFloat16Bits(number(value));
         },
       };
     }
@@ -451,13 +538,16 @@ const NOT_A_STORED_TENSOR = "The bytes are not a stored tensor.";
  * (C) order (docs/tensor-type.md). On the wire it is one descriptor and one
  * contiguous block of little-endian elements.
  *
- * `data` is the typed array of the element type. Two element types share an
+ * `data` is the typed array of the element type. Three element types share an
  * array type with another, which is why the element is stated explicitly:
  *
  * - `Bool` is a `Uint8Array` holding 0 and 1;
  * - `Float16` is a `Float16Array` where the host has one, otherwise a
  *   `Uint16Array` of IEEE-754 binary16 bit patterns. Both are accepted on
  *   every host.
+ * - `BFloat16` is a `Uint16Array` of bfloat16 bit patterns, the same array
+ *   type as `UInt16`; {@link bfloat16FromFloat32} and
+ *   {@link bfloat16ToFloat32} convert.
  *
  * 64-bit integers use `BigInt64Array` and `BigUint64Array`.
  */

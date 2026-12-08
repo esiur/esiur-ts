@@ -379,8 +379,9 @@ describe("member indexes above 255 over a connection", () => {
 
   it("takes an index as an integer of any width, and anything else as an unknown index", async () => {
     const { id, client } = await pair();
+    // [ResourceId, Index, Arguments, Leases] (docs/tensor-arguments.md, "Call requests").
     const invoke = (index: unknown): PromiseLike<unknown> =>
-      client.sendRequest(EpPacketRequest.InvokeFunction, id, index, [1]);
+      client.sendRequest(EpPacketRequest.InvokeFunction, id, index, [1], null);
 
     // Unsigned and narrowed, signed, and wider than it needs to be.
     expect(await invoke(u16(299))).toBe(300);

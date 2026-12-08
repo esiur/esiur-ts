@@ -14,7 +14,7 @@ import { EpMemberUnavailableError } from "./EpMemberUnavailableError.js";
 import { adaptContract } from "./contractBinding.js";
 import { castArguments, castPropertyValue } from "../resource/declaredValues.js";
 import type { ResourceJournalPage, ResourceJournalQuery } from "../resource/ResourceJournal.js";
-import type { EpConnection } from "./EpConnection.js";
+import type { EpCallOptions, EpConnection } from "./EpConnection.js";
 import { Tensor } from "../data/Tensor.js";
 import { describeTensorMismatch } from "../data/TensorCast.js";
 import { TensorRegion, describeMissingRegion, readRegionOffset, regionFits } from "../data/TensorRegion.js";
@@ -1516,11 +1516,22 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
   /** Invoke a remote function by index. Used by generated EpResource stubs. */
   protected _Invoke(index: number, args: unknown = []): AsyncReply {
-    return this.requireConnection().invokeWithArguments(
+    return this.requireConnection().invokeWith(
       this.instanceId,
       index,
       this.castArguments(index, normalizeArguments(args)),
+      this.callOptions(index, {}),
     );
+  }
+
+  /**
+   * The options of a call to function `index`: its declared return type and name, which the
+   * heads of a leased result are checked against before any read (docs/tensor-arguments.md,
+   * "Caller", step 4).
+   */
+  private callOptions(index: number, options: EpCallOptions): EpCallOptions {
+    const fn = this.declaredTypeDef.getFunctionByIndex(index);
+    return fn ? { returnType: fn.returnType, functionName: fn.name, ...options } : options;
   }
 
   /** Older generated-stub alias for invoking by positional argument array. */
@@ -1676,12 +1687,22 @@ export class EpResource implements IResource, IDynamicRegionResource {
   }
 
   /** Invoke a remote function by index — the same path the ergonomic proxy's function-call trap uses. */
-  invoke(index: number, args: unknown[]): AsyncReply {
-    return this.connection.invoke(
+  invoke(index: number, args: unknown[], options: EpCallOptions = {}): AsyncReply {
+    return this.connection.invokeWith(
       this.instanceId,
       index,
-      ...(this.castArguments(index, args) as unknown[]),
+      this.castArguments(index, args) as unknown[],
+      this.callOptions(index, options),
     );
+  }
+
+  /**
+   * Invoke a remote function by index with the handle API (docs/tensor-arguments.md, "Caller",
+   * step 5): a leased result resolves with a `TensorLease` in place of each leased tensor, and
+   * nothing is read. Releasing the handles is the caller's job.
+   */
+  invokeLeased(index: number, args: unknown[]): AsyncReply {
+    return this.invoke(index, args, { leased: true });
   }
 }
 
