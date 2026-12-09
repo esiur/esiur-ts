@@ -21,7 +21,10 @@
     "skipLibCheck": true,
     "resolveJsonModule": true,
 
-    "types": ["node"]
+    "types": ["node"],
+
+    // The examples import the package by its name.
+    "paths": { "esiur": ["./src/index.ts"] }
   },
-  "include": ["src", "test", "tsup.config.ts", "vitest.config.ts"]
+  "include": ["src", "test", "examples", "tsup.config.ts", "vitest.config.ts"]
 }
