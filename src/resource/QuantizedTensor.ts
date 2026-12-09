@@ -9,6 +9,8 @@ import { TensorHead } from "../data/TensorHead.js";
 import { TensorDeclarationError } from "../data/TensorCast.js";
 import { TruTensor } from "../data/Tru.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
+import { Int128 } from "../data/Int128.js";
+import { UInt128 } from "../data/UInt128.js";
 import { QUANTIZED_TENSOR_TYPEDEF_ID, registerWellKnownClass } from "../data/wellKnown.js";
 import type { LeaseRef } from "../data/LeaseRef.js";
 import type { TensorLease } from "../protocol/EpConnectionLeases.js";
@@ -122,6 +124,59 @@ function fail(message: string): never {
   throw new QuantizedTensorError(`QuantizedTensor ${message}`);
 }
 
+/** The integer fields of a record after rule 0, as plain numbers. */
+interface IntegerFields {
+  readonly axis: number | null;
+  readonly blockSize: number;
+  readonly packing: number;
+  readonly width: number;
+}
+
+/** A value that is not an integer, named by its text (rule 0 pins no text for it). */
+function describeValue(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    return typeof value;
+  }
+}
+
+/**
+ * Rule 0 for one field: the value, whatever type it was decoded as, is an integer from 0 to
+ * `maximum` (`Null` too where `nullable`). A `number`, a `bigint`, and an `Int128` or `UInt128`
+ * pass by value; the result is a plain number.
+ */
+function integerField(name: string, value: unknown, maximum: number, nullable: boolean): number | null {
+  const range = `${nullable ? "null or " : ""}an integer from 0 to ${maximum}`;
+  if (value === null || value === undefined) {
+    if (nullable) return null;
+    fail(`\`${name}\` must be ${range}, not Null.`);
+  }
+  let integer: bigint | null = null;
+  if (typeof value === "number") {
+    if (Number.isInteger(value)) integer = BigInt(value);
+  } else if (typeof value === "bigint") {
+    integer = value;
+  } else if (value instanceof Int128 || value instanceof UInt128) {
+    integer = value.value;
+  }
+  if (integer !== null && integer >= 0n && integer <= BigInt(maximum)) return Number(integer);
+  fail(`\`${name}\` must be ${range}, not ${integer !== null ? integer.toString() : describeValue(value)}.`);
+}
+
+/**
+ * Rule 0 of "Validation": `Axis`, `BlockSize`, `Packing` and `Width` in that order, by value, so a
+ * field a peer sent as another integer type passes when its value is in range.
+ */
+function integerFields(record: QuantizedTensor): IntegerFields {
+  const fields = record as unknown as { [name: string]: unknown };
+  const axis = integerField("Axis", fields.Axis, 255, true);
+  const blockSize = integerField("BlockSize", fields.BlockSize, 4294967295, false)!;
+  const packing = integerField("Packing", fields.Packing, 255, false)!;
+  const width = integerField("Width", fields.Width, 4294967295, false)!;
+  return { axis, blockSize, packing, width };
+}
+
 /** A reader of a tensor's elements as numbers, every element type widened exactly. */
 function numbersOf(tensor: Tensor): (index: number) => number {
   const data = tensor.data as ArrayLike<number | bigint>;
@@ -169,6 +224,11 @@ function float4E2M1ToNumber(code: number): number {
  *
  * A record is checked by {@link validate} where a value meets a member, never by the parser, and
  * it is not copied when it is set: it must not be changed in place afterwards.
+ *
+ * A decoded record keeps its fields as the wire gave them: a peer may send `BlockSize` as a
+ * `UInt64` (a `bigint` here), `Packing` as an `Int16`, or `Null` in a field the definition does
+ * not make nullable. Rule 0 of {@link validate} checks them by value, and the helpers read them
+ * as plain numbers only after it.
  */
 export class QuantizedTensor extends Record {
   /** The dimension of the logical shape the scale runs along; `null` when the scale is per tensor. */
@@ -199,14 +259,19 @@ export class QuantizedTensor extends Record {
 
   /**
    * Checks the record by the rules of "Validation", in their order, from the element types and
-   * shapes alone: no element is read. A field that is a `TensorLease` or a `LeaseRef` is checked
-   * by the element and shape of its head. For a packing code this library does not know, the
+   * shapes alone: no element is read. Rule 0 comes first: `Axis` (`null` or 0 to 255),
+   * `BlockSize` (0 to 4294967295), `Packing` (0 to 255) and `Width` (0 to 4294967295) hold
+   * integers in range, of whatever integer type they were decoded as. A field that is a
+   * `TensorLease` or a `LeaseRef` is checked by the element and shape of its head. For a packing code this library does not know, the
    * check is reduced to rule 1, `Values` of `UInt8` with rank 1 or more, `Width` 0 only for an
    * empty last dimension, and rule 3.
    *
    * @throws QuantizedTensorError with the message of the first rule that fails
    */
   validate(): void {
+    // Rule 0: the integer fields, whatever integer type they were decoded as.
+    const { axis, blockSize, packing, width } = integerFields(this);
+
     // Rule 1: the element of Values.
     const values = shapeOf(this.Values);
     if (values === null) fail("`Values` must be a tensor of a quantized element type, not Null.");
@@ -215,8 +280,6 @@ export class QuantizedTensor extends Record {
       fail(`\`Values\` must be a tensor of a quantized element type, not ${TruIdentifier[values.element]}.`);
 
     // Rule 2: the packing and the width.
-    const packing = this.Packing ?? 0;
-    const width = this.Width ?? 0;
     const known = packing < PACKING_NAMES.length;
     const named = known ? `packing ${PACKING_NAMES[packing]}` : `packing ${packing}`;
     let logical: readonly number[] = values.shape;
@@ -243,14 +306,12 @@ export class QuantizedTensor extends Record {
     // The field is declared Tensor<Float32>; a scale of another element, which only a record built
     // in code can hold, is refused with the same message rather than widened unrounded.
     if (scale.element !== TruIdentifier.Float32) fail(`\`Scale\` must be a tensor of Float32, not ${scale.text}.`);
-    const axis = this.Axis ?? null;
     if (axis !== null && axis >= logical.length)
       fail(`\`Axis\` ${axis} is outside values of rank ${logical.length}.`);
 
     if (!known) return;
 
     // Rule 4: the scale has one of the three forms, chosen by its rank and the block size.
-    const blockSize = this.BlockSize ?? 0;
     if (scale.shape.length === 0) {
       if (axis !== null || blockSize !== 0)
         fail("`Scale` of rank 0 must have a null `Axis` and block size 0.");
@@ -300,15 +361,12 @@ export class QuantizedTensor extends Record {
    */
   dequantize(): Tensor {
     this.validate();
-    const packing = this.Packing ?? 0;
+    const { axis, blockSize, packing, width } = integerFields(this);
     if (packing >= PACKING_NAMES.length) throw new Error(`Packing ${packing} is not known here.`);
 
     const values = loaded(this.Values, "Values")!;
     const scale = loaded(this.Scale, "Scale")!;
     const zeroPoint = loaded(this.ZeroPoint, "ZeroPoint");
-    const axis = this.Axis ?? null;
-    const blockSize = this.BlockSize ?? 0;
-    const width = this.Width ?? 0;
 
     const logical = packing === 0 ? [...values.shape] : [...values.shape.slice(0, -1), width];
     let count = 1;

@@ -230,6 +230,122 @@ describe("validate", () => {
   });
 });
 
+describe("validate, rule 0: the integer fields by value", () => {
+  /** Blocked [4, 6] on axis 1, block size 4, a scale of [4, 2]. */
+  const blocked = (): QuantizedTensor =>
+    new QuantizedTensor({
+      Axis: 1,
+      BlockSize: 4,
+      Scale: f32([4, 2], [0.5, 2, 0.25, 4, 1, 0.125, 3, 0.1]),
+      Values: i8([4, 6], Array.from({ length: 24 }, (_, i) => i * 5 - 60)),
+    });
+  /** Sets a field to a value of any type, as a decoded record can hold it. */
+  const withField = (record: QuantizedTensor, name: "Axis" | "BlockSize" | "Packing" | "Width", value: unknown) => {
+    (record as unknown as { [key: string]: unknown })[name] = value;
+    return record;
+  };
+  const UNSIGNED_32 = "an integer from 0 to 4294967295";
+
+  it("takes a bigint BlockSize in range, which validates and dequantizes as the number would", () => {
+    const expected = blocked().dequantize();
+    const record = withField(blocked(), "BlockSize", 4n);
+    expect(() => record.validate()).not.toThrow();
+    expect(record.dequantize().toBytes()).toEqual(expected.toBytes());
+    // As decoded from a UInt64 on the wire; the field keeps the bigint.
+    const bytes = compose(blocked());
+    const read = parse(bytes) as QuantizedTensor;
+    withField(read, "BlockSize", 4n);
+    withField(read, "Axis", 1n);
+    expect(read.dequantize().toBytes()).toEqual(expected.toBytes());
+    expect(read.BlockSize).toBe(4n);
+  });
+
+  it("refuses a bigint out of range, written in decimal", () => {
+    expect(() => withField(blocked(), "BlockSize", 2n ** 32n).validate()).toThrow(
+      `QuantizedTensor \`BlockSize\` must be ${UNSIGNED_32}, not 4294967296.`,
+    );
+    expect(() => withField(blocked(), "BlockSize", 2n ** 64n - 1n).validate()).toThrow(
+      `QuantizedTensor \`BlockSize\` must be ${UNSIGNED_32}, not 18446744073709551615.`,
+    );
+    expect(() => withField(blocked(), "Axis", -1n).validate()).toThrow(
+      "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not -1.",
+    );
+  });
+
+  it("refuses negative, fractional, non-finite, boolean and string fields", () => {
+    const cases: Array<["Axis" | "BlockSize" | "Packing" | "Width", unknown, string]> = [
+      ["Axis", -1, "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not -1."],
+      ["Axis", 256, "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 256."],
+      ["Axis", 0.5, "QuantizedTensor `Axis` must be null or an integer from 0 to 255, not 0.5."],
+      ["Packing", -3, "QuantizedTensor `Packing` must be an integer from 0 to 255, not -3."],
+      ["Packing", 1.5, "QuantizedTensor `Packing` must be an integer from 0 to 255, not 1.5."],
+      ["Packing", true, "QuantizedTensor `Packing` must be an integer from 0 to 255, not "],
+      ["BlockSize", NaN, `QuantizedTensor \`BlockSize\` must be ${UNSIGNED_32}, not `],
+      ["BlockSize", Infinity, `QuantizedTensor \`BlockSize\` must be ${UNSIGNED_32}, not `],
+      ["Width", "3", `QuantizedTensor \`Width\` must be ${UNSIGNED_32}, not `],
+      ["Width", 2 ** 32, `QuantizedTensor \`Width\` must be ${UNSIGNED_32}, not 4294967296.`],
+      ["Width", 1e21, `QuantizedTensor \`Width\` must be ${UNSIGNED_32}, not 1000000000000000000000.`],
+    ];
+    for (const [name, value, start] of cases) {
+      let message = "";
+      try {
+        withField(blocked(), name, value).validate();
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message.startsWith(start), `${name} ${String(value)}: ${message}`).toBe(true);
+      expect(message.endsWith("."), message).toBe(true);
+    }
+  });
+
+  it("refuses Null in a field other than Axis, before any other rule", () => {
+    for (const name of ["BlockSize", "Packing", "Width"] as const)
+      for (const value of [null, undefined]) {
+        const record = withField(blocked(), name, value);
+        const range = name === "Packing" ? "an integer from 0 to 255" : UNSIGNED_32;
+        expect(() => record.validate()).toThrow(`QuantizedTensor \`${name}\` must be ${range}, not Null.`);
+        expect(() => record.dequantize()).toThrow(`QuantizedTensor \`${name}\` must be ${range}, not Null.`);
+      }
+    // A record that breaks rule 1 too is refused by rule 0 first.
+    const both = withField(new QuantizedTensor({ Scale: f32([], [1]) }), "Width", null);
+    expect(() => both.validate()).toThrow("QuantizedTensor `Width` must be an integer from 0 to 4294967295, not Null.");
+    expect(() => withField(perChannel(), "Axis", undefined).validate()).toThrow("needs an `Axis`");
+  });
+
+  it("checks the fields in the order Axis, BlockSize, Packing, Width", () => {
+    const record = blocked();
+    withField(record, "Width", -1);
+    withField(record, "Packing", -1);
+    withField(record, "BlockSize", -1);
+    withField(record, "Axis", -1);
+    expect(() => record.validate()).toThrow("`Axis`");
+    withField(record, "Axis", 1);
+    expect(() => record.validate()).toThrow("`BlockSize`");
+    withField(record, "BlockSize", 4);
+    expect(() => record.validate()).toThrow("`Packing`");
+    withField(record, "Packing", 0);
+    expect(() => record.validate()).toThrow("`Width`");
+  });
+
+  it("composes a field out of range as it was received, never narrowed to the declared type", () => {
+    for (const [name, value] of [
+      ["Packing", 300],
+      ["BlockSize", -1],
+      ["Width", 2 ** 32],
+      ["Width", 2n ** 64n - 1n],
+      ["Axis", 1.5],
+      ["Packing", null],
+    ] as const) {
+      // The value is kept; a number beyond 32 bits comes back as a bigint, as a UInt64 decodes.
+      const read = parse(compose(withField(blocked(), name, value))) as QuantizedTensor;
+      expect(String(read[name]), `${name} ${String(value)}`).toBe(String(value));
+    }
+    // In range, the field is written as its declared type.
+    const record = withField(withField(blocked(), "BlockSize", 4n), "Axis", 1n);
+    expect(hex(compose(record))).toBe(hex(compose(blocked())));
+  });
+});
+
 describe("dequantize", () => {
   it("evaluates in binary64 and rounds once to Float32", () => {
     // 16777217 × 3 = 50331651: 50331652 by this rule, 50331648 in Float32 throughout.

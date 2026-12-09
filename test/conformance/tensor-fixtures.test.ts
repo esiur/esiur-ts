@@ -115,7 +115,9 @@ import { composeForSignature, name64, signatureOf } from "../../src/data/typeDef
  * to `hex`, read back and dequantize to Float32 bits; `quantizedAccepts` holds
  * declarations and values a member accepts; `quantizedRejects` holds records
  * that decode and fail validation with `message`, a record nested in a list,
- * which nothing checks, and references that fail to parse.
+ * which nothing checks, and references that fail to parse; `quantizedFields`
+ * holds records whose integer fields are sent as other types (rule 0), refused
+ * with `message` or equal to a `quantized` record.
  */
 
 type ElementName =
@@ -525,6 +527,13 @@ interface TensorFixture {
     | { name: string; kind: "nested"; hex: string; fields: QuantizedFields; message: null; reason: string }
     | { name: string; kind: "reference"; hex: string; message: string }
   >;
+  /** Records whose integer fields are sent as other types than the declared ones (rule 0). */
+  quantizedFields: Array<{
+    name: string;
+    hex: string;
+    message: string | null;
+    dequantized: { shape: number[]; data: string } | null;
+  }>;
 }
 
 /** The fields of a QuantizedTensor as the quantized sections write them; a tensor is `{ dtype, shape, data }`. */
@@ -2785,6 +2794,54 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         expect(messages.some((message) => pattern.test(message)), String(pattern)).toBe(true);
       expect(fixture.quantizedRejects.some((entry) => entry.kind === "nested")).toBe(true);
       expect(fixture.quantizedRejects.some((entry) => entry.kind === "reference" && entry.hex === "4602ffffffffffffff")).toBe(true);
+    });
+  });
+
+  describe("quantized fields (rule 0)", () => {
+    // The outcomes at the member boundary of a record refused by rule 0 are those of quantizedRejects.
+    const outcomes = fixture.quantizedRejects.flatMap((entry) => (entry.kind === "record" ? [entry.outcomes] : []))[0];
+
+    it.each(fixture.quantizedFields)("$name", (entry) => {
+      // The parser never validates and keeps each field as the wire gave it.
+      const read = parse(bytes(entry.hex)) as QuantizedTensor;
+      expect(read).toBeInstanceOf(QuantizedTensor);
+      if (entry.message !== null) {
+        expect(() => read.validate()).toThrow(entry.message);
+        expect(() => read.dequantize()).toThrow(entry.message);
+        expect(entry.dequantized).toBeNull();
+        // Composed again, as a relay forwards it, the record is written as it was received.
+        expect(hex(compose(read))).toBe(entry.hex);
+        expect(outcomes.argument.code).toBe(ExceptionCode.RuntimeException);
+        expect(outcomes.reply.code).toBe(ExceptionCode.RuntimeException);
+      } else {
+        expect(() => read.validate()).not.toThrow();
+        const real = read.dequantize();
+        expect(real.element).toBe(TruIdentifier.Float32);
+        expect({ shape: [...real.shape], data: hex(real.toBytes()) }).toEqual(entry.dequantized);
+        // The same record with the declared types: one of the quantized entries.
+        const twin = fixture.quantized.find((candidate) => candidate.hex === hex(compose(read)));
+        expect(twin, "a quantized entry with the declared types").toBeDefined();
+        expect(twin!.dequantized).toEqual(entry.dequantized);
+      }
+    });
+
+    it("has the entries of the document", () => {
+      expect(fixture.quantizedFields.map((entry) => entry.name)).toEqual([
+        "axis-uint16-300",
+        "packing-uint16-300",
+        "blocksize-int8-minus-1",
+        "width-uint64-2pow32",
+        "blocksize-null",
+        "width-null",
+        "packing-null",
+        "axis-int8-blocksize-uint64",
+        "width-uint16",
+      ]);
+      for (const entry of fixture.quantizedFields)
+        expect(Object.keys(entry)).toEqual(["name", "hex", "message", "dequantized"]);
+      expect(fixture.quantizedFields.find((entry) => entry.name === "width-null")!.message).toBe(
+        "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not Null.",
+      );
     });
   });
 });

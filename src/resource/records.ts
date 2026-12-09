@@ -11,7 +11,7 @@ import { composeInternal, registerComposer } from "../data/Codec.js";
 import { castContained, isCastDeclaration } from "../data/TensorCast.js";
 import { merge } from "../data/DC.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
-import { UInt8, UInt32 } from "../data/widths.js";
+import { Int64, UInt8, UInt32, UInt64 } from "../data/widths.js";
 import { wellKnownTypeDefByType } from "../data/wellKnown.js";
 import type { ITypeDef } from "../data/types/ITypeDef.js";
 import type { LocalTypeDef } from "./typedef.js";
@@ -32,12 +32,27 @@ export function isRecord(value: unknown): value is Record {
 /**
  * A field of a well-known record declared as an unsigned integer, written as that type: a number
  * carries no width and would compose as a signed `Int8` (docs/tensor-quantized.md, "QuantizedTensor").
+ *
+ * Only an integer the declared type holds is written as it. A decoded record keeps its fields as
+ * the wire gave them, and a relay forwards it unchecked, so any other value is written as it was
+ * received, never narrowed: an integer out of range as the narrowest integer type that holds it
+ * (`Packing` 300 as `UInt16`, `BlockSize` -1 as `Int8`), anything else (`Null`, a fraction, a
+ * `Bool`, a string) by the general composer. The node that binds the record then refuses it by
+ * rule 0 of "Validation" with the value that was sent.
  */
 function wellKnownField(declared: Tru | undefined, value: unknown): unknown {
-  if (typeof value !== "number" || !declared) return value;
-  if (declared.identifier === TruIdentifier.UInt8) return new UInt8(value);
-  if (declared.identifier === TruIdentifier.UInt32) return new UInt32(value);
-  return value;
+  if (!declared) return value;
+  const maximum =
+    declared.identifier === TruIdentifier.UInt8 ? 0xff : declared.identifier === TruIdentifier.UInt32 ? 0xffff_ffff : null;
+  if (maximum === null) return value;
+  let integer: bigint;
+  if (typeof value === "number" && Number.isSafeInteger(value)) integer = BigInt(value);
+  else if (typeof value === "bigint") integer = value;
+  else return value;
+  if (integer >= 0n && integer <= BigInt(maximum))
+    return maximum === 0xff ? new UInt8(Number(integer)) : new UInt32(Number(integer));
+  if (integer < 0n) return integer >= -(1n << 63n) ? new Int64(integer) : value;
+  return integer < 1n << 64n ? new UInt64(integer) : value;
 }
 
 /**

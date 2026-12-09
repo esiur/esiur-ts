@@ -509,6 +509,45 @@ describe("validation on receipt", () => {
     expect(node.quantizer.weights).toBe(weights);
   });
 
+  // Rule 0: integer fields sent as other types. A record sent unchecked is written as it was
+  // decoded, never narrowed to the declared types, so the node sees the value that was sent.
+  it("refuses each record of the fixture's quantizedFields that breaks rule 0, and takes the ones in range", async () => {
+    const fixture = JSON.parse(
+      readFileSync(new URL("../conformance/fixtures/tensor-v1.json", import.meta.url), "utf8"),
+    ) as { quantizedFields: Array<{ name: string; hex: string; message: string | null }> };
+    const refused = fixture.quantizedFields.filter((entry) => entry.message !== null);
+    expect(refused.length).toBeGreaterThanOrEqual(7);
+
+    const node = await startNode();
+    const weights = node.quantizer.weights;
+    for (const entry of fixture.quantizedFields) {
+      const read = () => parse(Uint8Array.from(Buffer.from(entry.hex, "hex"))) as QuantizedTensor;
+      const label = { entry: entry.name };
+      if (entry.message === null) {
+        // In range: an argument and a return value go through and dequantize the same.
+        const expected = Array.from(read().dequantize().toBytes());
+        node.quantizer.received.length = 0;
+        await node.remote.negate(read());
+        expect(Array.from((node.quantizer.received[0] as QuantizedTensor).dequantize().toBytes()), entry.name).toEqual(expected);
+        node.quantizer.received.length = 0;
+        node.quantizer.result = read();
+        expect(Array.from((await node.remote.make()).dequantize().toBytes()), entry.name).toEqual(expected);
+        continue;
+      }
+      expect(() => node.remote.negate(read()), entry.name).toThrow(entry.message);
+      expect({ ...label, error: await failure(node.remote.negate(unchecked(read()))) }).toMatchObject({ ...label, error: refusal(entry.message) });
+      expect({ ...label, error: await failure(node.client.set(node.id, node.prop("weights"), read())) }).toMatchObject({
+        ...label,
+        error: refusal(entry.message),
+      });
+      node.quantizer.result = read();
+      expect({ ...label, error: await failure(node.remote.make()) }).toMatchObject({ ...label, error: refusal(entry.message) });
+      node.quantizer.result = unchecked(read());
+      expect({ ...label, error: await failure(node.remote.make()) }).toMatchObject({ ...label, error: refusal(entry.message) });
+    }
+    expect(node.quantizer.weights).toBe(weights);
+  });
+
   it("answers an argument that breaks the rules with Execution RuntimeException", async () => {
     const node = await startNode();
     expect(await failure(node.remote.negate(unchecked(broken())))).toMatchObject(refusal(BROKEN));

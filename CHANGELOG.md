@@ -70,6 +70,10 @@
   in the range is refused (`TypeDef 18446744073709551361 is well-known and is never taken from a
   peer.`), and so are `RemoteType64` with such an id and an id with no built-in definition. A class
   or enum named `Esiur.QuantizedTensor` is refused.
+- **Rule 0 of `QuantizedTensor` validation.** `Axis`, `BlockSize`, `Packing` and `Width` are
+  judged by value before the other rules: any integer type in its declared range passes, and
+  anything else is refused with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not
+  300.`` and the like. The fixture gains `quantizedFields` (9 entries, 1019 in all). This also fixes a `TypeError` on a `BlockSize` received as `UInt64`, and the record composer now writes a decoded field that is out of range as it was received instead of wrapping it.
 - **Validation at the member boundary.** `validate()` checks the shapes and element types of the
   fields, never the elements, and throws `QuantizedTensorError` (a `TensorDeclarationError`) with
   the rule's message. It runs on a top-level record when a property is set, an event is emitted, a

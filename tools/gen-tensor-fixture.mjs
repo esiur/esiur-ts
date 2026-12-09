@@ -42,9 +42,9 @@
 // and ends, which tensors a sender leases, the messages a receiver refuses and
 // packet sequences with the outcome the connection gives them.
 //
-// The quantized sections (wellKnown, quantized, quantizedAccepts, quantizedRejects:
-// docs/tensor-quantized.md) hold the built-in definition of Esiur.QuantizedTensor
-// and records of it with their bytes, fields and dequantized values; the
+// The quantized sections (wellKnown, quantized, quantizedAccepts, quantizedRejects,
+// quantizedFields: docs/tensor-quantized.md) hold the built-in definition of
+// Esiur.QuantizedTensor and records of it with their bytes, fields and dequantized values; the
 // reference here composes them byte by byte and dequantizes them element by
 // element in the document's evaluation order.
 
@@ -5938,19 +5938,22 @@ const qTensor = (element, shape, values) => ({ dtype: DTYPES[element], shape, da
 const qBits = (element, shape, bits) => ({ dtype: DTYPES[element], shape, data: hex(bits) });
 const qRecord = (fields) => ({ Axis: null, BlockSize: 0, Packing: 0, Scale: null, Values: null, Width: 0, ZeroPoint: null, ...fields });
 
-/** Reference encoding of a record: Typed, LocalType64 and the id, then the fields in order. */
-function referenceQuantized(record) {
+/**
+ * Reference encoding of a record: Typed, LocalType64 and the id, then the fields in order. `raw`
+ * gives the bytes of an integer field written as some other TDU than its declared type (rule 0).
+ */
+function referenceQuantized(record, raw = {}) {
   const field = (tensor) => (tensor === null ? [0x00] : tensorValue(ELEMENT_OF_DTYPE[tensor.dtype], tensor.shape, bytesOf(tensor.data)));
   return tdu(
     TYPED,
     concat(
       referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID),
-      record.Axis === null ? [0x00] : unsigned(BigInt(record.Axis)),
-      unsigned(BigInt(record.BlockSize)),
-      unsigned(BigInt(record.Packing)),
+      raw.Axis ?? (record.Axis === null ? [0x00] : unsigned(BigInt(record.Axis))),
+      raw.BlockSize ?? unsigned(BigInt(record.BlockSize)),
+      raw.Packing ?? unsigned(BigInt(record.Packing)),
       field(record.Scale),
       field(record.Values),
-      unsigned(BigInt(record.Width)),
+      raw.Width ?? unsigned(BigInt(record.Width)),
       field(record.ZeroPoint),
     ),
   );
@@ -6345,6 +6348,86 @@ for (const [name, bytes, message] of [
   quantizedRejects.push({ name, kind: "reference", hex: hex(bytes), message });
 }
 
+// ---- quantizedFields ------------------------------------------------------------
+
+// docs/tensor-quantized.md, rule 0 of "Validation": a record of a `quantized` entry with integer
+// fields written as other types than the declared ones. Rule 0 goes by value: a field in range
+// is the record it would be with the declared types, and one out of range, or a Null where the
+// field is not nullable, is refused by rule 0 before any other rule. Each record is otherwise
+// valid (its `quantized` entry is), so rule 0 is its first failure.
+
+/** The TDUs an integer field is written as here. */
+const fieldTdu = {
+  null: () => [0x00],
+  int8: (value) => [0x09, ...littleEndian(BigInt.asUintN(8, BigInt(value)), 1)],
+  uint16: (value) => [0x10, ...littleEndian(BigInt(value), 2)],
+  uint64: (value) => [0x20, ...littleEndian(BigInt(value), 8)],
+};
+
+const quantizedFields = [];
+/**
+ * `base` names the `quantized` entry; `raw` gives the bytes of each changed field, `decoded` what
+ * the library reads it as, and `message` the refusal (without its prefix) or null.
+ */
+function addQuantizedField(name, base, raw, decoded, message) {
+  const entry = quantized.find((candidate) => candidate.name === base);
+  if (!entry || entry.dequantized === null) throw new Error(`quantizedFields/${name}: no quantized entry ${base}.`);
+  const bytes = referenceQuantized(entry.fields, raw);
+  const encoded = hex(bytes);
+  if (encoded === entry.hex) throw new Error(`quantizedFields/${name}: the bytes are those of ${base}.`);
+  // The parser keeps each field as the wire gave it.
+  const read = Codec.parse(Uint8Array.from(bytes));
+  const tagged = taggedQuantized(read);
+  for (const key of ["Scale", "Values", "ZeroPoint"])
+    if (!same(tagged[key], entry.fields[key])) throw new Error(`quantizedFields/${name}: the library reads another ${key}.`);
+  for (const key of ["Axis", "BlockSize", "Packing", "Width"]) {
+    const expected = key in decoded ? decoded[key] : entry.fields[key];
+    if (read[key] !== expected) throw new Error(`quantizedFields/${name}: the library reads ${key} as ${String(read[key])}.`);
+  }
+  if (message !== null) {
+    const said = thrownNow(() => read.validate());
+    if (said !== `QuantizedTensor ${message}`) throw new Error(`quantizedFields/${name}: the library says ${said}.`);
+    if (thrownNow(() => read.dequantize()) !== said) throw new Error(`quantizedFields/${name}: dequantize does not validate first.`);
+    // A relay forwards the record as it was received, never narrowed to the declared types.
+    if (hex(Codec.compose(read)) !== encoded) throw new Error(`quantizedFields/${name}: the library composes it otherwise.`);
+  } else {
+    if (thrownNow(() => read.validate()) !== null) throw new Error(`quantizedFields/${name}: the library refuses it: ${thrownNow(() => read.validate())}`);
+    const produced = read.dequantize();
+    const actual = { shape: [...produced.shape], data: hex(produced.toBytes()) };
+    if (!same(actual, entry.dequantized)) throw new Error(`quantizedFields/${name}: the library dequantizes to ${JSON.stringify(actual)}.`);
+    // Composed again, the fields are written as their declared types: the bytes of the entry.
+    if (hex(Codec.compose(read)) !== entry.hex) throw new Error(`quantizedFields/${name}: the library composes other bytes than ${base}.`);
+  }
+  checked++;
+  quantizedFields.push({
+    name,
+    hex: encoded,
+    message: message === null ? null : `QuantizedTensor ${message}`,
+    dequantized: message === null ? entry.dequantized : null,
+  });
+}
+
+// Out of range, each in a record where the field matters.
+addQuantizedField("axis-uint16-300", "per-channel-int8", { Axis: fieldTdu.uint16(300) }, { Axis: 300 },
+  "`Axis` must be null or an integer from 0 to 255, not 300.");
+// Read as an unknown packing code, 300 would pass the reduced rules.
+addQuantizedField("packing-uint16-300", "packed-int4", { Packing: fieldTdu.uint16(300) }, { Packing: 300 },
+  "`Packing` must be an integer from 0 to 255, not 300.");
+addQuantizedField("blocksize-int8-minus-1", "blocked-axis-1", { BlockSize: fieldTdu.int8(-1) }, { BlockSize: -1 },
+  "`BlockSize` must be an integer from 0 to 4294967295, not -1.");
+addQuantizedField("width-uint64-2pow32", "packed-int4", { Width: fieldTdu.uint64(2 ** 32) }, { Width: 2n ** 32n },
+  "`Width` must be an integer from 0 to 4294967295, not 4294967296.");
+// Null where the field is not nullable: never read as 0, which would fail a later rule.
+addQuantizedField("blocksize-null", "blocked-axis-1", { BlockSize: fieldTdu.null() }, { BlockSize: null },
+  "`BlockSize` must be an integer from 0 to 4294967295, not Null.");
+addQuantizedField("width-null", "packed-int4", { Width: fieldTdu.null() }, { Width: null },
+  "`Width` must be an integer from 0 to 4294967295, not Null.");
+addQuantizedField("packing-null", "packed-int4", { Packing: fieldTdu.null() }, { Packing: null },
+  "`Packing` must be an integer from 0 to 255, not Null.");
+// In range as other integer types: the record of the entry, which validates and dequantizes the same.
+addQuantizedField("axis-int8-blocksize-uint64", "blocked-axis-1", { Axis: fieldTdu.int8(1), BlockSize: fieldTdu.uint64(4) }, { Axis: 1, BlockSize: 4n }, null);
+addQuantizedField("width-uint16", "packed-int4", { Width: fieldTdu.uint16(3) }, { Width: 3 }, null);
+
 const sections = {
   descriptors,
   tensors,
@@ -6380,6 +6463,7 @@ const sections = {
   quantized,
   quantizedAccepts,
   quantizedRejects,
+  quantizedFields,
 };
 for (const [section, entries] of Object.entries(sections))
   if (new Set(entries.map((entry) => entry.name)).size !== entries.length)
