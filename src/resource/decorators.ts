@@ -34,6 +34,7 @@ interface PendingMember {
   streamMode?: StreamMode;
   pausable?: boolean;
   arguments?: ReadonlyArray<ExportArgumentOptions | undefined>;
+  context?: boolean;
 }
 
 /**
@@ -60,6 +61,14 @@ export interface ExportFunctionOptions {
    * `@Export(t.f32, [t.tensor(t.f32, [null, 768])], { arguments: [{ lease: true }] })`.
    */
   arguments?: ReadonlyArray<ExportArgumentOptions | undefined>;
+  /**
+   * Give the function its `InvocationContext`, the signal and the time left of the call's
+   * deadline (docs/call-deadline.md), as one more argument after the declared ones, which are
+   * then all passed, `undefined` where the caller gave none:
+   * `@Export(t.string, [t.string], { context: true }) ask(text: string, call: InvocationContext)`.
+   * The arguments have to be declared, `[]` for none. Peers do not see it.
+   */
+  context?: boolean;
 }
 
 type MetaBag = Record<symbol, unknown>;
@@ -136,6 +145,11 @@ export function Export(type?: Tru, args?: Tru[], functionOptions?: ExportFunctio
         } satisfies ClassAccessorDecoratorResult<unknown, unknown>;
       }
       case "method":
+        // The context comes after the declared arguments, and there is no telling which they are.
+        if (functionOptions?.context && args === undefined)
+          throw new Error(
+            `@Export of '${name}' takes a context and declares no arguments; give their types, [] for none.`,
+          );
         // `context.static` is auto-detected from the `static` keyword — no
         // separate decorator option needed, mirroring how dotnet derives
         // `FunctionDef.IsStatic` from reflection rather than an attribute flag.
@@ -148,6 +162,7 @@ export function Export(type?: Tru, args?: Tru[], functionOptions?: ExportFunctio
           streamMode: functionOptions?.streamMode,
           pausable: functionOptions?.pausable,
           arguments: functionOptions?.arguments,
+          context: functionOptions?.context,
         });
         return value;
       case "field":
@@ -327,6 +342,7 @@ export function getTypeDef(ctor: Function): TypeDef {
         m.pausable ?? false,
       );
       t.ratePolicyName = ratePolicies?.get(m.name);
+      t.context = m.context ?? false;
       return t;
     }
     return new EventTemplate(

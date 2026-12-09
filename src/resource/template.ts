@@ -143,6 +143,11 @@ export class FunctionTemplate extends MetadataMemberTemplate {
   readOnly = false;
   idempotent = false;
   cancellable = false;
+  /**
+   * Whether the function takes its `InvocationContext` as the argument after the declared ones
+   * (docs/call-deadline.md). Local to the node and not part of the definition a peer receives.
+   */
+  context = false;
   constructor(
     public name: string,
     public index: number,

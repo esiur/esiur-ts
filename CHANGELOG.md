@@ -116,6 +116,22 @@
   journal copies ragged values and counts their content bytes. The fixture has 1146 entries.
 - **Breaking for 4.0 previews.** An earlier 4.0 preview misreads TRU `0x4A` as a composite and
   fails to parse a type definition or a value that holds a ragged tensor.
+- **Call deadlines** (`docs/call-deadline.md`). A call can carry the time it may take:
+  `EpCallOptions.deadline`, in milliseconds. The request ends in a new optional item, `Deadline`,
+  which an earlier peer ignores, and a call that passes it fails with the new exception code
+  `DeadlineExceeded` (50): at the caller, loading a leased result and every item of a stream
+  included, and at the node, which does not run a call whose deadline has passed, ends a stream at
+  it and drops a late result with no lease. 0 fails the call at once, and there is no default.
+  `connection.invokeWith`, the new `staticCallWith` and `invokeStreamWith`, and `resource.invoke`
+  take it, and so do `connection.invokeWithArguments` and `resource.invokeLeased`, which gain an
+  `options` argument. A relay sends on what is left. The fixture gains `callDeadlines` (20 entries, 1166 in all).
+- **A function can ask for its context.** `@Export(type, args, { context: true })` gives it an
+  `InvocationContext` as the argument after the declared ones: `signal`, aborted at the deadline and
+  when a stream is terminated, and `timeLeft`, in milliseconds. The arguments have to be declared,
+  `[]` for none. Peers do not see the option.
+- **Streams.** A stream that is terminated is answered exactly once, and at once, even if its
+  source's `return()` rejects or never settles. A stream that fails before it starts no longer
+  raises an unhandled rejection.
 
 ## 4.0.0-preview.1
 

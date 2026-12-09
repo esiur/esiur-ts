@@ -127,6 +127,11 @@ function transferFailed(message: string): AsyncException {
   return new AsyncException(ErrorType.Management, ExceptionCode.TransferFailed, message);
 }
 
+/** The error of a read for a call that has ended at its deadline. */
+function readStopped(record: HeldRecord): AsyncException {
+  return transferFailed(`A read of lease ${record.id} was stopped: the call has ended.`);
+}
+
 function codeName(code: number | null): string {
   if (code === null) return "released";
   const name = (ExceptionCode as unknown as Record<number, string | undefined>)[code];
@@ -221,6 +226,8 @@ interface HeldRecord {
   /** The whole value once loaded: a ragged value for a ragged head. */
   loaded: Tensor | RaggedTensor | null;
   loading: LeaseTransfer | null;
+  /** The deadline of the call the lease is an argument of passed: only what is loaded is readable. */
+  readsStopped: boolean;
   pins: number;
   releasePending: boolean;
   readonly transfers: Set<LeaseTransfer>;
@@ -358,11 +365,13 @@ export class TensorLease {
   /**
    * Reads a region of the tensor: one read, or the chunks of one box. Once the handle is
    * loaded, the region is copied from the loaded tensor. The result is the caller's own.
+   *
+   * @param signal @internal stops the read when it is aborted
    */
-  getRegion(offset: readonly number[], size: readonly number[]): AsyncReply<Tensor> {
+  getRegion(offset: readonly number[], size: readonly number[], signal?: AbortSignal): AsyncReply<Tensor> {
     // For a ragged lease the region is one of its values tensor (docs/tensor-ragged.md, "Leases").
     const record = recordOf(this);
-    return record.owner.readRegion(record, this, offset, size);
+    return record.owner.readRegion(record, this, offset, size, signal);
   }
 
   /**
@@ -1036,6 +1045,7 @@ export class ConnectionLeases {
       endCode: null,
       loaded: null,
       loading: null,
+      readsStopped: false,
       pins: 0,
       releasePending: false,
       transfers: new Set(),
@@ -1211,6 +1221,7 @@ export class ConnectionLeases {
     handle: TensorLease,
     offset: readonly number[],
     size: readonly number[],
+    signal?: AbortSignal,
   ): AsyncReply<Tensor> {
     if (record.session.ended) return failed(this.refusal(record)!);
     if (!regionFits(record.head.shape, offset, size))
@@ -1225,17 +1236,24 @@ export class ConnectionLeases {
 
     const transfer = this.begin(record, handle, offset, size);
     if (transfer instanceof AsyncException) return failed(transfer);
+    if (signal) {
+      const stop = (): void => this.fail(transfer, readStopped(record));
+      signal.addEventListener("abort", stop, { once: true });
+      const settled = (): void => signal.removeEventListener("abort", stop);
+      transfer.reply.onReady(settled).error(settled);
+    }
     this.start(transfer);
     return transfer.reply;
   }
 
-  /** Why a handle cannot be read: dead, released or ended; `null` when it can. */
+  /** Why a handle cannot be read: dead, released, ended or of a call whose deadline passed; `null` when it can. */
   private refusal(record: HeldRecord): AsyncException | null {
     if (record.session.ended)
       return transferFailed(`Lease ${record.id} belongs to a session that has closed.`);
     if (record.state === "released") return transferFailed(`Lease ${record.id} was released.`);
     if (record.state === "ended")
       return transferFailed(`Lease ${record.id} ended (${codeName(record.endCode)}).`);
+    if (record.readsStopped) return readStopped(record);
     return null;
   }
 
@@ -1443,8 +1461,10 @@ export class ConnectionLeases {
    * step 4): more than the bound alone is Management `ParserLimitExceeded` at once; bytes that
    * fit alone but not beside the calls in progress wait, first come first served, and a wait
    * longer than `leaseStallTimeout` is Management `Timeout`.
+   *
+   * @param signal ends the wait when it is aborted: the deadline of the call
    */
-  admitArguments(bytes: number): AsyncReply<LeaseAdmission> {
+  admitArguments(bytes: number, signal?: AbortSignal): AsyncReply<LeaseAdmission> {
     const maximum = this.host.connection.maximumArgumentLoad;
     if (maximum > 0 && bytes > maximum)
       return failed(
@@ -1464,6 +1484,19 @@ export class ConnectionLeases {
       bytes,
       reply,
     };
+    if (signal) {
+      const stop = (): void => {
+        const at = this.admissions.indexOf(entry);
+        if (at < 0) return;
+        this.admissions.splice(at, 1);
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+        reply.triggerError(transferFailed("The call ended while it waited for its argument load."));
+        this.admitWaiting();
+      };
+      signal.addEventListener("abort", stop, { once: true });
+      const settled = (): void => signal.removeEventListener("abort", stop);
+      reply.onReady(settled).error(settled);
+    }
     const stall = this.host.connection.leaseStallTimeout;
     if (stall > 0)
       entry.timer = startTimer(() => {
@@ -1517,15 +1550,17 @@ export class ConnectionLeases {
    *
    * @param extraBytes bytes the call loads besides `handles`, admitted with them: a forwarding
    *   lease of this side returned to it, which is read from the connection it forwards
+   * @param signal ends the wait for admission when it is aborted
    */
   loadArguments<T extends Tensor | RaggedTensor = Tensor>(
     handles: readonly TensorLease[],
     extraBytes = 0,
+    signal?: AbortSignal,
   ): AsyncReply<{ tensors: T[]; admission: LeaseAdmission }> {
     let bytes = extraBytes;
     for (const handle of handles) bytes += recordOf(handle).head.byteLength;
     const reply = new AsyncReply<{ tensors: T[]; admission: LeaseAdmission }>();
-    this.admitArguments(bytes).then(
+    this.admitArguments(bytes, signal).then(
       (admission) => {
         this.loadEach(handles, false).then(
           (tensors) => reply.trigger({ tensors: tensors as T[], admission }),
@@ -1593,6 +1628,23 @@ export class ConnectionLeases {
       );
     });
     return reply;
+  }
+
+  /**
+   * Stops the reads of the argument handles of a call at its deadline, those in flight and those
+   * to come, without ending the leases: what they have loaded stays readable (docs/call-deadline.md, "Node", steps 3 and 5).
+   */
+  stopReads(handles: readonly TensorLease[]): void {
+    const stopped = handles.flatMap((handle) => {
+      const record = recordOf(handle);
+      if (record.owner !== this) return [];
+      record.readsStopped = true;
+      return [...record.transfers].map((transfer) => ({ record, transfer }));
+    });
+    // None of them takes the window slot another one frees.
+    for (const { transfer } of stopped) this.windowQueue.delete(transfer);
+    for (const { record, transfer } of stopped)
+      this.fail(transfer, readStopped(record));
   }
 
   /** Stops the load of a handle that is no longer wanted, without ending the lease. */

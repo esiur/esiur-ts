@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
@@ -18,6 +19,7 @@ import { RaggedTensor } from "../src/data/RaggedTensor.js";
 import { RegionWritable } from "../src/resource/decorators.js";
 import type { IPermissionsManager } from "../src/security/permissions/IPermissionsManager.js";
 import { Ruling } from "../src/security/permissions/Ruling.js";
+import type { InvocationContext } from "../src/protocol/CallDeadline.js";
 
 class MetadataResource extends Resource {
   @Export(t.i32) accessor value = 7;
@@ -130,6 +132,47 @@ class RaggedResource extends Resource {
   }
   @Export(t.ragged(t.f32), [t.i32]) make(rows: number): RaggedTensor {
     return counting(Array.from({ length: rows }, (_, i) => (i % 3) * 10), RaggedWidth);
+  }
+}
+
+// Call deadlines hosted by TypeScript for the C# client (docs/call-deadline.md;
+// interop/DeadlineClient.cs): the functions of interop/DeadlineProbe.cs, without
+// its streams as a Python or Go node has them, and with.
+class DeadlineResource extends Resource {
+  protected counts = { started: 0, cancelled: 0, ended: 0 };
+
+  @Export(t.i32, [t.i32], { context: true })
+  async slow(ms: number, { signal }: InvocationContext): Promise<number> {
+    this.counts.started++;
+    await delay(ms, undefined, { signal }).catch(() => this.counts.cancelled++);
+    return ms;
+  }
+  @Export(t.i32, [], { context: true }) timeLeft({ timeLeft }: InvocationContext): number {
+    return timeLeft === undefined ? -1 : Math.ceil(timeLeft);
+  }
+
+  @Export(t.i32, []) started(): number {
+    return this.counts.started;
+  }
+  @Export(t.i32, []) cancelled(): number {
+    return this.counts.cancelled;
+  }
+}
+
+class StreamingDeadlineResource extends DeadlineResource {
+  @Export(t.i32, [], { context: true, streamMode: StreamMode.Pull })
+  async *ticks({ signal }: InvocationContext): AsyncGenerator<number> {
+    try {
+      for (let i = 1; !signal.aborted; i++) {
+        await delay(20);
+        yield i;
+      }
+    } finally {
+      this.counts.ended++;
+    }
+  }
+  @Export(t.i32, []) ended(): number {
+    return this.counts.ended;
   }
 }
 
@@ -276,6 +319,43 @@ describe("cross-language: C# Esiur client ↔ TS server", () => {
       expect(stdout).toContain("ESIUR-DOTNET-RAGGED-ROWS-OK");
       expect(stdout).toContain("ESIUR-DOTNET-RAGGED-CALLS-OK");
       expect(stdout).toContain("ESIUR-DOTNET-RAGGED-OK");
+    } finally {
+      await server.close();
+      await warehouse.close();
+    }
+  }, 20_000);
+
+  it.each([
+    ["", StreamingDeadlineResource, true],
+    [", of a node without streams", DeadlineResource, false],
+  ])("ends the calls of a C# client at their deadlines%s", async (_, Probe, streams) => {
+    const warehouse = new Warehouse();
+    warehouse.registerManager(new AllowAll(), true);
+    await warehouse.put("sys", new MemoryStore());
+    await warehouse.put("sys/deadline", new Probe());
+    await warehouse.open();
+    const server = await EpServer.listen({ port: 0, warehouse });
+
+    try {
+      const assembly = fileURLToPath(new URL("./bin/Release/net10.0/InteropServer.dll", import.meta.url));
+      let stdout: string;
+      try {
+        ({ stdout } = await execFileAsync("dotnet", [assembly], {
+          env: {
+            ...process.env,
+            ESIUR_INTEROP_CLIENT_ENDPOINT: `ws://127.0.0.1:${server.port}`,
+            ESIUR_INTEROP_CLIENT_MODE: "deadline",
+          },
+          timeout: 15_000,
+        }));
+      } catch (error) {
+        const details = error as Error & { stdout?: string; stderr?: string };
+        throw new Error(`${details.message}\nstdout:\n${details.stdout ?? ""}\nstderr:\n${details.stderr ?? ""}`);
+      }
+      expect(stdout).toContain("ESIUR-DOTNET-DEADLINE-EXCEEDED-OK");
+      expect(stdout).toContain("ESIUR-DOTNET-DEADLINE-INTIME-OK");
+      expect(stdout.includes("ESIUR-DOTNET-DEADLINE-STREAM-OK")).toBe(streams);
+      expect(stdout).toContain("ESIUR-DOTNET-DEADLINE-OK");
     } finally {
       await server.close();
       await warehouse.close();

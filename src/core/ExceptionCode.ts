@@ -55,4 +55,6 @@ export enum ExceptionCode {
   LeaseNotFound,
   /** A leased value could not be read: a read failed, the lease ended, a wrong age, an unknown id. */
   TransferFailed,
+  /** The deadline of a call passed before its reply (docs/call-deadline.md). */
+  DeadlineExceeded,
 }

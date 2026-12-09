@@ -1,5 +1,6 @@
 import { StreamMode } from "../data/types/StreamMode.js";
 import type { FunctionTemplate } from "../resource/template.js";
+import type { ServedDeadline } from "./CallDeadline.js";
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -32,8 +33,9 @@ export interface PullResult {
  */
 export class ServerInvocationContext {
   private readonly iterator: AsyncIterator<unknown> | Iterator<unknown>;
-  private readonly abort = new AbortController();
+  private readonly abort: AbortController;
   private ended = false;
+  private terminated = false;
   private halted = false;
   private resumeDeferred: Deferred<void> | undefined;
   private readonly endCallbacks: Array<() => void> = [];
@@ -45,7 +47,10 @@ export class ServerInvocationContext {
     readonly pausable: boolean,
     /** The function whose result this is; its declared return type is the type of each item. */
     readonly definition?: FunctionTemplate,
+    /** The deadline of the call, which holds the signal its function may have been given. */
+    private readonly deadline?: ServedDeadline | null,
   ) {
+    this.abort = deadline?.abort ?? new AbortController();
     this.iterator =
       Symbol.asyncIterator in source
         ? (source as AsyncIterable<unknown>)[Symbol.asyncIterator]()
@@ -59,6 +64,13 @@ export class ServerInvocationContext {
 
   get isEnded(): boolean {
     return this.ended;
+  }
+
+  /** Whether something other than its source ended the stream, and has answered its call. */
+  get isTerminated(): boolean {
+    // A push stream that never waits leaves the timer of the deadline no turn.
+    this.deadline?.check();
+    return this.terminated;
   }
 
   /**
@@ -78,7 +90,7 @@ export class ServerInvocationContext {
 
   /** Advance the iterator by one item, waiting out any active halt first. */
   async pullAsync(): Promise<PullResult> {
-    if (this.ended) return { done: true };
+    if (this.isTerminated || this.ended) return { done: true };
     await this.waitWhileHalted();
     if (this.ended) return { done: true };
 
@@ -86,10 +98,14 @@ export class ServerInvocationContext {
     try {
       r = await this.iterator.next();
     } catch (error) {
+      // What a source throws because it was stopped answers nothing.
+      if (this.isTerminated) return { done: true };
       this.ended = true;
       this.finish();
       throw error;
     }
+    // The item or the end a stopped source still gave.
+    if (this.isTerminated) return { done: true };
     if (r.done) {
       this.ended = true;
       this.finish();
@@ -104,6 +120,7 @@ export class ServerInvocationContext {
       return;
     }
     this.ended = true;
+    this.terminated = true;
     this.finish();
     this.abort.abort();
     this.resumeDeferred?.resolve();
