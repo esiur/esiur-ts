@@ -2013,8 +2013,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
    * step 5): a leased result resolves with a `TensorLease` in place of each leased tensor, and
    * nothing is read. Releasing the handles is the caller's job.
    */
-  invokeLeased(index: number, args: unknown[]): AsyncReply {
-    return this.invoke(index, args, { leased: true });
+  invokeLeased(index: number, args: unknown[], options: EpCallOptions = {}): AsyncReply {
+    return this.invoke(index, args, { ...options, leased: true });
   }
 }
 

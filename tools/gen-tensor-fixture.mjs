@@ -42,6 +42,9 @@
 // and ends, which tensors a sender leases, the messages a receiver refuses and
 // packet sequences with the outcome the connection gives them.
 //
+// The callDeadlines section (docs/call-deadline.md) holds whole call requests that end in a
+// Deadline, and the ones a node refuses for it.
+//
 // The quantized sections (wellKnown, quantized, quantizedAccepts, quantizedRejects,
 // quantizedFields: docs/tensor-quantized.md) hold the built-in definition of
 // Esiur.QuantizedTensor and records of it with their bytes, fields and dequantized values; the
@@ -4699,7 +4702,7 @@ const CODES = {
   request: { InvokeFunction: 0x0, GetPropertyRegion: 0x6, GetLeaseRegion: 0x7, ProcedureCall: 0x19, StaticCall: 0x1a },
   reply: { Completed: 0x0, Leased: 0x3, PermissionError: 0x4, ExecutionError: 0x5, Chunk: 0x9 },
   notification: { EventOccurred: 0x1, LeaseEnded: 0xc },
-  exception: { RuntimeException: 0, ParseError: 36, Timeout: 37, ParserLimitExceeded: 42, LeaseNotFound: 48, TransferFailed: 49 },
+  exception: { RuntimeException: 0, ParseError: 36, Timeout: 37, ParserLimitExceeded: 42, LeaseNotFound: 48, TransferFailed: 49, DeadlineExceeded: 50 },
 };
 for (const [name, code] of Object.entries(CODES.request))
   if (EpPacketRequest[name] !== code) throw new Error(`The library's ${name} is ${EpPacketRequest[name]}.`);
@@ -6009,6 +6012,78 @@ addLeaseScript("read-of-a-lease", {
   steps: [{ from: "peer", packet: readPacket(3, [1, 1], [2, 3], 10) }],
   expect: { kind: "reply", packet: leaseReads.find((entry) => entry.name === "float32-interior").reply },
 });
+
+// ---- callDeadlines (docs/call-deadline.md) ----------------------------------------
+//
+// Call requests with a fifth item (the fourth of a ProcedureCall), the Deadline. `request`,
+// `callbackId`, `target`, `arguments` (always a positional List) and `leases` are as in
+// leasedCalls, and the sender opened the connection. `deadline` is what a node reads: the
+// milliseconds, or null for none. `composed` says whether a sender composes these bytes for
+// `deadline`; the others are only read. `error` is the message of the ParseError that answers
+// the request, null when it is accepted; `deadline` is then null.
+
+const callDeadlines = [];
+async function addCallDeadline(name, { request = "InvokeFunction", target = INVOKE_7_0, args = [{ text: "x" }], item, deadline = null, composed = false, error = null }) {
+  const callbackId = 5;
+  const tagged = args.map((value, index) => ({ index, value }));
+  const heads = tagged.flatMap(({ index, value }) => headsOf(value, index, 1));
+  const leases = heads.map((head) => head.leaseId);
+  const reference = referenceRequest(
+    CODES.request[request],
+    callbackId,
+    tdu(LIST, concat(referenceCallTarget(request, target), referenceArguments("list", tagged), referenceLeases(leases), item)),
+  );
+  const packet = hex(reference);
+  const compose = (milliseconds) =>
+    composeCallRequest(libCallTarget(request, target), args.map(libArgument), {
+      warehouse: LEASE_WAREHOUSE,
+      senderParity: 0,
+      deadline: milliseconds,
+    }).value;
+  const libPacket = error === null ? hex(EpPacket.composeRequest(EpPacketRequest[request], callbackId, compose(deadline))) : null;
+  if ((libPacket === packet) !== composed) throw new Error(`callDeadlines/${name}: the library composes ${libPacket}.`);
+
+  const read = () =>
+    readCallRequest(Uint8Array.from(reference), 5, callTargetCount(EpPacketRequest[request]), {
+      senderParity: 0,
+      warehouse: LEASE_WAREHOUSE,
+    });
+  if (error !== null) {
+    const refusal = await thrown(read);
+    if (refusal !== error) throw new Error(`callDeadlines/${name}: the library says ${JSON.stringify(refusal)}.`);
+  } else {
+    const result = await read();
+    if (result.deadline !== deadline || !same(libLeases(result.leases), heads))
+      throw new Error(`callDeadlines/${name}: the library reads ${result.deadline}.`);
+  }
+  checked++;
+  callDeadlines.push({ name, request, callbackId, target, arguments: tagged, leases, deadline, composed, error, packet });
+}
+
+for (const [short, request, target] of [
+  ["invoke", "InvokeFunction", INVOKE_7_0],
+  ["static", "StaticCall", { typeId: "1311768467463790320", index: 3 }],
+  ["procedure", "ProcedureCall", { procedure: "Esiur.Sum" }],
+])
+  for (const deadline of [0, 250, 70_000, 2_147_483_647])
+    await addCallDeadline(`${short}-${deadline}`, { request, target, item: unsigned(BigInt(deadline)), deadline, composed: true });
+await addCallDeadline("invoke-after-leases", {
+  args: [{ lease: 2, head: { dtype: "float32", shape: [2048, 1024] } }],
+  item: unsigned(250n),
+  deadline: 250,
+  composed: true,
+});
+// Read at any width, signed or not.
+await addCallDeadline("invoke-250-as-int64", { item: [0x21, ...littleEndian(250n, 8)], deadline: 250 });
+await addCallDeadline("invoke-null", { item: [0x00] });
+for (const [name, item] of [
+  ["negative", [0x09, 0xff]],
+  ["above-the-bound", unsigned(2_147_483_648n)],
+  ["string", tdu(STRING, [...Buffer.from("250", "utf8")])],
+  ["boolean", [TRUE]],
+  ["float", [0x1a, ...elements("Float32", [250])]],
+])
+  await addCallDeadline(name, { item, error: "The deadline must be an integer from 0 to 2147483647." });
 
 // ---- quantized tensors (docs/tensor-quantized.md) --------------------------------
 //
@@ -7618,6 +7693,7 @@ const sections = {
   leaseChoices,
   leaseRejects,
   leaseScripts,
+  callDeadlines,
   wellKnown,
   quantized,
   quantizedAccepts,

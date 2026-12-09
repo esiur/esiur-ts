@@ -14,6 +14,7 @@ import {
   composeLeaseRegionRequest,
   composeLeasedReply,
   composeRegionReply,
+  CallValueError,
   isLeasedAnswerable,
   planLeases,
   readCallRequest,
@@ -117,6 +118,8 @@ import { composeForSignature, name64, signatureOf } from "../../src/data/typeDef
  * error the document gives; `leaseScripts` packet sequences with their
  * outcome, whose packets are checked here and whose outcome belongs to the
  * connection.
+ * `callDeadlines` (docs/call-deadline.md) holds call requests that end in a
+ * `Deadline`, and the ones refused for it.
  * The quantized sections (docs/tensor-quantized.md): `wellKnown` pins the
  * built-in definition of `Esiur.QuantizedTensor` (its fixed TypeDefInfo and
  * signature) and the references to it; `quantized` holds records that compose
@@ -523,6 +526,22 @@ interface TensorFixture {
       | { kind: "reply"; packet: string }
       | { kind: "ownTensor"; leaseId: number }
       | { kind: "ignored" };
+  }>;
+  /** Call requests with a `Deadline` (docs/call-deadline.md). */
+  callDeadlines: Array<{
+    name: string;
+    request: "InvokeFunction" | "StaticCall" | "ProcedureCall";
+    callbackId: number;
+    target: { resourceId?: number; typeId?: string; index?: number; procedure?: string };
+    arguments: Array<{ index: number; value: LeaseValue }>;
+    leases: number[];
+    /** What a node reads, null for none. */
+    deadline: number | null;
+    /** Whether a sender composes these bytes. */
+    composed: boolean;
+    /** The message of the `ParseError` that answers it, null when it is accepted. */
+    error: string | null;
+    packet: string;
   }>;
   /** The well-known definitions (docs/tensor-quantized.md): the definition, its references, and a reject. */
   wellKnown: Array<
@@ -1111,7 +1130,7 @@ const describeLeaseRef = (lease: LeaseRef): LeaseHead => ({
   ...describeHead(lease.head),
 });
 
-function callTarget(entry: TensorFixture["leasedCalls"][number]): unknown[] {
+function callTarget(entry: Pick<TensorFixture["leasedCalls"][number], "request" | "target">): unknown[] {
   const { target } = entry;
   if (entry.request === "InvokeFunction") return [u32(target.resourceId!), u16(target.index!)];
   if (entry.request === "StaticCall") return [u64(BigInt(target.typeId!)), u16(target.index!)];
@@ -2944,6 +2963,52 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         expect(outcome.message).toBe(LeaseErrors.leaseNotFound(read.leaseId));
       }
       if (outcome.kind === "reply") expectPacket(bytes(outcome.packet), EpPacketMethod.Reply, EpPacketReply.Completed, undefined);
+    });
+  });
+
+  // ---- deadlines (docs/call-deadline.md) ----------------------------------------------
+
+  it("covers every required case of deadlines", () => {
+    for (const request of ["InvokeFunction", "StaticCall", "ProcedureCall"])
+      expect(
+        fixture.callDeadlines.filter((d) => d.request === request && d.composed && d.leases.length === 0).map((d) => d.deadline),
+      ).toEqual([0, 250, 70_000, 2_147_483_647]);
+    expect(fixture.callDeadlines.some((d) => d.error === null && d.deadline === null)).toBe(true);
+    expect(fixture.callDeadlines.filter((d) => d.error !== null).map((d) => d.name)).toEqual([
+      "negative",
+      "above-the-bound",
+      "string",
+      "boolean",
+      "float",
+    ]);
+    expect(LeaseErrors.deadlineExceeded(250)).toBe("The deadline of 250 ms passed.");
+    expect(ExceptionCode.DeadlineExceeded).toBe(50);
+  });
+
+  describe("call deadlines", () => {
+    it.each(fixture.callDeadlines)("$name", async (entry) => {
+      const request = EpPacketRequest[entry.request];
+      const data = bytes(entry.packet);
+      expectPacket(data, EpPacketMethod.Request, request, entry.callbackId);
+      const read = (): ReturnType<typeof readCallRequest> =>
+        readCallRequest(data, 5, callTargetCount(request), { senderParity: 0, warehouse: leaseWarehouse });
+
+      if (entry.error !== null) {
+        await expect(read()).rejects.toThrow(new CallValueError(entry.error));
+        return;
+      }
+      const result = await read();
+      expect(result.deadline).toBe(entry.deadline);
+      expect(result.leases.map((lease) => lease.leaseId)).toEqual(entry.leases);
+
+      if (entry.composed) {
+        const composed = composeCallRequest(
+          callTarget(entry),
+          entry.arguments.map(({ value }) => leaseArgument(value)),
+          { warehouse: leaseWarehouse, senderParity: 0, deadline: entry.deadline },
+        );
+        expect(hex(EpPacket.composeRequest(request, entry.callbackId, composed.value))).toBe(entry.packet);
+      }
     });
   });
 

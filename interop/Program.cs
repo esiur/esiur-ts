@@ -52,6 +52,15 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         return;
     }
 
+    // Call deadlines only (docs/call-deadline.md).
+    if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "deadline")
+    {
+        await DeadlineClient.RunAsync(connection);
+        connection.Destroy();
+        await clientWarehouse.Close();
+        return;
+    }
+
     // Leased arguments and results only, against a node of another port.
     if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "lease")
     {
@@ -180,6 +189,8 @@ large.Instance.Managers.Add(allowPropertySet);
 // Ragged tensors: interop/tensor-ragged.test.ts, which also writes rows of them.
 var ragged = await wh.Put("sys/ragged", new RaggedProbe());
 ragged.Instance.Managers.Add(allowPropertySet);
+// Call deadlines: interop/deadline.test.ts.
+await wh.Put("sys/deadline", new DeadlineProbe());
 // A second store, which keeps four journal entries of a resource: interop/tensor-journal.test.ts
 // reads the state of a tensor before and after the oldest of them.
 await wh.Put("hist", new MemoryStore(new ResourceJournalBuffer(4)));

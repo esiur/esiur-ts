@@ -71,6 +71,10 @@ export const LeaseErrors = {
     `Leases names ${ids} ${ids === 1 ? "id" : "ids"} for ${heads} ${heads === 1 ? "head" : "heads"}.`,
   /** A `Leased` reply whose value has no head. */
   noHead: "A Leased reply holds no head; a result without one is Completed.",
+  /** The `Deadline` of a call request is no integer in its range (docs/call-deadline.md). */
+  deadline: "The deadline must be an integer from 0 to 2147483647.",
+  /** A call whose deadline passed, by the `Deadline` its request carried. */
+  deadlineExceeded: (milliseconds: number): string => `The deadline of ${milliseconds} ms passed.`,
   /** A request with fewer items than a call has. */
   callItems: (items: number, needed: number): string =>
     `A call request has ${needed} items; this one has ${items}.`,
@@ -97,6 +101,15 @@ export interface CallReadOptions {
   requestSequence?: readonly bigint[] | null;
 }
 
+/** The options of {@link readCallRequest}. */
+export interface CallRequestReadOptions extends CallReadOptions {
+  /**
+   * Called with the `Deadline` of the request, when it has one, before the arguments are read:
+   * reading them may take long, and that time counts (docs/call-deadline.md, "Node").
+   */
+  onDeadline?: (milliseconds: number) => void;
+}
+
 /** A call request as {@link readCallRequest} reads it. */
 export interface CallRequestRead {
   /** The items before `Arguments`: `ResourceId` and `Index`, `TypeId` and `Index`, or `Name`. */
@@ -107,6 +120,8 @@ export interface CallRequestRead {
   arguments: unknown[] | Map<number, unknown>;
   /** The leased values in the order of their heads in the bytes; `leases[i].leaseId` is `Leases[i]`. */
   leases: LeaseRef[];
+  /** `Deadline`: the milliseconds from the arrival of the request; `null` for none. */
+  deadline: number | null;
 }
 
 /** A `Leased` reply as {@link readLeasedReply} reads it. */
@@ -142,6 +157,45 @@ export function isLeasedAnswerable(request: EpPacketRequest): boolean {
     request === EpPacketRequest.ProcedureCall ||
     request === EpPacketRequest.IndirectCall
   );
+}
+
+// ---- deadlines --------------------------------------------------------------------
+
+/** The largest `Deadline`: the longest timer JavaScript has (docs/call-deadline.md, "Wire"). */
+export const MAXIMUM_CALL_DEADLINE = 0x7fff_ffff;
+
+/** Whether `value` is a `Deadline` a request can carry. */
+export function isCallDeadline(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= MAXIMUM_CALL_DEADLINE;
+}
+
+/** The TDUs a `Deadline` is read from: an integer of any width, never a float of its value. */
+const INTEGER_TDUS: ReadonlySet<TduIdentifier> = new Set([
+  TduIdentifier.UInt8,
+  TduIdentifier.Int8,
+  TduIdentifier.UInt16,
+  TduIdentifier.Int16,
+  TduIdentifier.UInt32,
+  TduIdentifier.Int32,
+  TduIdentifier.UInt64,
+  TduIdentifier.Int64,
+  TduIdentifier.UInt128,
+  TduIdentifier.Int128,
+]);
+
+/**
+ * The value of a `Deadline` item, `null` for `Null`.
+ *
+ * @throws CallValueError for any other value that is no integer in range
+ */
+async function readDeadlineItem(item: ParsedTdu, options: CallReadOptions): Promise<number | null> {
+  if (item.identifier === TduIdentifier.Null) return null;
+  if (!INTEGER_TDUS.has(item.identifier)) throw new CallValueError(LeaseErrors.deadline);
+  const value = Number(
+    await parseAsyncTdu(item, options.warehouse ?? null, options.resolver, options.requestSequence ?? null),
+  );
+  if (!isCallDeadline(value)) throw new CallValueError(LeaseErrors.deadline);
+  return value;
 }
 
 // ---- reading --------------------------------------------------------------------
@@ -337,8 +391,8 @@ async function readArguments(
 
 /**
  * Reads the value of a call request (docs/tensor-arguments.md, "Call requests"): the list
- * `[target..., Arguments, Leases]` at `offset`, items after `Leases` ignored. `Arguments` is the
- * positional `List` or the `TypedMap<UInt8, Dynamic>`; each argument may be a head, and so may
+ * `[target..., Arguments, Leases]` at `offset`, then optionally `Deadline`
+ * (docs/call-deadline.md, "Wire"), items after it ignored. `Arguments` is the positional `List` or the `TypedMap<UInt8, Dynamic>`; each argument may be a head, and so may
  * each field of a `Record` or element of a `Tuple` that is an argument, nothing deeper. Every
  * head becomes a {@link LeaseRef} with the id `Leases` names for it in byte order.
  *
@@ -350,7 +404,7 @@ export async function readCallRequest(
   data: Uint8Array,
   offset: number,
   targetCount: number,
-  options: CallReadOptions,
+  options: CallRequestReadOptions,
 ): Promise<CallRequestRead> {
   const { warehouse = null, resolver, requestSequence = null } = options;
   const { items } = await listItems(data, offset, options);
@@ -359,6 +413,10 @@ export async function readCallRequest(
   // The ids first: they are paired with the heads as the heads are read.
   const ids = await readLeasesItem(items[targetCount + 1], items[targetCount], options);
   const counter = new HeadCounter(ids, options.senderParity);
+
+  const last = items[targetCount + 2];
+  const deadline = last === undefined ? null : await readDeadlineItem(last, options);
+  if (deadline !== null) options.onDeadline?.(deadline);
 
   const target: unknown[] = [];
   for (let i = 0; i < targetCount; i++) {
@@ -373,7 +431,7 @@ export async function readCallRequest(
 
   const args = await readArguments(items[targetCount], counter, options);
   counter.check();
-  return { target, form: args.form, arguments: args.value, leases: counter.leases };
+  return { target, form: args.form, arguments: args.value, leases: counter.leases, deadline };
 }
 
 /**
@@ -412,6 +470,12 @@ export interface CallComposeOptions {
   connection?: unknown;
   /** The parity of the sender; when given, an id of it named twice is refused here. */
   senderParity?: LeaseParity;
+}
+
+/** What {@link composeCallRequest} composes with. */
+export interface CallRequestComposeOptions extends CallComposeOptions {
+  /** `Deadline`: the milliseconds left; left out of the request when the call has none. */
+  deadline?: number | null;
 }
 
 /** A composed call request or `Leased` reply, and the lease ids of its heads in byte order. */
@@ -485,7 +549,7 @@ function composeArguments(
 
 /**
  * Composes the value of a call request (docs/tensor-arguments.md, "Call requests"):
- * `[target..., Arguments, Leases]`. `args` is an array (the positional `List`) or a `Map` of
+ * `[target..., Arguments, Leases]`, and `Deadline` last when the call has one. `args` is an array (the positional `List`) or a `Map` of
  * argument index to value (the indexed `TypedMap<UInt8, Dynamic>`, never the dynamic `Map`). An
  * argument may be a {@link LeaseRef}, and so may a field of a record or an element of a
  * `TypedTuple` that is an argument; it is written as its head, in the complete typed form, and
@@ -498,13 +562,15 @@ function composeArguments(
 export function composeCallRequest(
   target: readonly unknown[],
   args: readonly unknown[] | ReadonlyMap<number, unknown>,
-  options: CallComposeOptions = {},
+  options: CallRequestComposeOptions = {},
 ): ComposedLeases {
-  const { warehouse = null, connection = null } = options;
+  const { warehouse = null, connection = null, deadline = null } = options;
+  if (deadline !== null && !isCallDeadline(deadline)) throw new RangeError(LeaseErrors.deadline);
   const items = target.map((item) => composeInternal(item, warehouse, connection));
   const { result, leases } = composeLeased(() => composeArguments(args, warehouse, connection));
   checkComposedIds(leases, options.senderParity);
   items.push(result, leasesItem(leases, warehouse, connection));
+  if (deadline !== null) items.push(composeInternal(u32(deadline), warehouse, connection));
 
   const content = joinItems(items, null);
   const value = new Tdu(TduIdentifier.List, content, content.length).composed;

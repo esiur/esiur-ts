@@ -95,6 +95,7 @@ import { TensorChunks } from "../data/TensorChunks.js";
 import {
   CallValueError,
   LeaseErrors,
+  MAXIMUM_CALL_DEADLINE,
   callTargetCount,
   planLeases,
   composeCallRequest,
@@ -141,6 +142,7 @@ import { computeTypeDefSignature, localTypeDefSignature } from "./typeDefSigning
 import { isWellKnownTypeDefId, wellKnownTypeDefById, wellKnownTypeDefByType } from "../data/wellKnown.js";
 import { adaptContract } from "./contractBinding.js";
 import { TypedMap } from "../data/descriptors.js";
+import { ServedDeadline, deadlineExceeded, monotonicNow, startDeadlineTimer } from "./CallDeadline.js";
 import { ServerInvocationContext, isIterableResult } from "./ServerInvocationContext.js";
 import { normalizeEsiurEndpoint } from "./EpProtocol.js";
 import {
@@ -263,6 +265,13 @@ export interface EpCallOptions {
   /** The name of the function, for the message of that check. */
   functionName?: string;
   /**
+   * The milliseconds this call may take, loading a leased result and, for a stream, every item
+   * included (docs/call-deadline.md). Then it fails here with `DeadlineExceeded`, whether or not
+   * its function ran, and the node, which is told, does not run it any more or drops its result.
+   * Unset for none; 0 fails the call at once. At most 2,147,483,647; a fraction is dropped.
+   */
+  deadline?: number;
+  /**
    * @internal A relay: a handle of another connection is composed as a forwarding lease and
    * not loaded, and the result's handles are kept unloaded (docs/tensor-arguments.md, "Relay").
    */
@@ -279,6 +288,16 @@ interface CallState {
   readonly options: EpCallOptions;
   /** Handles of this session the call returns to their owner; not released until it ends. */
   pinned: TensorLease[];
+  /** The deadline of the call, when it has one. */
+  deadline: {
+    /** When it passes, by `monotonicNow`. */
+    readonly endsAt: number;
+    /** What the request carries. */
+    milliseconds: number;
+    /** Whether the call waited for handles to load before it is composed. */
+    waited: boolean;
+    readonly stopTimer: () => void;
+  } | null;
 }
 
 /** What the node does at the end of a call it serves (docs/tensor-arguments.md, "Node"). */
@@ -292,9 +311,11 @@ interface ServedCall {
   readonly session: object | null;
   /** Ends the argument handles and the admission of the call, after its ending reply. */
   readonly end: () => void;
+  /** The deadline of the call, which answers it when it passes. */
+  readonly deadline: ServedDeadline | null;
 }
 
-const NO_SERVED_CALL: ServedCall = { relay: false, session: null, end: () => undefined };
+const NO_SERVED_CALL: ServedCall = { relay: false, session: null, end: () => undefined, deadline: null };
 
 /** Elements a tensor of this library holds at most (docs/tensor-arguments.md, "Caller", step 4). */
 const MAXIMUM_TENSOR_ELEMENTS = 0x7fff_ffff;
@@ -1744,6 +1765,11 @@ export class EpConnection extends NetworkConnection {
     );
   }
 
+  /** As {@link staticCall}, with the arguments in either form and the options of the call. */
+  staticCallWith(typeId: bigint, index: number, args: unknown, options: EpCallOptions): AsyncReply {
+    return this.sendRequest(EpPacketRequest.StaticCall, new CallPayload([u64(typeId), u16(index)], args, options));
+  }
+
   /** The low bit of the lease ids the peer allocates. */
   private get peerLeaseParity(): LeaseParity {
     return leaseParity(this.direction === "responder");
@@ -1782,6 +1808,15 @@ export class EpConnection extends NetworkConnection {
     payload: CallPayload,
     makeReply: (callbackId: number) => R,
   ): R {
+    let deadline: number | null;
+    try {
+      deadline = callDeadline(payload.options.deadline);
+      if (deadline === 0) throw deadlineExceeded(0);
+    } catch (error) {
+      const reply = makeReply(0);
+      reply.triggerError(AsyncException.from(error));
+      return reply;
+    }
     if (!this.isConnected) {
       const reply = makeReply(0);
       reply.triggerError(
@@ -1796,9 +1831,10 @@ export class EpConnection extends NetworkConnection {
 
     const callbackId = this.nextCallbackId();
     const reply = makeReply(callbackId);
-    const state: CallState = { action, call: {}, options: payload.options, pinned: [] };
+    const state: CallState = { action, call: {}, options: payload.options, pinned: [], deadline: null };
     this.requests.set(callbackId, reply);
     this.calls.set(callbackId, state);
+    if (deadline !== null) this.startCallDeadline(callbackId, reply, state, deadline);
     // A reply that fails here while the request is still pending is the caller giving up.
     reply.error(() => {
       if (this.requests.get(callbackId) === reply) this.giveUpCall(callbackId);
@@ -1843,6 +1879,7 @@ export class EpConnection extends NetworkConnection {
         reply.triggerError(error);
       },
     );
+    if (state.deadline) state.deadline.waited = true;
     return reply;
   }
 
@@ -1863,7 +1900,15 @@ export class EpConnection extends NetworkConnection {
     };
 
     let value: Uint8Array;
+    let deadline: number | null = null;
     try {
+      if (state.deadline) deadline = state.deadline.milliseconds;
+      if (state.deadline?.waited) {
+        // What is left, never less than there is: the node's clock may run longer than this side's.
+        const left = Math.ceil(state.deadline.endsAt - monotonicNow());
+        if (left <= 0) throw deadlineExceeded(state.deadline.milliseconds);
+        deadline = state.deadline.milliseconds = Math.min(left, state.deadline.milliseconds);
+      }
       const prepared = this.prepareLeases(values, { call: state.call }, state.options.forward === true, state.options.countAgainst);
       // What is returned to its owner stays pinned until the call ends; the rest was pinned
       // only while the call waited for its loads.
@@ -1876,6 +1921,7 @@ export class EpConnection extends NetworkConnection {
         warehouse: this.warehouse,
         connection: this,
         senderParity: this.ownLeaseParity,
+        deadline,
       }).value;
     } catch (error) {
       fail(
@@ -1907,6 +1953,18 @@ export class EpConnection extends NetworkConnection {
     }
   }
 
+  /** Starts the timer of a call's deadline, which stops when the call resolves (docs/call-deadline.md, "Caller"). */
+  private startCallDeadline(callbackId: number, reply: AsyncReply, state: CallState, milliseconds: number): void {
+    const endsAt = monotonicNow() + milliseconds;
+    const stopTimer = startDeadlineTimer(endsAt, () => {
+      reply.triggerError(deadlineExceeded(state.deadline!.milliseconds));
+      // A stream that was terminated here has no error to take, and is given up all the same.
+      if (this.requests.get(callbackId) === reply) this.giveUpCall(callbackId);
+    });
+    state.deadline = { endsAt, milliseconds, waited: false, stopTimer };
+    reply.onReady(stopTimer).error(stopTimer);
+  }
+
   /**
    * The caller gives up a call (docs/tensor-arguments.md, "Caller", step 3): it is forgotten,
    * so a late reply is one to an unknown id, and its argument leases end with `LeaseEnded`, so
@@ -1923,10 +1981,12 @@ export class EpConnection extends NetworkConnection {
   }
 
   /** The call ended with a reply or a failure: its argument leases end, with no packet. */
-  private endCall(callbackId: number): void {
+  private endCall(callbackId: number, failed = false): void {
     const state = this.calls.get(callbackId);
     if (!state) return;
     this.calls.delete(callbackId);
+    // A reply that loads or decodes still counts; a stream terminated here takes no error.
+    if (failed) state.deadline?.stopTimer();
     this.endCallState(state);
   }
 
@@ -2126,10 +2186,21 @@ export class EpConnection extends NetworkConnection {
     index: number,
     ...args: unknown[]
   ): AsyncStreamReply<T> {
+    return this.invokeStreamWith<T>(streamMode, instanceId, index, args, {});
+  }
+
+  /** As {@link invokeStream}, with the arguments in either form and the options of the call. */
+  invokeStreamWith<T = unknown>(
+    streamMode: StreamMode,
+    instanceId: number,
+    index: number,
+    args: unknown,
+    options: EpCallOptions,
+  ): AsyncStreamReply<T> {
     return this.sendStreamRequest<T>(
       streamMode,
       EpPacketRequest.InvokeFunction,
-      new CallPayload([u32(instanceId), u16(index)], args),
+      new CallPayload([u32(instanceId), u16(index)], args, options),
     );
   }
 
@@ -2138,10 +2209,10 @@ export class EpConnection extends NetworkConnection {
    * in order, or a `Map` of argument index to value (sent as `TypedMap<UInt8, Dynamic>`); a
    * `TypedMap<UInt8, Dynamic>` or an `IndexedStructure` is taken as that indexed form.
    */
-  invokeWithArguments(instanceId: number, index: number, args: unknown): AsyncReply {
+  invokeWithArguments(instanceId: number, index: number, args: unknown, options: EpCallOptions = {}): AsyncReply {
     return this.sendRequest(
       EpPacketRequest.InvokeFunction,
-      new CallPayload([u32(instanceId), u16(index)], shapedArguments(args)),
+      new CallPayload([u32(instanceId), u16(index)], shapedArguments(args), options),
     );
   }
 
@@ -5284,17 +5355,53 @@ export class EpConnection extends NetworkConnection {
     return this.staleProperties.get(instanceId)?.unfit.has(index) ? "unfit" : "refused";
   }
 
+  /**
+   * Serves a call under its deadline (docs/call-deadline.md, "Node"): the clock starts here, as
+   * the request is read off the connection. A call that ends before it was bound is over when
+   * `serve` is; one that was bound ends with `ServedCall.end`.
+   */
+  private async serveCall(callbackId: number, serve: (deadline: ServedDeadline) => Promise<boolean>): Promise<void> {
+    const session = this.leases.sessionToken;
+    const deadline = new ServedDeadline((milliseconds) => {
+      if (!this.leases.isSession(session)) return;
+      const { type, code, message } = deadlineExceeded(milliseconds);
+      try {
+        this.sendError(type, callbackId, code, message);
+      } catch {
+        /* the connection is gone, and the request with it */
+      }
+    });
+    let bound = false;
+    try {
+      bound = await serve(deadline);
+    } catch (error) {
+      // The call that failed here is answered by the caller, unless its deadline answered it.
+      if (!deadline.passed) throw error;
+    } finally {
+      if (!bound) deadline.clear();
+    }
+  }
+
   /** Server handler: resolve the resource, invoke the function by index, reply with its result. */
-  private async epRequestInvokeFunction(callbackId: number, tdu: PlainTdu | null): Promise<void> {
+  private epRequestInvokeFunction(callbackId: number, tdu: PlainTdu | null): Promise<void> {
+    return this.serveCall(callbackId, (deadline) => this.serveInvokeFunction(callbackId, tdu, deadline));
+  }
+
+  /** @returns whether the call was bound, and ends with its `ServedCall` */
+  private async serveInvokeFunction(
+    callbackId: number,
+    tdu: PlainTdu | null,
+    deadline: ServedDeadline,
+  ): Promise<boolean> {
     if (!tdu || !this.warehouse) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
-      return;
+      return false;
     }
     // The session the call arrived on: its ids mean nothing in the next one.
     const session = this.leases.sessionToken;
 
-    const read = await this.readCall(callbackId, tdu, EpPacketRequest.InvokeFunction);
-    if (!read) return;
+    const read = await this.readCall(callbackId, tdu, EpPacketRequest.InvokeFunction, deadline);
+    if (!read) return false;
 
     const resourceId = Number(read.target[0]);
     const index = memberIndexFromWire(read.target[1]);
@@ -5302,13 +5409,13 @@ export class EpConnection extends NetworkConnection {
     const resource = this.warehouse.getById(resourceId);
     if (!resource?.instance) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ResourceNotFound);
-      return;
+      return false;
     }
 
     const ft = resource.instance.definition.getFunctionByIndex(index);
     if (!ft) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.MethodNotFound);
-      return;
+      return false;
     }
 
     if (
@@ -5322,12 +5429,12 @@ export class EpConnection extends NetworkConnection {
         /* supportsDelay */ true,
       ))
     )
-      return;
+      return false;
 
     // A relay keeps leased arguments as handles and forwards them (docs/tensor-arguments.md, "Relay").
     const relay = resource instanceof EpResource;
-    const bound = await this.bindCall(callbackId, ft, read, relay, session);
-    if (!bound) return;
+    const bound = await this.bindCall(callbackId, ft, read, relay, session, deadline);
+    if (!bound) return false;
 
     // A tensor that the declared argument does not accept is answered with an execution error
     // naming the argument (docs/tensor-type.md, "Shape validation").
@@ -5335,9 +5442,16 @@ export class EpConnection extends NetworkConnection {
     try {
       args = castArguments(ft, bound.args, true) as unknown[];
     } catch (e) {
+      this.failCall(callbackId, bound.call, e);
+      return true;
+    }
+
+    // A relay with less than a millisecond left has nothing to send on.
+    if (relay && deadline.timeLeft === 0) deadline.pass();
+    // Immediately before the function runs.
+    if (!this.answers(bound.call)) {
       bound.call.end();
-      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
-      return;
+      return true;
     }
 
     let result: unknown;
@@ -5347,37 +5461,47 @@ export class EpConnection extends NetworkConnection {
       // the upstream connection it's a proxy for.
       result =
         resource instanceof EpResource
-          ? resource.invoke(index, args, { leased: true, forward: true, countAgainst: this })
+          ? resource.invoke(index, args, {
+              leased: true,
+              forward: true,
+              countAgainst: this,
+              deadline: deadline.timeLeft,
+            })
           : (resource as unknown as Record<string, (...a: unknown[]) => unknown>)[ft.name](
-              ...args,
+              ...withInvocationContext(ft, args, deadline),
             );
     } catch (e) {
-      bound.call.end();
-      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
-      return;
+      this.failCall(callbackId, bound.call, e);
+      return true;
     }
 
     this.replyWithFunctionResult(callbackId, ft, result, bound.call);
+    return true;
   }
 
   /**
    * Reads a call request (docs/tensor-arguments.md, "Call requests"): the target, the
    * arguments in either form, with a `LeaseRef` where a head is, and `Leases`. A value that
    * breaks a rule, or cannot be decoded, is answered `ParseError`; an inline value above this
-   * side's limits `ParserLimitExceeded`.
+   * side's limits `ParserLimitExceeded`. `null` for a call that was answered, by its deadline
+   * too, which starts here.
    */
   private async readCall(
     callbackId: number,
     tdu: PlainTdu,
     action: EpPacketRequest,
+    deadline: ServedDeadline,
   ): Promise<CallRequestRead | null> {
     try {
-      return await readCallRequest(tdu.data, tdu.tduOffset, callTargetCount(action), {
+      const read = await readCallRequest(tdu.data, tdu.tduOffset, callTargetCount(action), {
         senderParity: this.peerLeaseParity,
         warehouse: this.warehouse,
         resolver: this.valueResolver,
+        onDeadline: (milliseconds) => deadline.start(milliseconds),
       });
+      return deadline.check() ? null : read;
     } catch (error) {
+      if (deadline.check()) return null;
       const message = error instanceof Error ? error.message : String(error);
       if (error instanceof ParserLimitException)
         this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParserLimitExceeded, message);
@@ -5397,7 +5521,8 @@ export class EpConnection extends NetworkConnection {
    *
    * Nothing is resolved, held or answered once `session`, the one the call arrived on, has
    * ended: its ids may name other leases in the next session, and its callback id is not one
-   * of that session's (docs/tensor-arguments.md, "Failure, timeout and connection loss").
+   * of that session's (docs/tensor-arguments.md, "Failure, timeout and connection loss"), nor
+   * once `deadline` has passed, which answers the call and stops its loads.
    */
   private async bindCall(
     callbackId: number,
@@ -5405,11 +5530,13 @@ export class EpConnection extends NetworkConnection {
     read: CallRequestRead,
     relay: boolean,
     session: object,
+    deadline: ServedDeadline,
   ): Promise<{ args: unknown[]; call: ServedCall } | null> {
     const params = ft.args;
     const answer = (type: ErrorType, code: number, message: string): null => {
-      // A call whose connection closed while it loaded is not answered.
-      if (this.leases.isSession(session)) {
+      // A call whose connection closed while it loaded is not answered, nor is one again whose
+      // deadline passed.
+      if (this.leases.isSession(session) && !deadline.check()) {
         try {
           this.sendError(type, callbackId, code, message);
         } catch {
@@ -5419,8 +5546,9 @@ export class EpConnection extends NetworkConnection {
       return null;
     };
 
-    // A call whose session ended while its managers ran is dropped, unanswered.
-    if (!this.leases.isSession(session)) return null;
+    // A call whose session ended while its managers ran is dropped, unanswered, and one whose
+    // deadline passed while it waited, for a rate policy for instance, is answered by that.
+    if (!this.leases.isSession(session) || deadline.check()) return null;
 
     // Returns to owner: this side's own leases, used as they are; they are not idle while the call runs.
     const bound = new Map<LeaseRef, unknown>();
@@ -5480,9 +5608,11 @@ export class EpConnection extends NetworkConnection {
     const call: ServedCall = {
       relay,
       session,
+      deadline,
       end: () => {
         if (ended) return;
         ended = true;
+        deadline.clear();
         this.leases.endHandles(held.map(({ handle }) => handle));
         admission?.release();
         releaseNamed();
@@ -5501,6 +5631,10 @@ export class EpConnection extends NetworkConnection {
       );
     }
     for (const { ref, handle } of held) bound.set(ref, handle);
+    // At the deadline the loads fail, and what a running function reads from its handles.
+    const signal = deadline.isSet ? deadline.signal : undefined;
+    if (held.length > 0)
+      signal?.addEventListener("abort", () => this.leases.stopReads(held.map(({ handle }) => handle)), { once: true });
 
     // Admission and loads; a handle parameter allocates only what it reads.
     const loads = held.filter(({ ref }) => !asHandle(ref));
@@ -5510,6 +5644,7 @@ export class EpConnection extends NetworkConnection {
         const loaded = await this.leases.loadArguments(
           loads.map(({ handle }) => handle),
           forwardedBytes,
+          signal,
         );
         admission = loaded.admission;
         loads.forEach(({ ref }, i) => bound.set(ref, loaded.tensors[i]));
@@ -5522,16 +5657,16 @@ export class EpConnection extends NetworkConnection {
     // A forwarding lease of this side returned to it, where a tensor is wanted: its tensor, read
     // for this call and not kept in the handle.
     for (const { ref, source } of forwardedLoads) {
-      if (ended || !this.leases.isSession(session)) break;
+      if (ended || !this.leases.isSession(session) || deadline.check()) break;
       try {
-        bound.set(ref, await readWholeOnce(source));
+        bound.set(ref, await readWholeOnce(source, signal));
       } catch (error) {
         call.end();
         const failure = AsyncException.from(error);
         return answer(ErrorType.Management, ExceptionCode.TransferFailed, failure.message);
       }
     }
-    if (ended || !this.leases.isSession(session)) {
+    if (ended || !this.leases.isSession(session) || deadline.check()) {
       call.end();
       return null;
     }
@@ -5599,7 +5734,7 @@ export class EpConnection extends NetworkConnection {
       result.then(
         (r) => this.sendCallResult(callbackId, ft, r, call),
         (e) => {
-          // A call whose session ended is not answered.
+          // A call whose session ended is not answered, nor is one again whose deadline passed.
           if (!this.answers(call)) {
             call.end();
             return;
@@ -5654,18 +5789,28 @@ export class EpConnection extends NetworkConnection {
         call.end();
       },
       (error) => {
-        this.sendError(error.type, callbackId, error.code, error.message);
+        if (this.answers(call)) this.sendError(error.type, callbackId, error.code, error.message);
         call.end();
       },
     );
   }
 
+  /** Answers a call whose function was not run, or threw, and ends it. */
+  private failCall(callbackId: number, call: ServedCall, error: unknown): void {
+    const answers = this.answers(call);
+    call.end();
+    if (answers)
+      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(error));
+  }
+
   /**
    * Whether a call can still be answered: its connection is open and in the session the call
    * arrived on. A reply to it in another session would carry an old callback id, and its result
-   * leases would outlive their holder.
+   * leases would outlive their holder. A call whose deadline has passed is answered by that, here
+   * if its timer is late (docs/call-deadline.md, "Node", step 4).
    */
   private answers(call: ServedCall): boolean {
+    if (call.deadline?.check()) return false;
     return call.session === null ? this.isConnected : this.leases.isSession(call.session);
   }
 
@@ -5689,6 +5834,8 @@ export class EpConnection extends NetworkConnection {
       releaseForwarded();
       return;
     }
+    // Everything below answers the call, in this turn: its deadline does not any more.
+    call.deadline?.clear();
     const refuse = (error: unknown): void => {
       if (error instanceof AsyncException) this.sendError(error.type, callbackId, error.code, error.message);
       else
@@ -5777,14 +5924,30 @@ export class EpConnection extends NetworkConnection {
    */
   private beginStreamedReply(callbackId: number, ft: FunctionTemplate, result: unknown, call: ServedCall): void {
     if (!isIterableResult(result)) {
-      this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotSupported);
+      if (this.answers(call)) this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotSupported);
       call.end();
       return;
     }
 
-    const context = new ServerInvocationContext(result, ft.streamMode, ft.pausable, ft);
+    const { deadline } = call;
+    const context = new ServerInvocationContext(result, ft.streamMode, ft.pausable, ft, deadline);
     // The argument leases of a streamed call end with the stream.
     context.whenEnded(call.end);
+    if (!this.answers(call)) {
+      void this.terminateQuietly(context);
+      return;
+    }
+    // The deadline ends the stream as TerminateExecution does; its own answer is the ending reply.
+    if (deadline?.isSet)
+      deadline.signal.addEventListener(
+        "abort",
+        () => {
+          if (!deadline.passed) return;
+          this.invocations.delete(callbackId);
+          void this.terminateQuietly(context);
+        },
+        { once: true },
+      );
     this.invocations.set(callbackId, context);
     this.sendReply(EpPacketReply.Stream, callbackId);
 
@@ -5796,11 +5959,13 @@ export class EpConnection extends NetworkConnection {
     try {
       for (;;) {
         const r = await context.pullAsync();
+        // What terminated the stream has sent its ending reply, or will.
+        if (context.isTerminated) return;
         if (r.done) break;
         // An item the declared return type does not accept ends the stream with that error.
         if (!this.sendFunctionResult(EpPacketReply.Chunk, executionCallbackId, context.definition, r.value)) {
           this.invocations.delete(executionCallbackId);
-          await context.terminate();
+          await this.terminateQuietly(context);
           return;
         }
       }
@@ -5809,7 +5974,7 @@ export class EpConnection extends NetworkConnection {
     } catch (e) {
       this.invocations.delete(executionCallbackId);
       // The stream ends here, and the argument leases and admission of its call with it.
-      await this.terminateQuietly(context);
+      void this.terminateQuietly(context);
       try {
         this.sendError(ErrorType.Exception, executionCallbackId, ExceptionCode.RuntimeException, String(e));
       } catch {
@@ -5818,7 +5983,10 @@ export class EpConnection extends NetworkConnection {
     }
   }
 
-  /** Ends a stream whose sending failed; an iterator that throws as it closes changes nothing. */
+  /**
+   * Ends a stream, at once but for its iterator: one that throws as it closes changes nothing.
+   * Waiting for it is waiting for the source, which may never close; no reply does.
+   */
   private async terminateQuietly(context: ServerInvocationContext): Promise<void> {
     try {
       await context.terminate();
@@ -5855,6 +6023,10 @@ export class EpConnection extends NetworkConnection {
 
     try {
       const r = await context.pullAsync();
+      if (context.isTerminated) {
+        this.sendReply(EpPacketReply.Completed, callbackId);
+        return;
+      }
       if (r.done) {
         this.invocations.delete(executionCallbackId);
         this.sendReply(EpPacketReply.Completed, executionCallbackId);
@@ -5863,12 +6035,12 @@ export class EpConnection extends NetworkConnection {
       ) {
         // An item the declared return type does not accept ends the stream with that error.
         this.invocations.delete(executionCallbackId);
-        await context.terminate();
+        void this.terminateQuietly(context);
       }
       this.sendReply(EpPacketReply.Completed, callbackId);
     } catch (e) {
       this.invocations.delete(executionCallbackId);
-      await this.terminateQuietly(context);
+      void this.terminateQuietly(context);
       this.sendError(ErrorType.Exception, executionCallbackId, ExceptionCode.RuntimeException, String(e));
       this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, String(e));
     }
@@ -5899,9 +6071,14 @@ export class EpConnection extends NetworkConnection {
       ))
     )
       return;
+    // The stream may have ended meanwhile, and its ending reply is sent.
+    if (context.isTerminated || this.invocations.get(executionCallbackId) !== context) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAllowed);
+      return;
+    }
 
     this.invocations.delete(executionCallbackId);
-    await context.terminate();
+    void this.terminateQuietly(context);
     this.sendReply(EpPacketReply.Completed, executionCallbackId);
     this.sendReply(EpPacketReply.Completed, callbackId);
   }
@@ -5979,16 +6156,21 @@ export class EpConnection extends NetworkConnection {
    * TypeDef id + function index — class-level, no resource instance
    * involved.
    */
-  private async epRequestStaticCall(callbackId: number, tdu: PlainTdu | null): Promise<void> {
+  private epRequestStaticCall(callbackId: number, tdu: PlainTdu | null): Promise<void> {
+    return this.serveCall(callbackId, (deadline) => this.serveStaticCall(callbackId, tdu, deadline));
+  }
+
+  /** @returns whether the call was bound, and ends with its `ServedCall` */
+  private async serveStaticCall(callbackId: number, tdu: PlainTdu | null, deadline: ServedDeadline): Promise<boolean> {
     if (!tdu || !this.warehouse) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
-      return;
+      return false;
     }
     // The session the call arrived on: its ids mean nothing in the next one.
     const session = this.leases.sessionToken;
 
-    const read = await this.readCall(callbackId, tdu, EpPacketRequest.StaticCall);
-    if (!read) return;
+    const read = await this.readCall(callbackId, tdu, EpPacketRequest.StaticCall, deadline);
+    if (!read) return false;
 
     const typeId = asBigInt(read.target[0]);
     const index = memberIndexFromWire(read.target[1]);
@@ -5998,17 +6180,17 @@ export class EpConnection extends NetworkConnection {
       local = this.warehouse.getLocalTypeDefById(typeId);
     } catch {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.TypeDefNotFound);
-      return;
+      return false;
     }
     if (!(local instanceof LocalTypeDef)) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.TypeDefNotFound);
-      return;
+      return false;
     }
 
     const ft = local.template.getFunctionByIndex(index);
     if (!ft || !ft.isStatic) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.MethodNotFound);
-      return;
+      return false;
     }
 
     if (
@@ -6022,21 +6204,27 @@ export class EpConnection extends NetworkConnection {
         /* supportsDelay */ true,
       ))
     )
-      return;
+      return false;
 
-    const bound = await this.bindCall(callbackId, ft, read, false, session);
-    if (!bound) return;
+    const bound = await this.bindCall(callbackId, ft, read, false, session, deadline);
+    if (!bound) return false;
 
     let result: unknown;
     try {
-      result = local.invokeStaticFunction(ft.name, castArguments(ft, bound.args, true) as unknown[]);
+      const args = castArguments(ft, bound.args, true) as unknown[];
+      // Immediately before the function runs.
+      if (!this.answers(bound.call)) {
+        bound.call.end();
+        return true;
+      }
+      result = local.invokeStaticFunction(ft.name, withInvocationContext(ft, args, deadline));
     } catch (e) {
-      bound.call.end();
-      this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
-      return;
+      this.failCall(callbackId, bound.call, e);
+      return true;
     }
 
     this.replyWithFunctionResult(callbackId, ft, result, bound.call);
+    return true;
   }
 
   /** Server handler: resolve the resource and set a property by index. */
@@ -6915,7 +7103,7 @@ export class EpConnection extends NetworkConnection {
     this.orderedRequests.delete(callbackId);
     this.chunkDecodeQueues.delete(callbackId);
     req?.triggerError(error);
-    this.endCall(callbackId);
+    this.endCall(callbackId, true);
   }
 
   /** Decodes the arguments of an error, progress, warning or propagation reply. */
@@ -7252,7 +7440,7 @@ export class EpConnection extends NetworkConnection {
     if (!req) return;
     this.requests.delete(callbackId);
     this.chunkDecodeQueues.delete(callbackId);
-    this.endCall(callbackId);
+    this.endCall(callbackId, true);
     let args: unknown[];
     try {
       args = (this.decode(tdu) as unknown[]) ?? [];
@@ -7328,6 +7516,7 @@ export class EpConnection extends NetworkConnection {
 
     const pending = [...this.requests.values()];
     this.requests.clear();
+    for (const call of this.calls.values()) call.deadline?.stopTimer();
     this.calls.clear();
     for (const req of pending) req.triggerError(connectionClosed);
 
@@ -7343,7 +7532,7 @@ export class EpConnection extends NetworkConnection {
     this.neededTypeDefs.clear();
     this.typeDefsFetchBlockedOn.clear();
 
-    for (const invocation of this.invocations.values()) void invocation.terminate();
+    for (const invocation of this.invocations.values()) void this.terminateQuietly(invocation);
     this.invocations.clear();
 
     if (this.shouldAutoReconnect()) this.scheduleReconnect();
@@ -7619,6 +7808,27 @@ function declaredWireValue(declared: Tru | undefined, value: unknown): unknown {
 }
 
 /**
+ * The deadline of `EpCallOptions` as a request carries it, `null` for none.
+ *
+ * @throws RangeError for one that is no number, or above the largest
+ */
+function callDeadline(value: number | null | undefined): number | null {
+  if (value == null) return null;
+  if (typeof value !== "number" || Number.isNaN(value) || value > MAXIMUM_CALL_DEADLINE)
+    throw new RangeError(LeaseErrors.deadline);
+  return Math.max(Math.floor(value), 0);
+}
+
+/**
+ * The arguments a function is run with: with `@Export`'s `context` option, the declared ones and
+ * then its `InvocationContext`, in a place no argument of the caller can take.
+ */
+function withInvocationContext(ft: FunctionTemplate, args: unknown[], deadline: ServedDeadline): unknown[] {
+  if (!ft.context) return args;
+  return [...ft.args.map((_, i) => args[i]), deadline.context()];
+}
+
+/**
  * The value of a call request (docs/tensor-arguments.md, "Call requests"), composed when the
  * request is sent: the target items, then `Arguments` as a positional `List` or, for a `Map` of
  * argument index to value, as the indexed `TypedMap<UInt8, Dynamic>`, then `Leases`, `Null`
@@ -7673,9 +7883,9 @@ function placeOfHead(start: string, declared: Tru | undefined, member: number | 
  * The whole value of a handle, read once and not kept in it: the tensor, or for a ragged head
  * the ragged value over its values tensor (docs/tensor-ragged.md, "Leases").
  */
-async function readWholeOnce(source: TensorLease): Promise<Tensor | RaggedTensor> {
+async function readWholeOnce(source: TensorLease, signal?: AbortSignal): Promise<Tensor | RaggedTensor> {
   const head = source.head;
-  const values = await source.getRegion(new Array<number>(head.rank).fill(0), head.shape);
+  const values = await source.getRegion(new Array<number>(head.rank).fill(0), head.shape, signal);
   return head.ragged ? raggedOfHead(head.ragged.descriptor, head.ragged.offsets, values) : values;
 }
 

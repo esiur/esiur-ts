@@ -62,6 +62,9 @@ export class AsyncStreamReply<T = unknown> extends AsyncReply<T> implements Asyn
     private readonly resumeFn: () => AsyncReply,
   ) {
     super();
+    // A stream that fails before it started may have nobody iterating it yet, or ever: its error
+    // is in the reply, and in every iteration that awaits this.
+    this.startedDeferred.promise.catch(() => undefined);
     this.chunk((value) => this.receiveItem(value as T));
   }
 
