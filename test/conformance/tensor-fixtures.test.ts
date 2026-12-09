@@ -21,11 +21,20 @@ import {
   readLeasedReply,
   readRegionReply,
 } from "../../src/data/Leases.js";
-import { Tensor, type TensorData } from "../../src/data/Tensor.js";
+import {
+  Tensor,
+  float8E4M3FromNumber,
+  float8E4M3ToNumber,
+  float8E5M2FromNumber,
+  float8E5M2ToNumber,
+  tensorDtypeName,
+  type TensorData,
+} from "../../src/data/Tensor.js";
+import { castToDeclared } from "../../src/data/TensorCast.js";
 import { TensorChunks, type TensorBox } from "../../src/data/TensorChunks.js";
 import { TensorHead } from "../../src/data/TensorHead.js";
 import { TensorRegion } from "../../src/data/TensorRegion.js";
-import { Tru, TruTensor } from "../../src/data/Tru.js";
+import { Tru, TruTensor, TruTypeDef, tensorElementSize } from "../../src/data/Tru.js";
 import { TruIdentifier } from "../../src/data/TruIdentifier.js";
 import { Uuid } from "../../src/data/Uuid.js";
 import { u8, u16, u32, u64 } from "../../src/data/widths.js";
@@ -55,6 +64,14 @@ import {
 } from "../../src/resource/ResourceJournal.js";
 import { Warehouse } from "../../src/resource/Warehouse.js";
 import { MemoryStore } from "../../src/stores/MemoryStore.js";
+import { QuantizedTensor } from "../../src/resource/QuantizedTensor.js";
+import {
+  QUANTIZED_TENSOR_TYPEDEF_ID,
+  isWellKnownTypeDefId,
+  wellKnownTypeDefById,
+  wellKnownTypeDefByType,
+} from "../../src/data/wellKnown.js";
+import { composeForSignature, name64, signatureOf } from "../../src/data/typeDefSignature.js";
 
 /**
  * Cross-implementation tensor vectors (docs/tensor-type.md, "Conformance").
@@ -92,6 +109,13 @@ import { MemoryStore } from "../../src/stores/MemoryStore.js";
  * error the document gives; `leaseScripts` packet sequences with their
  * outcome, whose packets are checked here and whose outcome belongs to the
  * connection.
+ * The quantized sections (docs/tensor-quantized.md): `wellKnown` pins the
+ * built-in definition of `Esiur.QuantizedTensor` (its fixed TypeDefInfo and
+ * signature) and the references to it; `quantized` holds records that compose
+ * to `hex`, read back and dequantize to Float32 bits; `quantizedAccepts` holds
+ * declarations and values a member accepts; `quantizedRejects` holds records
+ * that decode and fail validation with `message`, a record nested in a list,
+ * which nothing checks, and references that fail to parse.
  */
 
 type ElementName =
@@ -107,7 +131,22 @@ type ElementName =
   | "Int64"
   | "Float64"
   | "Float16"
-  | "BFloat16";
+  | "BFloat16"
+  | "Float8E4M3"
+  | "Float8E5M2";
+
+/** docs/tensor-quantized.md, "Narrowing": a narrowing of binary64 bits, or Casting rule 2. */
+type Float8NarrowingEntry =
+  | {
+      name: string;
+      kind: "narrow";
+      element: "Float8E4M3" | "Float8E5M2";
+      input: string;
+      bits: string;
+      saturateBits: string;
+      signVisible: boolean;
+    }
+  | { name: string; kind: "cast"; element: "Float8E4M3" | "Float8E5M2"; declared: string; list: number[]; dataHex: string };
 
 interface TensorFixture {
   fixtureVersion: number;
@@ -145,6 +184,7 @@ interface TensorFixture {
   /** JSON text that a reader told `element` (null: told nothing) must refuse. */
   jsonRejects: Array<{ name: string; element: ElementName | null; json: string; reason: string }>;
   /** The object form in texts no writer here produces, and the tensor a reader told `declared` reads. */
+  float8Narrowing: Float8NarrowingEntry[];
   jsonReads: Array<{
     name: string;
     declared: ElementName | null;
@@ -453,13 +493,67 @@ interface TensorFixture {
       | { kind: "ownTensor"; leaseId: number }
       | { kind: "ignored" };
   }>;
+  /** The well-known definitions (docs/tensor-quantized.md): the definition, its references, and a reject. */
+  wellKnown: Array<
+    | {
+        name: string;
+        kind: "definition";
+        typeDefId: string;
+        typeName: string;
+        fields: Array<{ name: string; type: string }>;
+        canonical: string;
+        answer: string;
+        signature: string;
+      }
+    | { name: string; kind: "reference"; hex: string; typeDefId: string; nullable: boolean }
+    | { name: string; kind: "signatureReference"; hex: string }
+    | { name: string; kind: "reject"; hex: string; message: string }
+  >;
+  /** QuantizedTensor records, their bytes and fields, and what they dequantize to. */
+  quantized: Array<{
+    name: string;
+    hex: string;
+    fields: QuantizedFields;
+    dequantized: { shape: number[]; data: string } | null;
+    refusal: string | null;
+  }>;
+  /** Declarations and values a member accepts. */
+  quantizedAccepts: Array<{ name: string; declared: string; value: string }>;
+  /** Records refused at a member boundary, a nested record no boundary checks, and references that fail. */
+  quantizedRejects: Array<
+    | { name: string; kind: "record"; hex: string; fields: QuantizedFields; message: string; outcomes: QuantizedOutcomes }
+    | { name: string; kind: "nested"; hex: string; fields: QuantizedFields; message: null; reason: string }
+    | { name: string; kind: "reference"; hex: string; message: string }
+  >;
+}
+
+/** The fields of a QuantizedTensor as the quantized sections write them; a tensor is `{ dtype, shape, data }`. */
+interface QuantizedFields {
+  Axis: number | null;
+  BlockSize: number;
+  Packing: number;
+  Scale: JournalTensor | null;
+  Values: JournalTensor | null;
+  Width: number;
+  ZeroPoint: JournalTensor | null;
+}
+
+/** The outcome of an invalid record at each member boundary. */
+interface QuantizedOutcomes {
+  send: "refused";
+  argument: { errorType: "Exception"; code: number };
+  writtenProperty: { errorType: "Exception"; code: number };
+  returnValue: { errorType: "Exception"; code: number };
+  reply: { errorType: "Exception"; code: number; local: true };
+  attachReply: "attachFails";
+  notification: "dropped";
 }
 
 /** A value of the lease sections. */
 type LeaseValue =
   | JournalValue
   | { lease: number; head: { dtype: DtypeName; shape: number[] } }
-  | { record: { typeDefId: number; fields: LeaseValue[] } }
+  | { record: { typeDefId: string; fields: LeaseValue[] } }
   | { tuple: { types: string[]; elements: LeaseValue[] } }
   | { int32List: number[] };
 
@@ -473,7 +567,8 @@ interface LeaseHead {
 }
 
 interface LeaseRecordType {
-  typeDefId: number;
+  /** A decimal string, as every TypeDef id of the file. */
+  typeDefId: string;
   name: string;
   fields: Array<{ name: string; type: string }>;
 }
@@ -517,34 +612,58 @@ interface JournalTensor {
   data: string;
 }
 
-/** A value in the journal sections: a tensor, a region of one, or a text. */
+/**
+ * A value in the journal sections: a tensor, a region of one, or a text. The lease sections
+ * add three kinds for the other fields of a QuantizedTensor (docs/tensor-quantized.md,
+ * "Conformance"): `Null`, and a number written as its declared `UInt8` or `UInt32`.
+ */
 type JournalValue =
   | { tensor: JournalTensor }
   | { region: JournalTensor & { offset: number[] } }
-  | { text: string };
+  | { text: string }
+  | { null: true }
+  | { uint8: number }
+  | { uint32: number };
 
-/** The name of an element type in the JSON form, which the region sections use. */
-type DtypeName = Lowercase<ElementName>;
+/**
+ * The name of an element type in the JSON form, which the region sections use: the library's
+ * own `dtype` name ({@link tensorDtypeName}), which is not always the lowercased element name
+ * (`float8_e4m3fn` for `Float8E4M3`).
+ */
+type DtypeName = string;
 
-const ELEMENT_OF: Record<DtypeName, ElementName> = {
-  bool: "Bool",
-  uint8: "UInt8",
-  int8: "Int8",
-  uint16: "UInt16",
-  int16: "Int16",
-  uint32: "UInt32",
-  int32: "Int32",
-  float32: "Float32",
-  uint64: "UInt64",
-  int64: "Int64",
-  float64: "Float64",
-  float16: "Float16",
-  bfloat16: "BFloat16",
-};
+const ELEMENT_NAMES: readonly ElementName[] = [
+  "Bool",
+  "UInt8",
+  "Int8",
+  "UInt16",
+  "Int16",
+  "UInt32",
+  "Int32",
+  "Float32",
+  "UInt64",
+  "Int64",
+  "Float64",
+  "Float16",
+  "BFloat16",
+  "Float8E4M3",
+  "Float8E5M2",
+];
+
+/** The element a `dtype` names, by the library's own table. */
+const ELEMENT_OF: Record<DtypeName, ElementName> = Object.fromEntries(
+  ELEMENT_NAMES.map((element) => [tensorDtypeName(TruIdentifier[element]), element]),
+);
+
+/** The `dtype` of an element type, by the library's own table. */
+const dtypeOf = (element: TruIdentifier): DtypeName => tensorDtypeName(element);
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/tensor-v1.json", import.meta.url), "utf8"),
 ) as TensorFixture;
+
+/** How many element types the fixture covers: every count of element types below is this one. */
+const ELEMENT_COUNT = new Set(fixture.tensors.map((d) => d.element)).size;
 
 const bytes = (hex: string): Uint8Array => DC.fromHex(hex, null);
 
@@ -582,6 +701,9 @@ function arrayType(element: ElementName): new (buffer: ArrayBuffer) => TensorDat
       );
     case "BFloat16":
       return Uint16Array;
+    case "Float8E4M3":
+    case "Float8E5M2":
+      return Uint8Array;
   }
 }
 
@@ -613,6 +735,8 @@ function elementWidth(element: ElementName): number {
     case "Bool":
     case "UInt8":
     case "Int8":
+    case "Float8E4M3":
+    case "Float8E5M2":
       return 1;
     case "UInt16":
     case "Int16":
@@ -646,17 +770,21 @@ const journalTensor = (value: JournalTensor): Tensor => tensorOf(ELEMENT_OF[valu
 function journalValue(value: JournalValue): unknown {
   if ("text" in value) return value.text;
   if ("tensor" in value) return journalTensor(value.tensor);
+  if ("null" in value) return null;
+  if ("uint8" in value) return u8(value.uint8);
+  if ("uint32" in value) return u32(value.uint32);
   return new TensorRegion(value.region.offset, journalTensor(value.region));
 }
 
 /** A value a journal gave, as the journal sections write it. */
 function describeJournalValue(value: unknown): JournalValue {
   const describe = (tensor: Tensor): JournalTensor => ({
-    dtype: TruIdentifier[tensor.element].toLowerCase() as DtypeName,
+    dtype: dtypeOf(tensor.element),
     shape: [...tensor.shape],
     data: hex(tensor.toBytes()),
   });
   if (typeof value === "string") return { text: value };
+  if (value === null) return { null: true };
   if (value instanceof Tensor) return { tensor: describe(value) };
   if (value instanceof TensorRegion) {
     const { dtype, shape, data } = describe(value.value);
@@ -685,7 +813,7 @@ class LoggedTensor extends Resource {
 }
 
 const describeTensor = (tensor: Tensor): JournalTensor => ({
-  dtype: TruIdentifier[tensor.element].toLowerCase() as DtypeName,
+  dtype: dtypeOf(tensor.element),
   shape: [...tensor.shape],
   data: hex(tensor.toBytes()),
 });
@@ -699,7 +827,7 @@ function stateValue(value: StateValue): unknown {
 /** A value read from where a head may be, as the fixture writes it. */
 function describeState(value: unknown): StateValue {
   if (value instanceof TensorHead)
-    return { head: { dtype: TruIdentifier[value.element].toLowerCase() as DtypeName, shape: [...value.shape] } };
+    return { head: { dtype: dtypeOf(value.element), shape: [...value.shape] } };
   return describeJournalValue(value);
 }
 
@@ -786,9 +914,14 @@ class LeasedOuter extends EsiurRecord {
 
 /** The record types of the lease sections, registered in the order that gives them TypeDefs 1 and 2. */
 const leaseWarehouse = new Warehouse();
-const LEASE_RECORDS = new Map<number, new () => EsiurRecord>();
+const LEASE_RECORDS = new Map<string, new () => EsiurRecord>();
 for (const Class of [LeasedLayer, LeasedOuter])
-  LEASE_RECORDS.set(Number(leaseWarehouse.getLocalTypeDefByType(Class).id), Class);
+  LEASE_RECORDS.set(String(leaseWarehouse.getLocalTypeDefByType(Class).id), Class);
+// An id in the reserved range is resolved from the built-in table, never from the fixture's `records`.
+const leaseRecordClass = (typeDefId: string): new () => EsiurRecord =>
+  isWellKnownTypeDefId(BigInt(typeDefId))
+    ? (wellKnownTypeDefById(BigInt(typeDefId))!.createInstance().constructor as new () => EsiurRecord)
+    : LEASE_RECORDS.get(typeDefId)!;
 
 type RecordFields = { [field: string]: unknown };
 
@@ -796,15 +929,19 @@ const leaseTypeDef = (Class: new () => EsiurRecord): LocalTypeDef =>
   leaseWarehouse.getLocalTypeDefByType(Class) as LocalTypeDef;
 const fieldsOf = (Class: new () => EsiurRecord): string[] =>
   leaseTypeDef(Class).template.properties.map((property) => property.name);
+const leaseRecordFields = (typeDefId: string): string[] =>
+  isWellKnownTypeDefId(BigInt(typeDefId))
+    ? wellKnownTypeDefById(BigInt(typeDefId))!.template.properties.map((property) => property.name)
+    : fieldsOf(LEASE_RECORDS.get(typeDefId)!);
 
 /** A value of the lease sections as a sender passes it. */
 function leaseArgument(value: LeaseValue): unknown {
   if ("lease" in value)
     return new LeaseRef(value.lease, new TensorHead(TruIdentifier[ELEMENT_OF[value.head.dtype]], value.head.shape));
   if ("record" in value) {
-    const Class = LEASE_RECORDS.get(value.record.typeDefId)!;
+    const Class = leaseRecordClass(value.record.typeDefId);
     const record = new Class() as unknown as RecordFields;
-    fieldsOf(Class).forEach((field, at) => (record[field] = leaseArgument(value.record.fields[at])));
+    leaseRecordFields(value.record.typeDefId).forEach((field, at) => (record[field] = leaseArgument(value.record.fields[at])));
     return record;
   }
   if ("tuple" in value)
@@ -821,18 +958,40 @@ function describeLease(value: unknown): unknown {
   if (value instanceof LeaseRef)
     return {
       lease: value.leaseId,
-      head: { dtype: TruIdentifier[value.head.element].toLowerCase(), shape: [...value.head.shape] },
+      head: { dtype: dtypeOf(value.head.element), shape: [...value.head.shape] },
     };
-  for (const [typeDefId, Class] of LEASE_RECORDS)
-    if (value instanceof Class)
+  if (value instanceof EsiurRecord) {
+    const builtIn = wellKnownTypeDefByType(value.constructor);
+    const typeDefId = builtIn
+      ? String(builtIn.id)
+      : [...LEASE_RECORDS].find(([, Class]) => value instanceof Class)?.[0];
+    if (typeDefId !== undefined)
       return {
-        record: { typeDefId, fields: fieldsOf(Class).map((field) => describeLease((value as unknown as RecordFields)[field])) },
+        record: {
+          typeDefId,
+          fields: leaseRecordFields(typeDefId).map((field, at) =>
+            describeLeaseField(builtIn?.template.properties[at].valueType, (value as unknown as RecordFields)[field]),
+          ),
+        },
       };
+  }
   // A List<Int32> reads as an array of numbers; a tuple of the fixture never holds a bare number.
   if (Array.isArray(value) && value.length > 0 && value.every((item) => typeof item === "number"))
     return { int32List: [...(value as number[])] };
   if (Array.isArray(value)) return { tuple: value.map(describeLease) };
   return describeJournalValue(value);
+}
+
+/**
+ * A field of a record a receiver read: a number by the width its declaration gives it, as the
+ * fixture writes the fields of a QuantizedTensor; anything else as {@link describeLease} does.
+ */
+function describeLeaseField(declared: Tru | null | undefined, value: unknown): unknown {
+  if (typeof value === "number" && declared != null) {
+    if (declared.identifier === TruIdentifier.UInt8) return { uint8: value };
+    if (declared.identifier === TruIdentifier.UInt32) return { uint32: value };
+  }
+  return describeLease(value);
 }
 
 function comparableLease(value: LeaseValue): unknown {
@@ -846,7 +1005,7 @@ const describeLeaseRef = (lease: LeaseRef): LeaseHead => ({
   argument: lease.position.argument,
   member: lease.position.member,
   returned: lease.returned,
-  dtype: TruIdentifier[lease.head.element].toLowerCase() as DtypeName,
+  dtype: dtypeOf(lease.head.element),
   shape: [...lease.head.shape],
 });
 
@@ -864,6 +1023,40 @@ function expectPacket(data: Uint8Array, method: EpPacketMethod, action: number, 
   expect(packet.method).toBe(method);
   expect(packet.action).toBe(action);
   if (callbackId !== undefined && method !== EpPacketMethod.Notification) expect(packet.callbackId).toBe(callbackId);
+}
+
+/** A QuantizedTensor with the fields the quantized sections give. */
+function quantizedRecord(fields: QuantizedFields): QuantizedTensor {
+  const tensor = (value: JournalTensor | null): Tensor | null => (value === null ? null : journalTensor(value));
+  return new QuantizedTensor({
+    Axis: fields.Axis,
+    BlockSize: fields.BlockSize,
+    Packing: fields.Packing,
+    Scale: tensor(fields.Scale),
+    Values: tensor(fields.Values),
+    Width: fields.Width,
+    ZeroPoint: tensor(fields.ZeroPoint),
+  });
+}
+
+/** A record read back, in the form of the quantized sections. */
+function describeQuantized(value: unknown): QuantizedFields {
+  expect(value).toBeInstanceOf(QuantizedTensor);
+  const record = value as QuantizedTensor;
+  const tensor = (field: unknown): JournalTensor | null => {
+    if (field === null) return null;
+    expect(field).toBeInstanceOf(Tensor);
+    return describeTensor(field as Tensor);
+  };
+  return {
+    Axis: record.Axis,
+    BlockSize: record.BlockSize,
+    Packing: record.Packing,
+    Scale: tensor(record.Scale),
+    Values: tensor(record.Values),
+    Width: record.Width,
+    ZeroPoint: tensor(record.ZeroPoint),
+  };
 }
 
 describe("tensor conformance fixture (tensor-v1.json)", () => {
@@ -884,10 +1077,16 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
   });
 
   it("covers every element type and every required case", () => {
-    expect(new Set(fixture.tensors.map((d) => d.element)).size).toBe(13);
+    // The element types of the fixture are those of this library, and those of this test.
+    const libraryElements = Object.values(TruIdentifier).filter(
+      (identifier): identifier is TruIdentifier => typeof identifier === "number" && tensorElementSize(identifier) > 0,
+    );
+    expect(ELEMENT_COUNT).toBe(libraryElements.length);
+    expect(new Set(fixture.tensors.map((d) => d.element))).toEqual(new Set(ELEMENT_NAMES));
+    expect(new Set(fixture.tensors.map((d) => d.element)).size).toBe(ELEMENT_COUNT);
     for (const rank of [0, 1, 3])
-      expect(new Set(fixture.tensors.filter((d) => d.shape.length === rank).map((d) => d.element)).size).toBe(13);
-    expect(new Set(fixture.descriptors.map((d) => d.element)).size).toBe(13);
+      expect(new Set(fixture.tensors.filter((d) => d.shape.length === rank).map((d) => d.element)).size).toBe(ELEMENT_COUNT);
+    expect(new Set(fixture.descriptors.map((d) => d.element)).size).toBe(ELEMENT_COUNT);
     for (const rank of [0, 1, 3, 8, null])
       expect(fixture.descriptors.some((d) => d.rank === rank)).toBe(true);
     expect(fixture.descriptors.some((d) => d.nullable)).toBe(true);
@@ -913,6 +1112,54 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       ]),
     );
     expect(names(fixture.notifications)).toContain("region-bfloat16");
+    // docs/tensor-quantized.md, "Conformance".
+    expect(names(fixture.tensors)).toEqual(
+      expect.arrayContaining(["float8e4m3-special-values", "float8e5m2-special-values"]),
+    );
+    expect(names(fixture.json)).toEqual(
+      expect.arrayContaining(["float8e4m3-special-values", "float8e5m2-special-values"]),
+    );
+    expect(names(fixture.jsonNested)).toEqual(
+      expect.arrayContaining([
+        "float8e4m3-ties-to-even",
+        "float8e4m3-rounds-once",
+        "float8e4m3-464-is-max",
+        "float8e4m3-overflow-is-nan",
+        "float8e4m3-subnormals",
+        "float8e5m2-rounds-once",
+        "float8e5m2-overflow-is-infinity",
+        "float8e5m2-subnormals",
+        "float8-negative-zero",
+      ]),
+    );
+    expect(names(fixture.rejects)).toEqual(
+      expect.arrayContaining(
+        ["float8e4m3", "float8e5m2"].flatMap((lower) => [
+          `${lower}-descriptor-outside-tensor`,
+          `${lower}-list-descriptor`,
+          `${lower}-list-value`,
+        ]),
+      ),
+    );
+    expect(fixture.jsonRejects.map((d) => d.json)).toEqual(
+      expect.arrayContaining([expect.stringContaining('"float8_e4m3"'), expect.stringContaining('"float8_e4m3fnuz"')]),
+    );
+    expect(names(fixture.tensorLists)).toContain("float8e4m3-equal-shapes");
+    expect(names(fixture.regionRejects)).toContain("float8e5m2-one-past-the-edge");
+    expect(names(fixture.notifications)).toContain("region-float8e4m3");
+    // The narrowing table: overflow, saturation, infinity, NaN with and without its sign, and rule 2.
+    const narrowings = fixture.float8Narrowing;
+    expect(new Set(narrowings.map((d) => d.name)).size).toBe(narrowings.length);
+    for (const element of ["Float8E4M3", "Float8E5M2"]) {
+      const of = narrowings.filter((d) => d.kind === "narrow" && d.element === element);
+      expect(of.some((d) => d.kind === "narrow" && d.bits !== d.saturateBits)).toBe(true);
+      expect(of.some((d) => d.kind === "narrow" && d.signVisible)).toBe(true);
+      for (const input of ["7ff8000000000000", "7ff0000000000001", "fff8000000000000", "7ff0000000000000", "fff0000000000000"])
+        expect(of.some((d) => d.kind === "narrow" && d.input === input)).toBe(true);
+    }
+    expect(narrowings.filter((d) => d.kind === "cast")).toEqual([
+      expect.objectContaining({ element: "Float8E4M3", list: [1, 465], dataHex: "387f" }),
+    ]);
   });
 
   it("contains the JSON example of the document, and every element type and rank in JSON", () => {
@@ -920,11 +1167,11 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       '{"dtype":"float32","shape":[2,3],"data":"AAAAPwAAgD4AAIA/AAAAQAAAQEAAAIBA"}',
     );
     for (const rank of [0, 1, 3])
-      expect(new Set(fixture.json.filter((d) => d.shape.length === rank).map((d) => d.element)).size).toBe(13);
+      expect(new Set(fixture.json.filter((d) => d.shape.length === rank).map((d) => d.element)).size).toBe(ELEMENT_COUNT);
     for (const rank of [0, 1, 2, 3])
       expect(
         new Set(fixture.jsonNested.filter((d) => d.shape.length === rank).map((d) => d.element)).size,
-      ).toBe(13);
+      ).toBe(ELEMENT_COUNT);
     // Base64 with two, one and no padding characters.
     for (const padding of [/[^=]==",?\}$/, /[^=]=",?\}$/, /[^="]",?\}$/])
       expect(fixture.json.some((d) => padding.test(d.json))).toBe(true);
@@ -1121,6 +1368,50 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
     });
   });
 
+  // docs/tensor-quantized.md, "Narrowing". A JavaScript number does not carry the sign of a
+  // NaN reliably, so the entries whose result depends on it are not this library's to check.
+  describe("FP8 narrowing", () => {
+    const helpers = {
+      Float8E4M3: { narrow: float8E4M3FromNumber, widen: float8E4M3ToNumber },
+      Float8E5M2: { narrow: float8E5M2FromNumber, widen: float8E5M2ToNumber },
+    };
+    const numberOfBits = (input: string): number => {
+      const raw = bytes(input);
+      return new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getFloat64(0);
+    };
+
+    it.each(fixture.float8Narrowing.filter((d) => !(d.kind === "narrow" && d.signVisible)))("$name", (entry) => {
+      if (entry.kind === "cast") {
+        // Casting rule 2, on the sender and on the receiver.
+        const declared = Tru.parseSync(bytes(entry.declared), 0).value;
+        for (const receive of [false, true]) {
+          const cast = castToDeclared(declared, entry.list, () => "Argument `values` of `Load`", receive);
+          expectTensor(cast, { element: entry.element, shape: [entry.list.length], dataHex: entry.dataHex });
+        }
+        return;
+      }
+      const { narrow, widen } = helpers[entry.element];
+      const value = numberOfBits(entry.input);
+      expect(narrow(value)).toBe(parseInt(entry.bits, 16));
+      expect(narrow(value, false)).toBe(parseInt(entry.bits, 16));
+      expect(narrow(value, true)).toBe(parseInt(entry.saturateBits, 16));
+      // The result widens to a value that narrows to itself, saturated or not.
+      for (const bits of [entry.bits, entry.saturateBits]) {
+        const widened = widen(parseInt(bits, 16));
+        if (!Number.isNaN(widened)) expect(narrow(widened)).toBe(parseInt(bits, 16));
+      }
+    });
+
+    it("marks the entries this library skips, and only NaNs with the sign set", () => {
+      const skipped = fixture.float8Narrowing.filter((d) => d.kind === "narrow" && d.signVisible);
+      expect(skipped.length).toBeGreaterThan(0);
+      for (const entry of skipped) {
+        expect(entry.kind === "narrow" && entry.input).toMatch(/^fff/);
+        expect(Number.isNaN(entry.kind === "narrow" && numberOfBits(entry.input))).toBe(true);
+      }
+    });
+  });
+
   describe("JSON, rejections", () => {
     it.each(fixture.jsonRejects)("$name", (entry) => {
       // The text is JSON; it is the tensor reader that refuses it.
@@ -1141,7 +1432,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
     for (const section of [fixture.regions, fixture.regionRejects, fixture.notifications])
       expect(new Set(section.map((d) => d.name)).size).toBe(section.length);
 
-    expect(new Set(fixture.regions.map((d) => d.dtype)).size).toBe(13);
+    expect(new Set(fixture.regions.map((d) => d.dtype)).size).toBe(ELEMENT_COUNT);
     for (const rank of [0, 1, 2, 3, 8]) expect(fixture.regions.some((d) => d.shape.length === rank)).toBe(true);
     // The whole tensor, an empty region, one row of a matrix, one column.
     expect(fixture.regions.some((d) => d.shape.length > 0 && d.size.join() === d.shape.join())).toBe(true);
@@ -1550,7 +1841,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       "value",
     ]);
     const alone = fixture.heads.filter((d) => d.position === "value");
-    expect(new Set(alone.map((d) => d.dtype)).size).toBe(13);
+    expect(new Set(alone.map((d) => d.dtype)).size).toBe(ELEMENT_COUNT);
     expect(alone.some((d) => d.shape!.length === 0)).toBe(true);
     // Elements no length field of a TDU has to hold.
     expect(alone.some((d) => d.byteLength! > 0xffffffff)).toBe(true);
@@ -1579,8 +1870,8 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
     expect(fixture.regionLogs.some((d) => d.steps.some((step) => step.op === "whole" && step.floor === null))).toBe(true);
     expect(fixture.regionLogs.some((d) => d.steps.some((step) => step.log.length === d.maximumEntries))).toBe(true);
 
-    expect(new Set(fixture.regionReads.map((d) => d.dtype)).size).toBe(13);
-    expect(new Set(fixture.regionWrites.map((d) => d.dtype)).size).toBe(13);
+    expect(new Set(fixture.regionReads.map((d) => d.dtype)).size).toBe(ELEMENT_COUNT);
+    expect(new Set(fixture.regionWrites.map((d) => d.dtype)).size).toBe(ELEMENT_COUNT);
     expect(fixture.regionWrites.some((d) => d.base === null)).toBe(true);
     expect(fixture.regionWrites.some((d) => d.base !== null)).toBe(true);
 
@@ -2076,6 +2367,18 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         expect(entry.packet.match(continuation)?.length).toBe(count);
       }
 
+    // A QuantizedTensor with its `Values` leased, and one whose `Scale` is a head too
+    // (docs/tensor-quantized.md, "Conformance"), with the value kinds of its other fields.
+    for (const section of [calls.map((d) => d.arguments[0]?.value), fixture.leasedReplies.map((d) => d.value)]) {
+      const quantized = section.filter(
+        (value): value is Extract<LeaseValue, { record: unknown }> =>
+          value !== undefined && "record" in value && value.record.typeDefId === String(QUANTIZED_TENSOR_TYPEDEF_ID),
+      );
+      expect(quantized.length).toBeGreaterThanOrEqual(2);
+      const kinds = new Set(quantized.flatMap((value) => value.record.fields.map((field) => Object.keys(field)[0])));
+      for (const kind of ["null", "uint8", "uint32", "tensor", "lease"]) expect(kinds.has(kind)).toBe(true);
+    }
+
     const replies = fixture.leasedReplies;
     expect(replies.some((d) => "record" in d.value && d.heads.length === 2)).toBe(true);
     expect(replies.some((d) => "tuple" in d.value)).toBe(true);
@@ -2136,7 +2439,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       const Class = LEASE_RECORDS.get(record.typeDefId)!;
       expect(Class.name).toBe(record.name);
       const typeDef = leaseTypeDef(Class);
-      expect(Number(typeDef.id)).toBe(record.typeDefId);
+      expect(String(typeDef.id)).toBe(record.typeDefId);
       expect(
         typeDef.template.properties.map((property) => ({ name: property.name, type: hex(property.valueType!.compose()) })),
       ).toEqual(record.fields);
@@ -2180,6 +2483,85 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       const read = await readLeasedReply(data, 5, { senderParity, warehouse: leaseWarehouse });
       expect(describeLease(read.value)).toEqual(comparableLease(entry.value));
       expect(read.leases.map(describeLeaseRef)).toEqual(entry.heads);
+    });
+  });
+
+  describe("QuantizedTensor under the handle API (fromLeased)", () => {
+    const isQuantized = (value: LeaseValue): boolean =>
+      "record" in value && isWellKnownTypeDefId(BigInt(value.record.typeDefId));
+    // Every QuantizedTensor of the lease sections, as an argument and as a reply.
+    const cases = [
+      ...fixture.leasedCalls.flatMap((entry) =>
+        entry.arguments.flatMap(({ index, value }) =>
+          isQuantized(value) ? [{ name: `leasedCalls/${entry.name}`, entry, index }] : [],
+        ),
+      ),
+      ...fixture.leasedReplies.flatMap((entry) =>
+        isQuantized(entry.value) ? [{ name: `leasedReplies/${entry.name}`, entry, index: null }] : [],
+      ),
+    ];
+
+    it("covers the record of the document under both lease positions, and a leased Scale", () => {
+      const names = cases.map(({ name }) => name);
+      expect(names).toContain("leasedCalls/quantized-values-leased");
+      expect(names).toContain("leasedReplies/quantized-values-leased");
+      for (const section of ["leasedCalls", "leasedReplies"])
+        expect(
+          cases.some(
+            ({ name, entry }) => name.startsWith(section) && entry.heads.some((head) => head.member === 3) && entry.heads.some((head) => head.member === 4),
+          ),
+        ).toBe(true);
+      for (const { entry } of cases) expect(entry.records).toEqual([]);
+    });
+
+    it.each(cases)("$name", async ({ entry, index }) => {
+      // Decoded with no warehouse: the definition is built in.
+      const data = bytes(entry.packet);
+      const senderParity = entry.opened ? 0 : 1;
+      const value =
+        index === null
+          ? (await readLeasedReply(data, 5, { senderParity })).value
+          : ((await readCallRequest(data, 5, callTargetCount(EpPacketRequest[(entry as TensorFixture["leasedCalls"][number]).request]), { senderParity }))
+              .arguments as unknown[])[index];
+      expect(value).toBeInstanceOf(QuantizedTensor);
+      const record = value as QuantizedTensor;
+
+      // The handle API gives a handle in each field that was a head; each is served here from a
+      // tensor of the head's element and shape, and counted as it loads.
+      const served = new Map<string, Tensor>();
+      let loads = 0;
+      for (const field of ["Scale", "Values", "ZeroPoint"] as const) {
+        const ref = record[field];
+        if (!(ref instanceof LeaseRef)) continue;
+        const element = ref.head.element;
+        const content = new Uint8Array(ref.head.byteLength).map((_, i) => (i * 7 + 3) & 0xff);
+        const tensor = Tensor.fromBytes(element, [...ref.head.shape], content);
+        served.set(field, tensor);
+        record[field] = {
+          leaseId: ref.leaseId,
+          head: ref.head,
+          load: async () => {
+            loads++;
+            return tensor;
+          },
+        } as unknown as QuantizedTensor["Values"];
+      }
+      expect(served.size).toBe(entry.heads.length);
+      // Validated against the heads' descriptors, before anything is loaded.
+      expect(() => record.validate()).not.toThrow();
+      expect(loads).toBe(0);
+
+      const whole = await QuantizedTensor.fromLeased(record);
+      expect(loads).toBe(served.size);
+      expect(whole).toBeInstanceOf(QuantizedTensor);
+      expect(whole).not.toBe(record);
+      for (const field of ["Scale", "Values", "ZeroPoint"] as const) {
+        if (served.has(field)) expect(whole[field]).toBe(served.get(field));
+        else expect(whole[field]).toBe(record[field]);
+        expect(whole[field] === null || whole[field] instanceof Tensor).toBe(true);
+      }
+      for (const field of ["Axis", "BlockSize", "Packing", "Width"] as const) expect(whole[field]).toBe(record[field]);
+      expect(() => whole.validate()).not.toThrow();
     });
   });
 
@@ -2270,6 +2652,139 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         expect(outcome.message).toBe(LeaseErrors.leaseNotFound(read.leaseId));
       }
       if (outcome.kind === "reply") expectPacket(bytes(outcome.packet), EpPacketMethod.Reply, EpPacketReply.Completed, undefined);
+    });
+  });
+
+  // ---- quantized tensors (docs/tensor-quantized.md) ----------------------------------
+
+  describe("well-known definitions", () => {
+    const builtIn = wellKnownTypeDefById(QUANTIZED_TENSOR_TYPEDEF_ID)!;
+
+    it.each(fixture.wellKnown)("$name", (entry) => {
+      switch (entry.kind) {
+        case "definition": {
+          const definition = wellKnownTypeDefById(BigInt(entry.typeDefId))!;
+          expect(definition).toBe(builtIn);
+          expect(definition.name).toBe(entry.typeName);
+          expect(
+            definition.template.properties.map((property) => ({ name: property.name, type: hex(property.valueType!.compose()) })),
+          ).toEqual(entry.fields);
+          expect(hex(definition.info.canonical)).toBe(entry.canonical);
+          expect(hex(definition.info.answer)).toBe(entry.answer);
+          expect(String(definition.info.signature)).toBe(entry.signature);
+          expect(String(signatureOf(definition.info.canonical))).toBe(entry.signature);
+          expect(String(definition.signature)).toBe(entry.signature);
+          // The answer decodes to the definition, under its id and with its signature.
+          const answer = parse(definition.info.answer) as { id: bigint; name: string; signature: bigint };
+          expect(String(answer.id)).toBe(entry.typeDefId);
+          expect(answer.name).toBe(entry.typeName);
+          expect(String(answer.signature)).toBe(entry.signature);
+          break;
+        }
+        case "reference": {
+          const declared = entry.nullable ? t.nullable(t.quantizedTensor) : t.quantizedTensor;
+          expect(hex(declared.compose())).toBe(entry.hex);
+          // A connection does not make it RemoteType: the id means the same to the receiver.
+          expect(hex(declared.compose({}))).toBe(entry.hex);
+          const read = Tru.parseSync(bytes(entry.hex), 0);
+          expect(read.size).toBe(9);
+          expect(read.value).toBeInstanceOf(TruTypeDef);
+          expect((read.value as TruTypeDef).typeDef).toBe(builtIn);
+          expect(String((read.value as TruTypeDef).typeDef.id)).toBe(entry.typeDefId);
+          expect(read.value.nullable).toBe(entry.nullable);
+          break;
+        }
+        case "signatureReference":
+          expect(hex(composeForSignature(() => t.quantizedTensor.compose()))).toBe(entry.hex);
+          expect(entry.hex).toBe("46" + hex(DC.uint64ToBytes(name64("Esiur.QuantizedTensor"))));
+          break;
+        case "reject":
+          expect(() => Tru.parseSync(bytes(entry.hex), 0)).toThrow(entry.message);
+          break;
+      }
+    });
+  });
+
+  describe("quantized records", () => {
+    it.each(fixture.quantized)("$name", (entry) => {
+      expect(hex(compose(quantizedRecord(entry.fields)))).toBe(entry.hex);
+      const read = parse(bytes(entry.hex));
+      expect(describeQuantized(read)).toEqual(entry.fields);
+      const record = read as QuantizedTensor;
+      expect(() => record.validate()).not.toThrow();
+      if (entry.dequantized === null) {
+        expect(() => record.dequantize()).toThrow(entry.refusal!);
+      } else {
+        const real = record.dequantize();
+        expect(real.element).toBe(TruIdentifier.Float32);
+        expect({ shape: [...real.shape], data: hex(real.toBytes()) }).toEqual(entry.dequantized);
+      }
+    });
+  });
+
+  describe("quantized accepts", () => {
+    it.each(fixture.quantizedAccepts)("$name", (entry) => {
+      const declared = Tru.parseSync(bytes(entry.declared), 0).value as TruTypeDef;
+      expect(declared.typeDef).toBe(wellKnownTypeDefById(QUANTIZED_TENSOR_TYPEDEF_ID));
+      const value = parse(bytes(entry.value));
+      if (value === null) expect(declared.nullable).toBe(true);
+      else expect(value).toBeInstanceOf(QuantizedTensor);
+      expect(castToDeclared(declared, value, () => entry.name)).toBe(value);
+    });
+  });
+
+  describe("quantized rejects", () => {
+    it.each(fixture.quantizedRejects)("$name", (entry) => {
+      switch (entry.kind) {
+        case "record": {
+          // The composer and the parser never validate: the record travels and decodes.
+          expect(hex(compose(quantizedRecord(entry.fields)))).toBe(entry.hex);
+          const read = parse(bytes(entry.hex)) as QuantizedTensor;
+          expect(describeQuantized(read)).toEqual(entry.fields);
+          expect(() => read.validate()).toThrow(entry.message);
+          // So does every helper, which validates first.
+          expect(() => read.dequantize()).toThrow(entry.message);
+          expect(entry.outcomes.argument.code).toBe(ExceptionCode.RuntimeException);
+          expect(entry.outcomes.reply.code).toBe(ExceptionCode.RuntimeException);
+          break;
+        }
+        case "nested": {
+          const record = quantizedRecord(entry.fields);
+          expect(hex(compose([record]))).toBe(entry.hex);
+          const read = parse(bytes(entry.hex)) as unknown[];
+          expect(read).toHaveLength(1);
+          expect(describeQuantized(read[0])).toEqual(entry.fields);
+          expect(() => (read[0] as QuantizedTensor).validate()).toThrow();
+          break;
+        }
+        case "reference":
+          expect(() => Tru.parseSync(bytes(entry.hex), 0)).toThrow(entry.message);
+          break;
+      }
+    });
+
+    it("has a record for every message of the rules", () => {
+      const messages = fixture.quantizedRejects.flatMap((entry) => (entry.kind === "record" ? [entry.message] : []));
+      for (const pattern of [
+        /^QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32\.$/,
+        /^QuantizedTensor `Values` must be a tensor of a quantized element type, not Null\.$/,
+        /^QuantizedTensor `Values` with packing Int4 must be a tensor of UInt8 of rank 1 or more, not /,
+        /^QuantizedTensor `Values` with packing Int4 and width \d+ must have \d+ in its last dimension, not \d+\.$/,
+        /^QuantizedTensor `Width` must be 0 without a packing, not \d+\.$/,
+        /^QuantizedTensor `Scale` must not be null\.$/,
+        /^QuantizedTensor `Axis` \d+ is outside values of rank \d+\.$/,
+        /^QuantizedTensor `Scale` of rank 0 must have a null `Axis` and block size 0\.$/,
+        /^QuantizedTensor `Scale` of rank \d+ needs an `Axis`\.$/,
+        /^QuantizedTensor `Scale` is Tensor<Float32>\[[\d,]*\] and the values have \d+ along axis \d+\.$/,
+        /^QuantizedTensor `Scale` is Tensor<Float32>\[[\d,]*\]; block size \d+ on axis \d+ of \[[\d,]*\] needs \[[\d,]*\]\.$/,
+        /^QuantizedTensor `ZeroPoint` must be null or a tensor of \w+ with shape \[[\d,]*\]\.$/,
+        /^QuantizedTensor `ZeroPoint` must be null with packing Float4E2M1\.$/,
+        /^QuantizedTensor `Values` with packing 9 must be a tensor of UInt8 of rank 1 or more, not /,
+        /^QuantizedTensor `Width` 0 with packing 9 needs 0 in the last dimension of `Values`, not \d+\.$/,
+      ])
+        expect(messages.some((message) => pattern.test(message)), String(pattern)).toBe(true);
+      expect(fixture.quantizedRejects.some((entry) => entry.kind === "nested")).toBe(true);
+      expect(fixture.quantizedRejects.some((entry) => entry.kind === "reference" && entry.hex === "4602ffffffffffffff")).toBe(true);
     });
   });
 });

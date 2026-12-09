@@ -13,6 +13,7 @@ import type { TypeDefLayout } from "./TypeDefSync.js";
 import { EpMemberUnavailableError } from "./EpMemberUnavailableError.js";
 import { adaptContract } from "./contractBinding.js";
 import { castArguments, castPropertyValue } from "../resource/declaredValues.js";
+import { validateQuantizedArguments, validateQuantizedValue } from "../resource/QuantizedTensor.js";
 import type { ResourceJournalPage, ResourceJournalQuery } from "../resource/ResourceJournal.js";
 import type { EpCallOptions, EpConnection } from "./EpConnection.js";
 import { Tensor } from "../data/Tensor.js";
@@ -1501,15 +1502,23 @@ export class EpResource implements IResource, IDynamicRegionResource {
   /**
    * The arguments of a call to function `index` under the tensor casting rules
    * (docs/tensor-type.md, "Casting"). A tensor the declared argument does not accept is refused
-   * here, before anything is sent, with a `TensorDeclarationError` naming the argument.
+   * here, before anything is sent, with a `TensorDeclarationError` naming the argument; so is
+   * a `QuantizedTensor` argument that breaks a rule of its own (docs/tensor-quantized.md,
+   * "Validation"), with a `QuantizedTensorError`. A relay forwards the arguments it was given
+   * (`forward`) unchecked: the node that binds them checks them.
    */
-  private castArguments(index: number, args: unknown): unknown {
+  private castArguments(index: number, args: unknown, forward = false): unknown {
+    if (!forward) validateQuantizedArguments(args);
     const fn = this.declaredTypeDef.getFunctionByIndex(index);
     return fn ? castArguments(fn, args) : args;
   }
 
-  /** As {@link castArguments}, for a value written to property `index`. */
+  /**
+   * As {@link castArguments}, for a value written to property `index`: a proxy checks it before
+   * it sends `SetProperty`.
+   */
   private castPropertyValue(index: number, value: unknown): unknown {
+    validateQuantizedValue(value);
     const property = this.declaredTypeDef.getPropertyByIndex(index);
     return property ? castPropertyValue(property, value) : value;
   }
@@ -1691,7 +1700,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
     return this.connection.invokeWith(
       this.instanceId,
       index,
-      this.castArguments(index, args) as unknown[],
+      this.castArguments(index, args, options.forward === true) as unknown[],
       this.callOptions(index, options),
     );
   }

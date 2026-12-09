@@ -6,6 +6,7 @@ import { EventSource } from "./decorators.js";
 import { isDynamicResource } from "./IDynamicResource.js";
 import { ResourceCursor } from "./ResourceCursor.js";
 import { castEventValue, castPropertyValue } from "./declaredValues.js";
+import { validateQuantizedValue } from "./QuantizedTensor.js";
 import {
   ResourceJournalEntryKind,
   ensureValidJournalQuery,
@@ -301,8 +302,11 @@ export class Instance {
     // A tensor that the declaration does not accept is refused before it is
     // stored, journaled or sent (docs/tensor-type.md, "Shape validation").
     // The value itself is passed on as it was given; a connection gives it
-    // its wire form when it composes the notification.
+    // its wire form when it composes the notification. A QuantizedTensor is
+    // checked by its own rules at the same point (docs/tensor-quantized.md,
+    // "Validation").
     castPropertyValue(property, value);
+    validateQuantizedValue(value);
     const cursor = this.nextCursor();
     const now = new Date();
     const age = Number(cursor.revision);
@@ -628,6 +632,7 @@ export class Instance {
     if (!def) return;
     // As for a property: refused before it is journaled or sent.
     castEventValue(def, value);
+    validateQuantizedValue(value);
     const cursor = this.nextCursor();
     const recordedAt = new Date();
     this.commitJournal(

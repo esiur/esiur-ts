@@ -2,6 +2,7 @@ import type { IResource } from "./IResource.js";
 import { ResourceCursor } from "./ResourceCursor.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorRegion, regionFits } from "../data/TensorRegion.js";
+import { QuantizedTensor } from "./QuantizedTensor.js";
 import type { TruIdentifier } from "../data/TruIdentifier.js";
 
 export enum ResourceJournalEntryKind {
@@ -180,6 +181,13 @@ function ownCopy(value: unknown): unknown {
 function tensorBytesOf(entry: ResourceJournalEntry): number {
   if (entry.value instanceof Tensor) return entry.value.data.byteLength;
   if (entry.value instanceof TensorRegion) return entry.value.value.data.byteLength;
+  // The tensors of a QuantizedTensor count too (docs/tensor-quantized.md, "Properties, regions,
+  // the journal and storage"), so a record property that changes per batch is bounded by bytes.
+  if (entry.value instanceof QuantizedTensor)
+    return [entry.value.Scale, entry.value.Values, entry.value.ZeroPoint].reduce(
+      (sum: number, field) => sum + (field instanceof Tensor ? field.data.byteLength : 0),
+      0,
+    );
   return 0;
 }
 

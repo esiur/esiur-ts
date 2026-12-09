@@ -9,6 +9,13 @@ import { TypeDefKind, type ITypeDef } from "../data/types/ITypeDef.js";
 import { t } from "../data/descriptors.js";
 import { LocalTypeDef } from "./typedef.js";
 import { Record } from "./records.js";
+// Loaded with the Warehouse so its well-known definition has its class wherever records decode.
+import "./QuantizedTensor.js";
+import {
+  refuseWellKnownRegistration,
+  wellKnownTypeDefById,
+  wellKnownTypeDefByType,
+} from "../data/wellKnown.js";
 import type { EnumType } from "./enums.js";
 import { EpConnection, type EpConnectionOptions } from "../protocol/EpConnection.js";
 import type { RemoteTypeDef } from "../protocol/RemoteTypeDef.js";
@@ -487,11 +494,19 @@ export class Warehouse {
     return this.getTypeDef(ctor);
   }
 
-  /** Get (or lazily create) the type definition for a resource/record class. */
+  /**
+   * Get (or lazily create) the type definition for a resource/record class. The class of a
+   * well-known definition (`QuantizedTensor`) gets the built-in one, which this warehouse does not
+   * register; a class with the name of a well-known definition is refused.
+   */
   getLocalTypeDefByType(ctor: Function): ITypeDef {
+    const builtIn = wellKnownTypeDefByType(ctor);
+    if (builtIn) return builtIn;
+
     const existing = this.typeDefsByCtor.get(ctor);
     if (existing) return existing;
 
+    refuseWellKnownRegistration(null, ctor.name);
     const template = getTypeDef(ctor);
     const kind = (ctor.prototype instanceof Record)
       ? TypeDefKind.Record
@@ -514,6 +529,7 @@ export class Warehouse {
     const existing = this.typeDefsByEnum.get(enumType);
     if (existing) return existing;
 
+    refuseWellKnownRegistration(null, enumType.name);
     const id = ++this.typeDefCounter;
     const typeDef = new LocalTypeDef(
       id,
@@ -585,8 +601,10 @@ export class Warehouse {
     this.remoteTypeDefCache.delete(domain);
   }
 
-  /** Resolve a type definition by its numeric id. */
+  /** Resolve a type definition by its numeric id; a well-known id resolves to the built-in definition. */
   getLocalTypeDefById(id: bigint): ITypeDef {
+    const builtIn = wellKnownTypeDefById(id);
+    if (builtIn) return builtIn;
     const td = this.typeDefs.get(id);
     if (!td) throw new Error(`TypeDef ${id} not found.`);
     return td;

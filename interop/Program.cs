@@ -48,6 +48,15 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         return;
     }
 
+    // FP8 tensors and the QuantizedTensor record only, against a node of another port.
+    if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "quantized")
+    {
+        await QuantizedClient.RunAsync(connection);
+        connection.Destroy();
+        await clientWarehouse.Close();
+        return;
+    }
+
     Console.WriteLine("ESIUR-DOTNET-CLIENT-QUERYING sys/parent");
     var children = await connection.Query("sys/parent");
     if (children.Length != 1 || (children[0] as EpResource)?.ResourceLink != "sys/parent/kid")
@@ -117,6 +126,9 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         throw new InvalidOperationException("The BFloat16 tensor did not come back doubled with its NaN intact.");
     Console.WriteLine("ESIUR-DOTNET-BFLOAT16-OK");
 
+    // FP8 tensors and the QuantizedTensor record with a TypeScript node (docs/tensor-quantized.md).
+    await QuantizedClient.RunAsync(connection);
+
     // Tensors above the limits both ways with a TypeScript node (docs/tensor-arguments.md).
     await LeaseClient.RunAsync(connection);
     connection.Destroy();
@@ -142,6 +154,8 @@ await wh.Put("sys/server", server);
 await wh.Put("sys/hello", new Hello());
 await wh.Put("sys/hello/kid", new Hello());
 await wh.Put("sys/tensor", new TensorProbe());
+// FP8 tensors and QuantizedTensor records: interop/tensor.test.ts.
+await wh.Put("sys/quantized", new QuantizedProbe());
 // Leased arguments and results: interop/tensor-calls.test.ts.
 await wh.Put("sys/lease", new LeaseProbe());
 // A tensor above the limits of the client of interop/tensor-large.test.ts, which also writes

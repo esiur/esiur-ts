@@ -1,5 +1,6 @@
-import { Tru, TruPrimitive, TruComposite, TruTensor, type TensorSize } from "./Tru.js";
+import { Tru, TruPrimitive, TruComposite, TruTensor, type TensorSize, type TruTypeDef } from "./Tru.js";
 import { TruIdentifier } from "./TruIdentifier.js";
+import { QUANTIZED_TENSOR_TYPEDEF_ID, wellKnownTru } from "./wellKnown.js";
 
 /**
  * Type descriptors — the TypeScript stand-in for C#'s reflection-driven
@@ -41,12 +42,23 @@ export const t = {
   f16: new TruPrimitive(TruIdentifier.Float16),
   /** bfloat16, the upper half of a binary32. Valid only as a tensor element: `t.tensor(t.bf16, ...)`. */
   bf16: new TruPrimitive(TruIdentifier.BFloat16),
+  /** OCP E4M3 (`float8_e4m3fn`). Valid only as a tensor element: `t.tensor(t.f8e4m3, ...)`. */
+  f8e4m3: new TruPrimitive(TruIdentifier.Float8E4M3),
+  /** OCP E5M2 (`float8_e5m2`). Valid only as a tensor element: `t.tensor(t.f8e5m2, ...)`. */
+  f8e5m2: new TruPrimitive(TruIdentifier.Float8E5M2),
   decimal: new TruPrimitive(TruIdentifier.Decimal),
   string: new TruPrimitive(TruIdentifier.String),
   rawData: new TruPrimitive(TruIdentifier.RawData),
   datetime: new TruPrimitive(TruIdentifier.DateTime),
   resource: new TruPrimitive(TruIdentifier.Resource),
   record: new TruPrimitive(TruIdentifier.Record),
+  /**
+   * The well-known record `Esiur.QuantizedTensor` (docs/tensor-quantized.md), for a member of that
+   * type: `46 01 FF FF FF FF FF FF FF`; `t.nullable(t.quantizedTensor)` when it may be `Null`.
+   */
+  get quantizedTensor(): TruTypeDef {
+    return wellKnownTru(QUANTIZED_TENSOR_TYPEDEF_ID);
+  },
 
   list: (element: Tru): TruComposite =>
     new TruComposite(TruIdentifier.TypedList, false, [element]),

@@ -34,6 +34,8 @@ describe("tensor identifiers", () => {
       [TruIdentifier.Float64, 8],
       [TruIdentifier.Float16, 2],
       [TruIdentifier.BFloat16, 2],
+      [TruIdentifier.Float8E4M3, 1],
+      [TruIdentifier.Float8E5M2, 1],
     ];
     for (const [identifier, width] of widths) expect(tensorElementSize(identifier)).toBe(width);
     for (const other of [
@@ -151,7 +153,7 @@ describe("TruTensor parse", () => {
   });
 
   it("rejects an element type outside the table", () => {
-    for (const element of ["00", "01", "05", "0e", "0f", "10", "11", "12", "13", "14", "15", "16", "17", "1a", "48", "49"])
+    for (const element of ["00", "01", "05", "0e", "0f", "10", "11", "12", "13", "14", "15", "16", "17", "1c", "1d", "1e", "1f", "48", "49"])
       expect(() => Tru.parseSync(bytes(`49${element}ff`), 0)).toThrow(/not a tensor element type/);
   });
 
@@ -216,6 +218,60 @@ describe("BFloat16 outside a tensor", () => {
   it("cannot be composed as a type of its own or inside another composite", () => {
     expect(() => t.bf16.compose()).toThrow(/BFloat16/);
     expect(() => t.list(t.bf16).compose()).toThrow(/BFloat16/);
+  });
+});
+
+describe("FP8 outside a tensor", () => {
+  const cases = [
+    { name: "Float8E4M3", identifier: TruIdentifier.Float8E4M3, code: 0x1a, tru: t.f8e4m3 },
+    { name: "Float8E5M2", identifier: TruIdentifier.Float8E5M2, code: 0x1b, tru: t.f8e5m2 },
+  ];
+
+  it("are 0x1A and 0x1B and tensor elements", () => {
+    expect(TruIdentifier.Float8E4M3).toBe(0x1a);
+    expect(TruIdentifier.Float8E5M2).toBe(0x1b);
+    // The declaration of docs/tensor-quantized.md, "Element types".
+    expect(hex(t.tensor(t.f8e4m3, [null, 4096]).compose())).toBe("491a02ffffffff00100000");
+    expect(Tru.parseSync(bytes("491a02ffffffff00100000"), 0).value.toString()).toBe("Tensor<Float8E4M3>[*,4096]");
+    expect(Tru.parseSync(bytes("491b0105000000"), 0).value.toString()).toBe("Tensor<Float8E5M2>[5]");
+  });
+
+  it("are rejected by the parser as a type of their own or inside another composite, with the message of the document", () => {
+    for (const { name, code } of cases) {
+      const message = `${name} is valid only as the element type of a tensor.`;
+      const id = code.toString(16);
+      expect(() => Tru.parseSync(bytes(id), 0)).toThrow(message);
+      expect(() => Tru.parseSync(bytes((code | 0x80).toString(16)), 0)).toThrow(message); // nullable
+      expect(() => Tru.parseSync(bytes("48" + id), 0)).toThrow(message); // TypedList
+      expect(() => Tru.parseSync(bytes("5112" + id), 0)).toThrow(message); // TypedMap<String,...>
+      expect(() => Tru.parseSync(bytes("5009" + id), 0)).toThrow(message); // Tuple2<Int32,...>
+      expect(() => parse(bytes("8a01" + id))).toThrow(message);
+      expect(() => parse(bytes("880248" + id))).toThrow(message);
+    }
+  });
+
+  it("cannot be composed as a type of their own or inside another composite", () => {
+    for (const { name, tru } of cases) {
+      expect(() => tru.compose()).toThrow(`${name} is valid only as the element type of a tensor.`);
+      expect(() => t.list(tru).compose()).toThrow(name);
+      expect(() => t.map(t.string, tru).compose()).toThrow(name);
+    }
+  });
+
+  it("are the element of a tensor value, held as bit patterns in a Uint8Array", () => {
+    // The two examples of docs/tensor-quantized.md, "Element types".
+    const e4m3 = new Tensor(t.f8e4m3, [4], new Uint8Array([0x38, 0xc0, 0x7e, 0x7f]));
+    expect(hex(compose(e4m3))).toBe("880b" + "491a0104000000" + "38c07e7f");
+    const e5m2 = new Tensor(t.f8e5m2, [5], new Uint8Array([0x3c, 0xc0, 0x7b, 0x7c, 0x7e]));
+    expect(hex(compose(e5m2))).toBe("880c" + "491b0105000000" + "3cc07b7c7e");
+
+    const parsed = parse(bytes("880b491a010400000038c07e7f")) as Tensor;
+    expect(parsed.element).toBe(TruIdentifier.Float8E4M3);
+    expect(parsed.data).toBeInstanceOf(Uint8Array);
+    expect([...(parsed.data as Uint8Array)]).toEqual([0x38, 0xc0, 0x7e, 0x7f]);
+    // Told apart from UInt8 by the element alone: the same bytes are another tensor.
+    expect((parse(bytes("880b49030104000000" + "38c07e7f")) as Tensor).element).toBe(TruIdentifier.UInt8);
+    expect(() => new Tensor(t.f8e5m2, [1], new Int8Array(1))).toThrow(TypeError);
   });
 });
 

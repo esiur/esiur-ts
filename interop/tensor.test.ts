@@ -14,8 +14,17 @@ import { Export, getTemplate } from "../src/resource/decorators.js";
 import { t, typedList } from "../src/data/descriptors.js";
 import { Tensor } from "../src/data/Tensor.js";
 import { TensorDeclarationError } from "../src/data/TensorCast.js";
-import { TruTensor } from "../src/data/Tru.js";
+import { TruTensor, TruTypeDef } from "../src/data/Tru.js";
 import { TruIdentifier } from "../src/data/TruIdentifier.js";
+import type { AsyncException } from "../src/core/AsyncException.js";
+import { ErrorType } from "../src/core/ErrorType.js";
+import { ExceptionCode } from "../src/core/ExceptionCode.js";
+import { EpPacketRequest } from "../src/net/packets/EpPacketRequest.js";
+import type { EpConnectionOptions } from "../src/protocol/EpConnection.js";
+import type { LeaseHost } from "../src/protocol/EpConnectionLeases.js";
+import { TensorLease } from "../src/protocol/index.js";
+import { QuantizedTensor } from "../src/resource/QuantizedTensor.js";
+import { Warehouse } from "../src/resource/Warehouse.js";
 
 // Client-side stub of the C# `TensorProbe` resource (interop/TensorProbe.cs).
 class TensorProbeStub extends Resource {
@@ -362,4 +371,208 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<voi
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   expect(predicate()).toBe(true);
+}
+
+/** The bit patterns of a tensor of FP8 elements. */
+function bitsOf(tensor: unknown): number[] {
+  expect(tensor).toBeInstanceOf(Tensor);
+  return Array.from((tensor as Tensor).data as Uint8Array);
+}
+
+async function failureOf(reply: PromiseLike<unknown>): Promise<AsyncException> {
+  try {
+    await reply;
+  } catch (error) {
+    return error as AsyncException;
+  }
+  throw new Error("The request did not fail.");
+}
+
+/**
+ * FP8 tensors and the well-known `QuantizedTensor` record between the TypeScript client and the
+ * real C# node (docs/tensor-quantized.md, "Conformance", "Live exchange"). The node's
+ * `QuantizedProbe` (interop/QuantizedProbe.cs) keeps the default limits; the client lowers its
+ * inline limit to lease what it sends, and its allocation limit to have the node lease what it
+ * returns.
+ */
+describe("cross-language quantized tensors: TS client ↔ C# Esiur server", () => {
+  const configuredPort = process.env.ESIUR_INTEROP_PORT;
+  const endpoint = configuredPort == null ? "ws://127.0.0.1" : `ws://127.0.0.1:${configuredPort}`;
+
+  async function attach(settings: { allocation?: number; options?: EpConnectionOptions } = {}) {
+    const warehouse = new Warehouse();
+    if (settings.allocation) warehouse.configuration.parser.maximumAllocationSize = settings.allocation;
+    const client = await EpConnection.connect(endpoint, warehouse, settings.options);
+    const probe = await client.get("sys/quantized");
+    const index = (name: string): number => {
+      const fn = probe.typeDef.getFunctionByName(name);
+      if (!fn) throw new Error(`The C# node has no function ${name}.`);
+      return fn.index;
+    };
+    const property = (name: string): unknown =>
+      probe.getResourceProperty(probe.typeDef.getPropertyByName(name)!.index);
+    return { client, probe, index, property };
+  }
+
+  /** A record of FP8 values: 1, NaN, -0, the largest finite value, the smallest subnormal. */
+  const e4m3 = (): QuantizedTensor =>
+    new QuantizedTensor({
+      Scale: new Tensor(t.f32, [], new Float32Array([0.25])),
+      Values: new Tensor(t.f8e4m3, [5], new Uint8Array([0x38, 0x7f, 0x80, 0x7e, 0x01])),
+    });
+
+  /** Per-channel Int8 values of 4096 bytes, above an inline limit of 1024. */
+  const perChannel = (): QuantizedTensor =>
+    new QuantizedTensor({
+      Axis: 0,
+      Scale: new Tensor(t.f32, [64], Float32Array.from({ length: 64 }, (_, i) => 1 / (i + 1))),
+      Values: new Tensor(t.i8, [64, 64], Int8Array.from({ length: 64 * 64 }, (_, i) => (i % 255) - 127)),
+    });
+
+  it("reads FP8 tensor properties and a QuantizedTensor property from the C# node", async () => {
+    const { client, probe, property } = await attach();
+    try {
+      // The built-in definition, never fetched from the node.
+      const declared = probe.typeDef.getPropertyByName("Weights")!.valueType as TruTypeDef;
+      expect(declared).toBeInstanceOf(TruTypeDef);
+      expect(declared.typeDef).toBe(t.quantizedTensor.typeDef);
+      expect(bitsOf(property("Small"))).toEqual([0x38, 0xc0, 0x7e, 0x7f, 0x01, 0x80]);
+      expect((property("Small") as Tensor).element).toBe(TruIdentifier.Float8E4M3);
+      expect(bitsOf(property("Wide"))).toEqual([0x3c, 0xc0, 0x7b, 0x7c, 0x7e, 0x01]);
+      expect((property("Wide") as Tensor).element).toBe(TruIdentifier.Float8E5M2);
+
+      const weights = property("Weights") as QuantizedTensor;
+      expect(weights).toBeInstanceOf(QuantizedTensor);
+      expect(weights.Axis).toBe(0);
+      expect(Array.from(weights.dequantize().data as Float32Array)).toEqual([0.5, -1, 1.5, -1, 1.25, -1.5]);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("has the C# node negate and double E4M3 and E5M2 records, every bit kept", async () => {
+    const { client, probe, index } = await attach();
+    try {
+      const first = (await probe.invoke(index("NegateAndDouble"), [e4m3()])) as QuantizedTensor;
+      expect(first).toBeInstanceOf(QuantizedTensor);
+      expect(bitsOf(first.Values)).toEqual([0xb8, 0xff, 0x00, 0xfe, 0x81]);
+      expect((first.Values as Tensor).element).toBe(TruIdentifier.Float8E4M3);
+      expect(Array.from((first.Scale as Tensor).data as Float32Array)).toEqual([0.5]);
+      expect(first.Axis).toBeNull();
+
+      const e5m2 = new QuantizedTensor({
+        Axis: 1,
+        Scale: new Tensor(t.f32, [5], new Float32Array([0.5, 3, 0.125, 7, 1.5])),
+        Values: new Tensor(t.f8e5m2, [1, 5], new Uint8Array([0x3c, 0x7e, 0x80, 0x7b, 0x01])),
+      });
+      const second = (await probe.invoke(index("NegateAndDouble"), [e5m2])) as QuantizedTensor;
+      expect(bitsOf(second.Values)).toEqual([0xbc, 0xfe, 0x00, 0xfb, 0x81]);
+      expect((second.Values as Tensor).element).toBe(TruIdentifier.Float8E5M2);
+      expect(Array.from((second.Scale as Tensor).data as Float32Array)).toEqual([1, 6, 0.25, 14, 3]);
+      expect(second.Axis).toBe(1);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("leases per-channel Int8 values to the C# node and back, in both positions", async () => {
+    const { client, probe, index } = await attach({ allocation: 2048, options: { inlineTensorLimit: 1024 } });
+    try {
+      const reads = countLeaseReads(client);
+      const served = countServedReads(client);
+      const sent = perChannel();
+      const result = (await probe.invoke(index("NegateAndDouble"), [sent])) as QuantizedTensor;
+
+      expect(result).toBeInstanceOf(QuantizedTensor);
+      expect((result.Values as Tensor).shape).toEqual([64, 64]);
+      expect(Array.from((result.Values as Tensor).data as Int8Array)).toEqual(
+        Array.from((sent.Values as Tensor).data as Int8Array),
+      );
+      expect(Array.from((result.Scale as Tensor).data as Float32Array)).toEqual(
+        Array.from((sent.Scale as Tensor).data as Float32Array, (x) => Math.fround(x * 2)),
+      );
+      // The argument's Values went as a head, which the C# node read from here (position 6); the
+      // result's Values was a head, read here (position 8); the argument's lease ended with the call.
+      expect(served.reads).toBeGreaterThanOrEqual(1);
+      expect(reads.reads).toBeGreaterThanOrEqual(1);
+      expect(client.leases.heldCount).toBe(0);
+      await waitFor(() => client.leases.ownedCount === 0, 5_000);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("takes the leased record under the handle API and makes it whole with fromLeased", async () => {
+    const { client, probe, index } = await attach({ allocation: 2048 });
+    try {
+      const sent = perChannel();
+      const record = (await probe.invokeLeased(index("NegateAndDouble"), [sent])) as QuantizedTensor;
+      expect(record).toBeInstanceOf(QuantizedTensor);
+      const handle = record.Values as TensorLease;
+      expect(handle).toBeInstanceOf(TensorLease);
+
+      const whole = await QuantizedTensor.fromLeased(record);
+      expect(Array.from((whole.Values as Tensor).data as Int8Array)).toEqual(
+        Array.from((sent.Values as Tensor).data as Int8Array),
+      );
+      handle.release();
+    } finally {
+      client.close();
+    }
+  });
+
+  it("is refused a record that breaks a rule, by the client and by the C# node", async () => {
+    const { client, probe, index } = await attach({ options: { inlineTensorLimit: 1024 } });
+    try {
+      const broken = new QuantizedTensor({ Values: new Tensor(t.f32, [32, 32], new Float32Array(32 * 32)) });
+      const message = "QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32.";
+
+      // The client refuses before anything is sent.
+      expect(() => probe.invoke(index("NegateAndDouble"), [broken])).toThrow(message);
+
+      // A relay's forward skips that check: the C# node refuses it from the head of the leased
+      // Values, before reading it.
+      const refused = await failureOf(
+        client.invokeWith(probe.instanceId, index("NegateAndDouble"), [broken], { forward: true }),
+      );
+      expect(refused).toMatchObject({ type: ErrorType.Exception, code: ExceptionCode.RuntimeException, message });
+      await waitFor(() => client.leases.ownedCount === 0, 5_000);
+
+      // A result that breaks rule 3 is answered as an execution error by the C# node.
+      const result = await failureOf(probe.invoke(index("Broken"), []));
+      expect(result).toMatchObject({
+        type: ErrorType.Exception,
+        code: ExceptionCode.RuntimeException,
+        message: "QuantizedTensor `Scale` must not be null.",
+      });
+    } finally {
+      client.close();
+    }
+  });
+});
+
+/** Counts the lease reads a connection sends. */
+/** Counts the reads the peer makes of this connection's own leases (GetLeaseRegion it serves). */
+function countServedReads(connection: EpConnection): { reads: number } {
+  const leases = connection.leases as unknown as {
+    serveRead: (callbackId: number, tdu: PlainTdu | null) => Promise<void>;
+  };
+  const serveRead = leases.serveRead.bind(leases);
+  const counter = { reads: 0 };
+  leases.serveRead = (callbackId, tdu) => {
+    counter.reads++;
+    return serveRead(callbackId, tdu);
+  };
+  return counter;
+}
+
+function countLeaseReads(connection: EpConnection): { reads: number } {
+  const host = (connection.leases as unknown as { host: LeaseHost }).host;
+  const sendRequest = host.sendRequest.bind(host);
+  const counter = { reads: 0 };
+  (host as { sendRequest: LeaseHost["sendRequest"] }).sendRequest = (action, value) => {
+    if (action === EpPacketRequest.GetLeaseRegion) counter.reads++;
+    return sendRequest(action, value);
+  };
+  return counter;
 }

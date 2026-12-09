@@ -11,6 +11,10 @@ import {
   fromBFloat16Bits,
   bfloat16FromFloat32,
   bfloat16ToFloat32,
+  float8E4M3FromNumber,
+  float8E4M3ToNumber,
+  float8E5M2FromNumber,
+  float8E5M2ToNumber,
 } from "../../src/data/Tensor.js";
 import { TruIdentifier } from "../../src/data/TruIdentifier.js";
 
@@ -544,6 +548,159 @@ describe("toBFloat16Bits", () => {
     expect(JSON.stringify(tensor)).toBe('{"dtype":"bfloat16","shape":[2],"data":"gD8AwA=="}');
     expect(hex(Tensor.fromJSON([1, -2], TruIdentifier.BFloat16).toBytes())).toBe("803f00c0");
     expect(tensorDtypeName(TruIdentifier.BFloat16)).toBe("bfloat16");
+  });
+});
+
+describe("FP8 narrowing and widening", () => {
+  // docs/tensor-quantized.md, "Narrowing" and "Widening".
+  const formats = [
+    {
+      name: "Float8E4M3",
+      narrow: float8E4M3FromNumber,
+      widen: float8E4M3ToNumber,
+      largest: 0x7e,
+      nan: 0x7f,
+      overflow: 0x7f,
+      fraction: 3,
+      bias: 7,
+    },
+    {
+      name: "Float8E5M2",
+      narrow: float8E5M2FromNumber,
+      widen: float8E5M2ToNumber,
+      largest: 0x7b,
+      nan: 0x7e,
+      overflow: 0x7c,
+      fraction: 2,
+      bias: 15,
+    },
+  ] as const;
+
+  const scratch = new Float64Array(1);
+  const words = new BigUint64Array(scratch.buffer);
+  const next = (value: number, step: bigint): number => {
+    scratch[0] = value;
+    words[0] += step;
+    return scratch[0];
+  };
+  const ofBits = (bits: bigint): number => {
+    words[0] = bits;
+    return scratch[0];
+  };
+
+  it("widens every bit pattern exactly, by its fields", () => {
+    for (const { name, widen, fraction, bias } of formats)
+      for (let bits = 0; bits < 0x100; bits++) {
+        const exponent = (bits & 0x7f) >> fraction;
+        const mantissa = bits & ((1 << fraction) - 1);
+        const sign = bits & 0x80 ? -1 : 1;
+        const top = (0x7f >> fraction) === exponent;
+        let expected: number;
+        if (name === "Float8E5M2" && top) expected = mantissa === 0 ? sign * Infinity : NaN;
+        else if (name === "Float8E4M3" && (bits & 0x7f) === 0x7f) expected = NaN;
+        else if (exponent === 0) expected = sign * mantissa * 2 ** (1 - bias - fraction);
+        else expected = sign * ((1 << fraction) + mantissa) * 2 ** (exponent - bias - fraction);
+        expect(Object.is(widen(bits), expected) || (Number.isNaN(widen(bits)) && Number.isNaN(expected))).toBe(true);
+      }
+    expect(float8E4M3ToNumber(0x7e)).toBe(448);
+    expect(float8E4M3ToNumber(0x01)).toBe(2 ** -9);
+    expect(Object.is(float8E4M3ToNumber(0x80), -0)).toBe(true);
+    expect(float8E5M2ToNumber(0x7b)).toBe(57344);
+    expect(float8E5M2ToNumber(0xfc)).toBe(-Infinity);
+    expect(float8E5M2ToNumber(0x01)).toBe(2 ** -16);
+  });
+
+  it("gives back every bit pattern from its own value, with or without saturate", () => {
+    for (const { narrow, widen } of formats)
+      for (let bits = 0; bits < 0x100; bits++) {
+        const value = widen(bits);
+        if (Number.isNaN(value)) continue;
+        expect(narrow(value)).toBe(bits);
+        if (Number.isFinite(value)) expect(narrow(value, true)).toBe(bits);
+      }
+  });
+
+  it("rounds every midpoint to the even neighbour and its two sides to the nearer one", () => {
+    for (const { narrow, widen } of formats)
+      for (let bits = 0; bits < 0x7f; bits++) {
+        const low = widen(bits);
+        const high = widen(bits + 1);
+        if (!Number.isFinite(high)) continue;
+        const middle = (low + high) / 2;
+        const even = bits % 2 === 0 ? bits : bits + 1;
+        for (const [value, expected] of [
+          [middle, even],
+          [next(middle, -1n), bits],
+          [next(middle, 1n), bits + 1],
+        ]) {
+          expect(narrow(value)).toBe(expected);
+          expect(narrow(-value)).toBe(expected | 0x80);
+        }
+      }
+  });
+
+  it("overflows to NaN in E4M3 and to an infinity in E5M2, or saturates", () => {
+    for (const { narrow, largest, overflow } of formats) {
+      expect(narrow(Infinity)).toBe(overflow);
+      expect(narrow(-Infinity)).toBe(overflow | 0x80);
+      expect(narrow(1e300)).toBe(overflow);
+      expect(narrow(Infinity, true)).toBe(largest);
+      expect(narrow(-Infinity, true)).toBe(largest | 0x80);
+      expect(narrow(-1e300, true)).toBe(largest | 0x80);
+    }
+    // The thresholds: above 464 in E4M3 (464 is the tie that goes to 448), at 61440 in E5M2.
+    expect(float8E4M3FromNumber(464)).toBe(0x7e);
+    expect(float8E4M3FromNumber(next(464, 1n))).toBe(0x7f);
+    expect(float8E4M3FromNumber(465, true)).toBe(0x7e);
+    expect(float8E4M3FromNumber(-1000)).toBe(0xff);
+    expect(float8E5M2FromNumber(next(61440, -1n))).toBe(0x7b);
+    expect(float8E5M2FromNumber(61440)).toBe(0x7c);
+    expect(float8E5M2FromNumber(61440, true)).toBe(0x7b);
+    expect(float8E5M2FromNumber(-1000)).toBe(0xe4);
+  });
+
+  it("rounds once from the double, never through Float32 or Float16", () => {
+    expect(float8E4M3FromNumber(1.0625)).toBe(0x38);
+    expect(float8E4M3FromNumber(1.0625 + 2 ** -30)).toBe(0x39);
+    expect(float8E4M3FromNumber(Math.fround(1.0625 + 2 ** -30))).toBe(0x38);
+    expect(float8E5M2FromNumber(1.125)).toBe(0x3c);
+    expect(float8E5M2FromNumber(1.125 + 2 ** -20)).toBe(0x3d);
+  });
+
+  it("keeps the sign of zero and of an underflow", () => {
+    for (const { narrow } of formats) {
+      expect(narrow(0)).toBe(0x00);
+      expect(narrow(-0)).toBe(0x80);
+      expect(narrow(5e-324)).toBe(0x00);
+      expect(narrow(-5e-324)).toBe(0x80);
+    }
+    expect(float8E4M3FromNumber(2 ** -10)).toBe(0x00);
+    expect(float8E4M3FromNumber(1.5 * 2 ** -10)).toBe(0x01);
+    expect(float8E5M2FromNumber(2 ** -17)).toBe(0x00);
+    expect(float8E5M2FromNumber(-(2 ** -16))).toBe(0x81);
+  });
+
+  it("gives one NaN for every NaN, whatever its payload, saturated or not", () => {
+    for (const { narrow, nan } of formats)
+      for (const bits of [0x7ff8000000000000n, 0x7ff0000000000001n, 0x7ff4000000000000n, 0x7fffffffffffffffn])
+        for (const saturate of [false, true]) expect(narrow(ofBits(bits), saturate)).toBe(nan);
+  });
+
+  it("is the element of a tensor, its JSON form and its nested arrays", () => {
+    const e4m3 = new Tensor(t.f8e4m3, [2, 2], new Uint8Array([0x38, 0xc0, 0x30, 0x7e]));
+    // docs/tensor-quantized.md, "JSON".
+    expect(JSON.stringify(e4m3)).toBe('{"dtype":"float8_e4m3fn","shape":[2,2],"data":"OMAwfg=="}');
+    expect(hex(Tensor.fromJSON(JSON.parse(JSON.stringify(e4m3))).toBytes())).toBe("38c0307e");
+    expect(tensorDtypeName(TruIdentifier.Float8E4M3)).toBe("float8_e4m3fn");
+    expect(tensorDtypeName(TruIdentifier.Float8E5M2)).toBe("float8_e5m2");
+    expect(tensorElementOfDtype("float8_e5m2")).toBe(TruIdentifier.Float8E5M2);
+    for (const other of ["float8_e4m3", "float8_e4m3fnuz", "float8_e5m2fnuz", "float8e4m3", "Float8E4M3"])
+      expect(tensorElementOfDtype(other)).toBeUndefined();
+    // The nested arrays narrow by the default rule: 1000 is NaN in E4M3 and -1e6 -Infinity in E5M2.
+    expect(hex(Tensor.fromJSON([[1, -2], [0.5, 1000]], TruIdentifier.Float8E4M3).toBytes())).toBe("38c0307f");
+    expect(hex(Tensor.fromJSON([1, -1e6, -0], TruIdentifier.Float8E5M2).toBytes())).toBe("3cfc80");
+    expect(Tensor.fromJSON([1], TruIdentifier.Float8E5M2).data).toBeInstanceOf(Uint8Array);
+    expect(() => Tensor.fromJSON(["1"], TruIdentifier.Float8E4M3)).toThrow(TypeError);
   });
 });
 

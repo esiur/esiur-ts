@@ -2,6 +2,7 @@ import "../internal/metadata.js";
 import type { Tru } from "../data/Tru.js";
 import { castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import { StreamMode } from "../data/types/StreamMode.js";
+import { validateQuantizedValue } from "./QuantizedTensor.js";
 import type { IPermissionsManager } from "../security/permissions/IPermissionsManager.js";
 import type { IRateControlManager } from "../security/management/IRateControlManager.js";
 import type { IAuditingManager } from "../security/management/IAuditingManager.js";
@@ -124,9 +125,11 @@ export function Export(type?: Tru, args?: Tru[], functionOptions?: ExportFunctio
             // A tensor its declaration does not accept is refused before the
             // resource holds it (docs/tensor-type.md, "Shape validation"). A
             // resource that is not in a warehouse yet announces nothing, so
-            // its values are not judged.
+            // its values are not judged. A QuantizedTensor is checked by its own
+            // rules, whatever the declaration (docs/tensor-quantized.md, "Validation").
             if (checked && this.instance)
               castToDeclared(type, v, () => declaredMember.property(name));
+            if (this.instance) validateQuantizedValue(v);
             target.set.call(this, v);
             this.instance?.modified(name, v);
           },

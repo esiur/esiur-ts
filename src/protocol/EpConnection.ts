@@ -82,6 +82,11 @@ import { LocalTypeDef } from "../resource/typedef.js";
 import { typeDefInfoFromTypeDef } from "../resource/typeDefInfoCompose.js";
 import { ResourceCursor } from "../resource/ResourceCursor.js";
 import { castArguments, castPropertyValue, castReturnValue } from "../resource/declaredValues.js";
+import {
+  QuantizedTensorError,
+  validateQuantizedArguments,
+  validateQuantizedValue,
+} from "../resource/QuantizedTensor.js";
 import { TensorDeclarationError, castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
@@ -132,6 +137,7 @@ import { toIndexedMap } from "../data/IndexedStructureCodec.js";
 import { IndexedStructure } from "../data/IndexedStructure.js";
 import type { TypeDefInfo } from "../data/types/TypeDefInfo.js";
 import { computeTypeDefSignature, localTypeDefSignature } from "./typeDefSigning.js";
+import { isWellKnownTypeDefId, wellKnownTypeDefById, wellKnownTypeDefByType } from "../data/wellKnown.js";
 import { adaptContract } from "./contractBinding.js";
 import { TypedMap } from "../data/descriptors.js";
 import { ServerInvocationContext, isIterableResult } from "./ServerInvocationContext.js";
@@ -1749,6 +1755,10 @@ export class EpConnection extends NetworkConnection {
 
   /** The fields of a record as it is composed, for finding the tensors among them. */
   private readonly recordFields = (record: object): readonly string[] | null => {
+    // A well-known record is known without a warehouse, so a client without one leases a large
+    // `Values` of a QuantizedTensor.
+    const builtIn = wellKnownTypeDefByType(record.constructor);
+    if (builtIn) return builtIn.template.properties.map((property) => property.name);
     if (!this.warehouse) return null;
     try {
       const typeDef = this.warehouse.getLocalTypeDefByType(record.constructor) as LocalTypeDef;
@@ -1796,6 +1806,10 @@ export class EpConnection extends NetworkConnection {
     let args: unknown[] | Map<number, unknown>;
     try {
       args = callArguments(payload.args);
+      // A QuantizedTensor argument that breaks a rule of its own fails the call here, before
+      // anything is leased or sent; a relay forwards what it was given unchecked
+      // (docs/tensor-quantized.md, "Validation").
+      if (payload.options.forward !== true) validateQuantizedArguments(args);
     } catch (error) {
       this.requests.delete(callbackId);
       this.calls.delete(callbackId);
@@ -2326,6 +2340,8 @@ export class EpConnection extends NetworkConnection {
       const results: RemoteTypeDef[] = [];
       for (const p of payloads) {
         const data = this.expectTypeDefPayload(p, "LinkTypeDefs did not return raw TypeDef payloads.");
+        // A well-known definition is built in: nothing is taken from a peer's copy of it.
+        if (isWellKnownTypeDefId(readTypeDefPayloadId(data, this.warehouse))) continue;
         results.push(await this.parseTypeDefPayload(data, null));
       }
       return results;
@@ -2363,7 +2379,10 @@ export class EpConnection extends NetworkConnection {
     const domain = this.domain;
     const cached = warehouse
       .getCachedRemoteTypeDefs(domain)
-      .filter((definition) => definition.id !== 0n && definition.name !== "");
+      .filter(
+        (definition) =>
+          definition.id !== 0n && definition.name !== "" && !isWellKnownTypeDefId(definition.id),
+      );
     if (cached.length === 0) return;
 
     const entries = cached.map((definition) => {
@@ -2393,9 +2412,33 @@ export class EpConnection extends NetworkConnection {
 
   private async applyTypeDefSync(
     requested: RemoteTypeDef[],
-    info: TypeDefSyncInfo,
+    answer: TypeDefSyncInfo,
   ): Promise<void> {
     const warehouse = this.warehouse!;
+    // An id in the range of well-known definitions is never a cached definition: a move or an
+    // update to one drops the definition, and its bytes are never parsed.
+    const reserved = (oldId: bigint, newId: bigint) => isWellKnownTypeDefId(oldId) || isWellKnownTypeDefId(newId);
+    // An update carries the definition under its new id (docs/typedef-sync.md). The id inside its
+    // bytes is read first, as every other definition reply is: one in the range, one other than
+    // the new id, or bytes whose id cannot be read drop the definition unparsed.
+    const refusedUpdate = (update: TypeDefSyncInfo["updated"][number]): boolean => {
+      if (reserved(update.oldId, update.newId)) return true;
+      try {
+        const payloadId = readTypeDefPayloadId(update.definition, warehouse);
+        return isWellKnownTypeDefId(payloadId) || payloadId !== update.newId;
+      } catch {
+        return true;
+      }
+    };
+    const info: TypeDefSyncInfo = {
+      moved: answer.moved.filter((move) => !reserved(move.oldId, move.newId)),
+      updated: answer.updated.filter((update) => !refusedUpdate(update)),
+      removed: [
+        ...answer.removed,
+        ...answer.moved.filter((move) => reserved(move.oldId, move.newId)).map((move) => move.oldId),
+        ...answer.updated.filter(refusedUpdate).map((update) => update.oldId),
+      ],
+    };
     const moves: Array<readonly [bigint, bigint]> = [
       ...info.moved.map((move) => [move.oldId, move.newId] as const),
       ...info.updated.map((update) => [update.oldId, update.newId] as const),
@@ -2423,7 +2466,7 @@ export class EpConnection extends NetworkConnection {
     // the existing objects and never need an id patch.
     this.cachedTypeDefs.clear();
     for (const definition of warehouse.getCachedRemoteTypeDefs(this.domain))
-      this.cachedTypeDefs.set(definition.id, definition);
+      if (!isWellKnownTypeDefId(definition.id)) this.cachedTypeDefs.set(definition.id, definition);
 
     await Promise.all(
       targets.map(({ definition, definitionBytes, newId }) =>
@@ -2467,6 +2510,8 @@ export class EpConnection extends NetworkConnection {
     typeDefId: bigint,
     requestSequence: readonly bigint[] | null = null,
   ): AsyncReply<RemoteTypeDef> {
+    // A well-known definition is built in and never fetched (docs/tensor-quantized.md).
+    if (isWellKnownTypeDefId(typeDefId)) return failedReply<RemoteTypeDef>(wellKnownPayloadError(typeDefId));
     const cached = this.cachedTypeDefs.get(typeDefId);
     if (cached) return AsyncReply.fromResult(cached);
 
@@ -2531,6 +2576,8 @@ export class EpConnection extends NetworkConnection {
     requestSequence: readonly bigint[] | null,
   ): AsyncReply<RemoteTypeDef> {
     const typeDefId = readTypeDefPayloadId(data, this.warehouse);
+    if (isWellKnownTypeDefId(typeDefId))
+      return failedReply<RemoteTypeDef>(wellKnownPayloadError(typeDefId));
     const cached = this.cachedTypeDefs.get(typeDefId);
     if (cached) return AsyncReply.fromResult(cached);
 
@@ -2561,6 +2608,9 @@ export class EpConnection extends NetworkConnection {
     const placeholder = this.neededTypeDefs.get(typeDefId) ?? new RemoteTypeDef();
     this.neededTypeDefs.set(typeDefId, placeholder);
     try {
+      // A reply that carries a well-known definition is never parsed or cached per domain.
+      const answered = readTypeDefPayloadId(data, this.warehouse);
+      if (isWellKnownTypeDefId(answered)) throw wellKnownPayloadError(answered);
       const typeDef = await RemoteTypeDef.parseAsyncInto(
         placeholder,
         data,
@@ -3070,6 +3120,11 @@ export class EpConnection extends NetworkConnection {
       const remoteCursor = cursorFromWire(list[2], list[3]);
       const sameGeneration =
         !resource.cursor.isEmpty && resource.cursor.generation.equals(remoteCursor.generation);
+      // The delta is parsed, and its records checked, before the proxy takes the node's cursor:
+      // a delta that is refused leaves the proxy at the identity and cursor it had, so nothing
+      // the delta held is skipped by a later reattach (docs/tensor-quantized.md, "Validation").
+      const raw = list[7] as Uint8Array | undefined;
+      const delta = raw ? await this.parsePropertyValueMap(raw, [BigInt(resolvedId)]) : [];
       resource.setRemoteIdentity({
         instanceId: resolvedId,
         typeDefId: asBigInt(list[1]),
@@ -3079,12 +3134,8 @@ export class EpConnection extends NetworkConnection {
         hops: asNumber(list[5]),
       });
 
-      const raw = list[7] as Uint8Array | undefined;
       // The ninth item has the boxes of the tensors that changed in part.
-      resource.applyDelta(
-        raw ? await this.parsePropertyValueMap(raw, [BigInt(resolvedId)]) : [],
-        sameGeneration ? list[8] : undefined,
-      );
+      resource.applyDelta(delta, sameGeneration ? list[8] : undefined);
       resource.needsFullReattach = false;
 
       if (resolvedId !== oldId) {
@@ -3326,6 +3377,7 @@ export class EpConnection extends NetworkConnection {
         requestSequence,
       );
       offset += value.length;
+      refuseQuantizedState(value.value);
       values.push({
         index: p.index,
         age: asNumber(age.value),
@@ -3375,6 +3427,7 @@ export class EpConnection extends NetworkConnection {
         requestSequence,
       );
       offset += value.length;
+      refuseQuantizedState(value.value);
       values.push({
         index: memberIndexFromWire(index.value),
         age: asNumber(age.value),
@@ -3474,7 +3527,18 @@ export class EpConnection extends NetworkConnection {
         resource.resubscribeAfterReconnect();
         stats.restored++;
       } catch (e) {
-        if (AsyncException.from(e).code === ExceptionCode.ResourceNotFound) {
+        const error = AsyncException.from(e);
+        // A record the reply holds broke its own rules: the attach of this resource fails, and
+        // it is not reattached on its own (docs/tensor-quantized.md, "Validation").
+        if (error.code === ExceptionCode.ResourceNotFound || error.inner instanceof QuantizedTensorError) {
+          if (error.inner instanceof QuantizedTensorError) {
+            // The proxy is no longer attached on this connection: notifications the node still
+            // sends for it are not applied on top of the state it lacks, and the next reconnect
+            // does not restore it. Should the application reattach it, it asks for every property.
+            for (const [id, attached] of this.attachedResources)
+              if (attached === resource) this.attachedResources.delete(id);
+            resource.needsFullReattach = true;
+          }
           stats.failed++;
           continue;
         }
@@ -4237,6 +4301,11 @@ export class EpConnection extends NetworkConnection {
         const name = String(item.get(1) ?? "");
         const signature = asBigInt(item.get(4) ?? 0n);
 
+        // A well-known definition is never cached by a client, so never validated here.
+        if (isWellKnownTypeDefId(id)) {
+          removed.push(id);
+          continue;
+        }
         const served = this.warehouse.getLocalTypeDefByName(name);
         if (!(served instanceof LocalTypeDef) || !this.isTypeDefViewAllowed()) {
           removed.push(id);
@@ -4322,6 +4391,37 @@ export class EpConnection extends NetworkConnection {
   }
 
   private async epRequestTypeDefById(callbackId: number, tdu: PlainTdu | null): Promise<void> {
+    // A well-known definition is answered from its fixed TypeDefInfo, never composed from the
+    // definition (docs/tensor-quantized.md, "Well-known definitions"), with or without a warehouse.
+    if (tdu) {
+      let requested: bigint | null = null;
+      try {
+        requested = asBigInt(this.decode(tdu));
+      } catch {
+        requested = null;
+      }
+      if (requested !== null && isWellKnownTypeDefId(requested)) {
+        const builtIn = wellKnownTypeDefById(requested);
+        if (!builtIn) {
+          this.sendError(ErrorType.Management, callbackId, ExceptionCode.TypeDefNotFound);
+          return;
+        }
+        if (
+          !(await this.tryApplyManagers(
+            null,
+            null,
+            ActionType.ViewTypeDef,
+            callbackId,
+            ErrorType.Management,
+            ExceptionCode.NotAllowed,
+          ))
+        )
+          return;
+        this.sendReply(EpPacketReply.Completed, callbackId, builtIn.info.answer);
+        return;
+      }
+    }
+
     if (!tdu || !this.warehouse) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
       return;
@@ -5302,6 +5402,17 @@ export class EpConnection extends NetworkConnection {
         return answer(refused.type, refused.code, refused.message);
       }
     }
+    // A QuantizedTensor argument is checked by its own rules, a field that is a head by its
+    // descriptor, so a record that fails loads nothing (docs/tensor-quantized.md, "Heads and
+    // leases"). A relay forwards it unchecked; the node that binds it checks it.
+    if (!relay) {
+      try {
+        validateQuantizedArguments(read.arguments);
+      } catch (error) {
+        releaseNamed();
+        return answer(ErrorType.Exception, ExceptionCode.RuntimeException, executionErrorMessage(error));
+      }
+    }
 
     const held: Array<{ ref: LeaseRef; handle: TensorLease }> = [];
     let admission: LeaseAdmission | null = null;
@@ -5467,6 +5578,9 @@ export class EpConnection extends NetworkConnection {
     let value: unknown;
     try {
       value = castReturnValue(ft, result);
+      // A QuantizedTensor result that breaks a rule of its own is answered as a refused one is;
+      // a relay passes the upstream result on unchecked (docs/tensor-quantized.md, "Validation").
+      if (!call.relay) validateQuantizedValue(value);
     } catch (e) {
       this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
       call.end();
@@ -5908,6 +6022,9 @@ export class EpConnection extends NetworkConnection {
     let cast: unknown;
     try {
       cast = castPropertyValue(pt, value, true);
+      // A QuantizedTensor written to the property is checked by its own rules
+      // (docs/tensor-quantized.md, "Validation").
+      validateQuantizedValue(value);
     } catch (e) {
       this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
       return;
@@ -6501,6 +6618,10 @@ export class EpConnection extends NetworkConnection {
         if (generation !== this.notificationGeneration) return;
         const resource = this.attachedResources.get(Number(a[0]));
         if (!resource) return;
+        // A QuantizedTensor that breaks its own rules is dropped, and the property keeps its
+        // value; nothing reattaches, since the node would send the same record again
+        // (docs/tensor-quantized.md, "Validation").
+        if (action === EpPacketNotification.PropertyModified && !passesQuantizedRules(a[5])) return;
         const index = memberIndexFromWire(a[4]);
         const cursor = cursorFromWire(a[1], a[2]);
         const recordedAt = asDate(a[3]);
@@ -6523,6 +6644,8 @@ export class EpConnection extends NetworkConnection {
           return;
         }
         if (generation !== this.notificationGeneration) return;
+        // An occurrence whose QuantizedTensor breaks its own rules is dropped.
+        if (!passesQuantizedRules(a[5])) return;
         this.attachedResources.get(Number(a[0]))?.applyEvent(
           memberIndexFromWire(a[4]),
           a[5],
@@ -6808,12 +6931,18 @@ export class EpConnection extends NetworkConnection {
     const req = this.requests.get(callbackId);
     if (!req) return;
     this.requests.delete(callbackId);
+    // The result of a call is checked as it meets the caller; a relay passes it on unchecked.
+    const call = this.calls.get(callbackId);
+    const checked = call !== undefined && call.options.forward !== true && !(req instanceof AsyncStreamReply);
     // A call ends at its ending reply, and its argument leases with it; `Completed` returns none.
     this.endCall(callbackId);
     const pendingChunks = this.chunkDecodeQueues.get(callbackId) ?? Promise.resolve();
     void pendingChunks.then(async () => {
       try {
         const value = await this.decodeAsync(tdu);
+        // A QuantizedTensor result that breaks a rule of its own fails the call here, with
+        // Execution RuntimeException (docs/tensor-quantized.md, "Validation").
+        if (checked) validateQuantizedValue(value);
         // A `Completed` reply for a streamed invocation signals both "the call
         // is done" and "no more chunks are coming". Do this after queued chunk
         // decodes so resource-valued final chunks are not discarded.
@@ -6933,7 +7062,23 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
+    // A QuantizedTensor result is checked by its own rules from its heads' descriptors, before
+    // anything is read; one that fails releases the result's leases. A relay passes it on
+    // unchecked (docs/tensor-quantized.md, "Heads and leases").
+    const checkRecord = (): boolean => {
+      if (state.options.forward === true) return true;
+      try {
+        validateQuantizedValue(read.value);
+        return true;
+      } catch (error) {
+        this.leases.releaseHandles(handles);
+        req.triggerError(quantizedRefusal(error));
+        return false;
+      }
+    };
+
     if (state.options.leased) {
+      if (!checkRecord()) return;
       req.trigger(replaceLeaseRefs(read.value, (ref) => values.get(ref)));
       return;
     }
@@ -6963,6 +7108,9 @@ export class EpConnection extends NetworkConnection {
         return;
       }
     }
+    // Then the record's own rules, as the node runs its step 3 before its step 4; then
+    // maximumResultLoad, in the load below.
+    if (!checkRecord()) return;
     const forwardedBytes = forwarded.reduce((total, { source }) => total + source.head.byteLength, 0);
 
     // A caller that gives up while the result loads releases what is left of it.
@@ -7258,7 +7406,8 @@ function nullResult(): AuthenticationResult {
  * `LinkTypeDefs` to bulk-fetch a type's dependency graph in one round trip.
  */
 function collectTypeDefDependencies(local: LocalTypeDef, closure: Map<bigint, LocalTypeDef>): void {
-  if (closure.has(local.id)) return;
+  // A well-known definition needs no fetch, so it is never one of the dependencies returned.
+  if (closure.has(local.id) || isWellKnownTypeDefId(local.id)) return;
   closure.set(local.id, local);
 
   const visitTru = (tru: Tru | undefined): void => {
@@ -7509,11 +7658,63 @@ function shapedArguments(args: unknown): unknown {
  */
 function decodeFailure(error: unknown): AsyncException {
   if (error instanceof AsyncException) return error;
+  if (error instanceof QuantizedTensorError) return quantizedRefusal(error);
   return new AsyncException(
     ErrorType.Management,
     error instanceof ParserLimitException ? ExceptionCode.ParserLimitExceeded : ExceptionCode.ParseError,
     error instanceof Error ? error.message : String(error),
   );
+}
+
+/**
+ * A definition reply, or a fetch, for an id in the range of well-known definitions: the library
+ * has the definition built in and takes nothing from a peer for it (docs/tensor-quantized.md).
+ */
+function wellKnownPayloadError(id: bigint): AsyncException {
+  return new AsyncException(
+    ErrorType.Management,
+    ExceptionCode.ParseError,
+    `TypeDef ${id} is well-known and is never taken from a peer.`,
+  );
+}
+
+function failedReply<T>(error: AsyncException): AsyncReply<T> {
+  const reply = new AsyncReply<T>();
+  reply.triggerError(error);
+  return reply;
+}
+
+/**
+ * A `QuantizedTensor` that broke its own rules where it met this side (docs/tensor-quantized.md,
+ * "Validation"), as the request fails: Execution `RuntimeException` with the rule's message. The
+ * error is kept as `inner`, which tells this refusal from the others.
+ */
+function quantizedRefusal(error: unknown): AsyncException {
+  return error instanceof Error ? new AsyncException(error) : AsyncException.from(error);
+}
+
+/**
+ * Checks a property value of an attach or reattach reply: a `QuantizedTensor` that breaks its
+ * own rules fails the attach of the resource, with the rule's message.
+ *
+ * @throws AsyncException Execution `RuntimeException`, whose `inner` is the `QuantizedTensorError`
+ */
+function refuseQuantizedState(value: unknown): void {
+  try {
+    validateQuantizedValue(value);
+  } catch (error) {
+    throw quantizedRefusal(error);
+  }
+}
+
+/** Whether the value of a notification passes the rules of a `QuantizedTensor`, if it is one. */
+function passesQuantizedRules(value: unknown): boolean {
+  try {
+    validateQuantizedValue(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

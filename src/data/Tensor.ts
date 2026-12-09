@@ -67,6 +67,10 @@ function dataConstructor(element: TruIdentifier): TypedArrayConstructor {
     case TruIdentifier.BFloat16:
       // No runtime has a bfloat16 array: the elements are bit patterns.
       return Uint16Array;
+    case TruIdentifier.Float8E4M3:
+    case TruIdentifier.Float8E5M2:
+      // No runtime has an FP8 array: the elements are bit patterns, told apart by the element.
+      return Uint8Array;
     default:
       throw new RangeError(`${TruIdentifier[element] ?? element} is not a tensor element type.`);
   }
@@ -119,6 +123,8 @@ const DTYPES: ReadonlyArray<readonly [TruIdentifier, string]> = [
   [TruIdentifier.Int64, "int64"],
   [TruIdentifier.Float16, "float16"],
   [TruIdentifier.BFloat16, "bfloat16"],
+  [TruIdentifier.Float8E4M3, "float8_e4m3fn"],
+  [TruIdentifier.Float8E5M2, "float8_e5m2"],
   [TruIdentifier.Float32, "float32"],
   [TruIdentifier.Float64, "float64"],
 ];
@@ -262,6 +268,111 @@ export function bfloat16ToFloat32(bits: Uint16Array): Float32Array {
   return new Float32Array(words.buffer);
 }
 
+/** The sign bit of a number, read from its binary64 bits, so -0 has it. */
+function signOf(value: number): number {
+  float64Scratch[0] = value;
+  return float64Words[float64HighWord] >>> 31;
+}
+
+/**
+ * The `Float8E4M3` (OCP E4M3, `float8_e4m3fn`) bit pattern nearest to `value`, a tie going to
+ * the even significand (docs/tensor-quantized.md, "Narrowing"). The number is narrowed from the
+ * double directly, never through binary32 or binary16, so it rounds once.
+ *
+ * - A magnitude above 464 and an infinity overflow: by default to the NaN of the sign, `0x7F`
+ *   or `0xFF`; with `saturate`, to ±448, `0x7E` or `0xFE`. 464 itself rounds to 448.
+ * - A magnitude of 2^-10 (half the smallest subnormal) or below is a zero of the sign.
+ * - A NaN is `0x7F`, whatever its payload and with or without `saturate`. A JavaScript number
+ *   does not carry the sign of a NaN reliably, so it is never read.
+ *
+ * @param saturate clamp an overflow to the largest finite value instead of NaN
+ */
+export function float8E4M3FromNumber(value: number, saturate = false): number {
+  if (value !== value) return 0x7f;
+
+  const sign = signOf(value) << 7;
+  const magnitude = Math.abs(value);
+  if (magnitude === 0) return sign;
+  // 464 is halfway between the largest finite value, 448, and 480; the tie goes to 448.
+  if (magnitude > 464) return sign | (saturate ? 0x7e : 0x7f);
+  // Below 2^-6 the result is subnormal: a count of 2^-9 units. A count that
+  // rounds up to 8 is the smallest normal number, which is the same bits.
+  if (magnitude < 0.015625) return sign | roundHalfEven(magnitude * 512);
+
+  // A normal double, so its exponent field is the exponent. Scaling by a power
+  // of two is exact; the significand lands in [8, 16].
+  let exponent = ((float64Words[float64HighWord] >>> 20) & 0x7ff) - 1023;
+  let significand = roundHalfEven(magnitude * 2 ** (3 - exponent));
+  if (significand === 16) {
+    significand = 8;
+    exponent++;
+  }
+  return sign | ((exponent + 7) << 3) | (significand - 8);
+}
+
+/**
+ * The value of a `Float8E4M3` bit pattern. Exact: exponent 0 is the subnormal `m × 2^-9`,
+ * exponents 1 to 15 are `(1 + m/8) × 2^(e-7)`, and `S.1111.111` is NaN.
+ */
+export function float8E4M3ToNumber(bits: number): number {
+  const exponent = (bits >> 3) & 0xf;
+  const fraction = bits & 0x7;
+  if (exponent === 0xf && fraction === 0x7) return NaN;
+  const magnitude = exponent === 0 ? fraction * 2 ** -9 : (8 + fraction) * 2 ** (exponent - 10);
+  return bits & 0x80 ? -magnitude : magnitude;
+}
+
+/**
+ * The `Float8E5M2` (OCP E5M2, `float8_e5m2`) bit pattern nearest to `value`, a tie going to the
+ * even significand (docs/tensor-quantized.md, "Narrowing"). The number is narrowed from the
+ * double directly, never through binary32 or binary16, so it rounds once.
+ *
+ * - A magnitude of 61440 or more (halfway between 57344 and 2^16) overflows: by default to the
+ *   infinity of the sign, `0x7C` or `0xFC`; with `saturate`, to ±57344, `0x7B` or `0xFB`. An
+ *   infinity is kept, or with `saturate` becomes ±57344.
+ * - A magnitude of 2^-17 (half the smallest subnormal) or below is a zero of the sign.
+ * - A NaN is the quiet NaN `0x7E`, whatever its payload and with or without `saturate`. A
+ *   JavaScript number does not carry the sign of a NaN reliably, so it is never read.
+ *
+ * @param saturate clamp an overflow and an infinity to the largest finite value
+ */
+export function float8E5M2FromNumber(value: number, saturate = false): number {
+  if (value !== value) return 0x7e;
+
+  const sign = signOf(value) << 7;
+  const magnitude = Math.abs(value);
+  if (magnitude === 0) return sign;
+  if (magnitude >= 61440) return sign | (saturate ? 0x7b : 0x7c);
+  // Below 2^-14 the result is subnormal: a count of 2^-16 units. A count that
+  // rounds up to 4 is the smallest normal number, which is the same bits.
+  if (magnitude < 0.00006103515625) return sign | roundHalfEven(magnitude * 65536);
+
+  // A normal double, so its exponent field is the exponent. Scaling by a power
+  // of two is exact; the significand lands in [4, 8].
+  let exponent = ((float64Words[float64HighWord] >>> 20) & 0x7ff) - 1023;
+  let significand = roundHalfEven(magnitude * 2 ** (2 - exponent));
+  if (significand === 8) {
+    significand = 4;
+    exponent++;
+  }
+  return sign | ((exponent + 15) << 2) | (significand - 4);
+}
+
+/**
+ * The value of a `Float8E5M2` bit pattern: the value of the binary16 whose upper byte it is.
+ * Exact; exponent 31 is an infinity or, with a fraction, NaN.
+ */
+export function float8E5M2ToNumber(bits: number): number {
+  const exponent = (bits >> 2) & 0x1f;
+  const fraction = bits & 0x3;
+  let magnitude: number;
+  if (exponent === 0x1f) {
+    if (fraction !== 0) return NaN;
+    magnitude = Infinity;
+  } else magnitude = exponent === 0 ? fraction * 2 ** -16 : (4 + fraction) * 2 ** (exponent - 17);
+  return bits & 0x80 ? -magnitude : magnitude;
+}
+
 const INTEGER_RANGES: Partial<Record<TruIdentifier, readonly [number, number]>> = {
   [TruIdentifier.UInt8]: [0, 0xff],
   [TruIdentifier.Int8]: [-0x80, 0x7f],
@@ -310,6 +421,9 @@ interface ElementWriter {
  * - `Float32` and `Float64` take a number, which is rounded to the type;
  * - `Float16` takes a number, converted by {@link toFloat16Bits};
  * - `BFloat16` takes a number, converted by {@link toBFloat16Bits};
+ * - `Float8E4M3` and `Float8E5M2` take a number, narrowed by {@link float8E4M3FromNumber} and
+ *   {@link float8E5M2FromNumber} with the default rule: an overflow is NaN in `Float8E4M3` and
+ *   an infinity in `Float8E5M2`, never the largest finite value;
  * - `Bool` takes `true`/`false`, or a number: 0 is false, anything else true.
  *
  * A NaN, which JSON cannot write but a caller's array can hold, is stored as
@@ -413,8 +527,8 @@ function elementWriter(element: TruIdentifier, count: number): ElementWriter {
         },
       };
     }
-    default: {
-      // Float16: bit patterns, in the host's Float16Array where it has one.
+    case TruIdentifier.Float16: {
+      // Bit patterns, in the host's Float16Array where it has one.
       const bits = new Uint16Array(buffer);
       return {
         data: new (dataConstructor(element))(buffer),
@@ -423,6 +537,27 @@ function elementWriter(element: TruIdentifier, count: number): ElementWriter {
         },
       };
     }
+    case TruIdentifier.Float8E4M3: {
+      const data = new Uint8Array(buffer);
+      return {
+        data,
+        set(index, value) {
+          data[index] = float8E4M3FromNumber(number(value));
+        },
+      };
+    }
+    case TruIdentifier.Float8E5M2: {
+      const data = new Uint8Array(buffer);
+      return {
+        data,
+        set(index, value) {
+          data[index] = float8E5M2FromNumber(number(value));
+        },
+      };
+    }
+    default:
+      // Every element type has a case above: a new one is reported, never written as another.
+      throw new RangeError(`${name ?? element} has no writer for its elements.`);
   }
 }
 
@@ -538,7 +673,7 @@ const NOT_A_STORED_TENSOR = "The bytes are not a stored tensor.";
  * (C) order (docs/tensor-type.md). On the wire it is one descriptor and one
  * contiguous block of little-endian elements.
  *
- * `data` is the typed array of the element type. Three element types share an
+ * `data` is the typed array of the element type. Five element types share an
  * array type with another, which is why the element is stated explicitly:
  *
  * - `Bool` is a `Uint8Array` holding 0 and 1;
@@ -548,6 +683,10 @@ const NOT_A_STORED_TENSOR = "The bytes are not a stored tensor.";
  * - `BFloat16` is a `Uint16Array` of bfloat16 bit patterns, the same array
  *   type as `UInt16`; {@link bfloat16FromFloat32} and
  *   {@link bfloat16ToFloat32} convert.
+ * - `Float8E4M3` and `Float8E5M2` are a `Uint8Array` of their bit patterns,
+ *   the same array type as `UInt8` and `Bool`; {@link float8E4M3FromNumber},
+ *   {@link float8E4M3ToNumber}, {@link float8E5M2FromNumber} and
+ *   {@link float8E5M2ToNumber} convert one element.
  *
  * 64-bit integers use `BigInt64Array` and `BigUint64Array`.
  */
@@ -778,8 +917,8 @@ export class Tensor {
    *   be rectangular. Each number must be a value of the element type: an
    *   integer in range for an integer type (a safe integer, or a `bigint`, for
    *   the 64-bit ones), any number for a float type (rounded to nearest, ties
-   *   to even, out of range becoming an infinity), and `true`/`false` or a
-   *   number for `Bool`.
+   *   to even, out of range becoming an infinity, or NaN for `Float8E4M3`),
+   *   and `true`/`false` or a number for `Bool`.
    *
    * @param element the declared element type. The element type is never
    *   converted, so a `dtype` that differs from it is an error.

@@ -114,6 +114,28 @@ describe("castToDeclared, where a tensor is declared", () => {
     );
   });
 
+  it("narrows a list of numbers for an FP8 tensor by the default rule, on both sides (rule 2)", () => {
+    // docs/tensor-quantized.md, "Semantics": 465 overflows to NaN in E4M3, never to 448.
+    for (const receive of [false, true]) {
+      const e4m3 = castToDeclared(t.tensor(t.f8e4m3, [null]), [1, 465], input, receive) as Tensor;
+      expect(e4m3.toString()).toBe("Tensor<Float8E4M3>[2]");
+      expect(hex(e4m3.toBytes())).toBe("387f");
+      const e5m2 = castToDeclared(t.tensor(t.f8e5m2), [1, -1e6, 61439], input, receive) as Tensor;
+      expect(hex(e5m2.toBytes())).toBe("3cfc7b");
+    }
+    // A Uint8Array is the array of FP8 bit patterns, taken as they are; any other typed array is refused.
+    const bits = new Uint8Array([0x38, 0xff]);
+    expect((castToDeclared(t.tensor(t.f8e4m3), bits, input) as Tensor).data).toBe(bits);
+    expect(() => castToDeclared(t.tensor(t.f8e4m3), new Float32Array(2), input)).toThrow(/never converted/);
+    // Rule 1: neither UInt8 nor the other FP8 type is converted to it.
+    const uint8 = new Tensor(t.u8, [2], new Uint8Array([1, 2]));
+    expect(() => castToDeclared(t.tensor(t.f8e4m3), uint8, input)).toThrow(
+      /is declared Tensor<Float8E4M3> and cannot hold Tensor<UInt8>\[2\]\./,
+    );
+    const e5m2 = new Tensor(t.f8e5m2, [2], new Uint8Array([0x3c, 0x40]));
+    expect(() => castToDeclared(t.tensor(t.f8e4m3), e5m2, input)).toThrow(TensorDeclarationError);
+  });
+
   it("applies the per-element rules to a list", () => {
     expect(() => castToDeclared(t.tensor(t.i8), [1, 300], input)).toThrow(
       "Argument `input` of `Scale` is declared Tensor<Int8> and cannot hold this array: " +
@@ -201,6 +223,10 @@ describe("castToDeclared, where a list is declared (rule 3)", () => {
     );
     expect(() => castToDeclared(t.list(t.nullable(t.f32)), vector, input)).toThrow(/never converted/);
     expect(() => castToDeclared(t.list(t.list(t.f32)), vector, input)).toThrow(/never converted/);
+    // There is no list of FP8: rule 3 never applies to them.
+    const fp8 = new Tensor(t.f8e4m3, [2], new Uint8Array([0x38, 0x30]));
+    expect(() => castToDeclared(t.list(t.f8e4m3), fp8, input)).toThrow(/never converted/);
+    expect(() => castToDeclared(t.list(t.u8), fp8, input)).toThrow(/never converted/);
     // The same on the receiving side, where it becomes the node's answer.
     expect(() => castToDeclared(t.list(t.f32), f32([2, 2]), input, true)).toThrow(TensorDeclarationError);
   });

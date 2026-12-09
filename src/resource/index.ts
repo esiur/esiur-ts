@@ -10,6 +10,7 @@ export * from "./IDynamicResource.js";
 export * from "./Resource.js";
 export * from "./typedef.js";
 export * from "./records.js";
+export * from "./QuantizedTensor.js";
 export * from "./enums.js";
 export * from "./resources.js";
 export * from "./Warehouse.js";

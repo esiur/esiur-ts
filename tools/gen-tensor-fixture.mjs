@@ -41,6 +41,12 @@
 // call requests and Leased replies with heads and their lease ids, lease reads
 // and ends, which tensors a sender leases, the messages a receiver refuses and
 // packet sequences with the outcome the connection gives them.
+//
+// The quantized sections (wellKnown, quantized, quantizedAccepts, quantizedRejects:
+// docs/tensor-quantized.md) hold the built-in definition of Esiur.QuantizedTensor
+// and records of it with their bytes, fields and dequantized values; the
+// reference here composes them byte by byte and dequantizes them element by
+// element in the document's evaluation order.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -48,6 +54,7 @@ import { fileURLToPath } from "node:url";
 
 const lib = await import(new URL("../dist/index.js", import.meta.url).href);
 const { Codec, Tensor, TensorRegion, Tru, TruIdentifier, TruTensor, t, typedList, typedMap, u8, u16, u32: uint32, u64 } = lib;
+const { castToDeclared, float8E4M3FromNumber, float8E4M3ToNumber, float8E5M2FromNumber, float8E5M2ToNumber } = lib;
 const { ResourceCursor, ResourceJournalBuffer, ResourceJournalEntryKind, Uuid } = lib;
 
 if (new Uint8Array(new Uint16Array([1]).buffer)[0] !== 1)
@@ -70,6 +77,8 @@ const ELEMENTS = {
   Float64: [0x0d, 8],
   Float16: [0x18, 2],
   BFloat16: [0x19, 2],
+  Float8E4M3: [0x1a, 1],
+  Float8E5M2: [0x1b, 1],
 };
 const ELEMENT_NAMES = Object.keys(ELEMENTS);
 
@@ -110,7 +119,7 @@ function tensorValue(element, shape, data) {
   return tdu(TYPED, concat(descriptor(element, false, shape.length, shape), data));
 }
 
-/** Raw little-endian elements. Float16 and BFloat16 values and `bits` are bit patterns. */
+/** Raw little-endian elements. Float16, BFloat16 and FP8 values and `bits` are bit patterns. */
 function elements(element, values, bits = false) {
   const width = ELEMENTS[element][1];
   const out = new Uint8Array(values.length * width);
@@ -122,6 +131,8 @@ function elements(element, values, bits = false) {
         view.setUint8(at, value ? 1 : 0);
         break;
       case "UInt8":
+      case "Float8E4M3":
+      case "Float8E5M2":
         view.setUint8(at, value);
         break;
       case "Int8":
@@ -178,6 +189,8 @@ const ARRAYS = {
   Float64: Float64Array,
   Float16: Uint16Array, // bit patterns; accepted on every host
   BFloat16: Uint16Array, // bit patterns
+  Float8E4M3: Uint8Array, // bit patterns
+  Float8E5M2: Uint8Array, // bit patterns
 };
 
 /** The typed array of `element` over a private, aligned copy of `data`. */
@@ -238,7 +251,7 @@ addDescriptor("float64-rank8-mixed-nullable", "Float64", true, 8, [null, 2, null
 
 // ---- tensors ------------------------------------------------------------------
 
-/** Sample values per element, repeated to fill a tensor. Float16 and BFloat16 entries are bit patterns. */
+/** Sample values per element, repeated to fill a tensor. Float16, BFloat16 and FP8 entries are bit patterns. */
 const SAMPLES = {
   Bool: [1, 0, 1, 1, 0, 0],
   UInt8: [0, 1, 127, 128, 255, 42],
@@ -253,6 +266,8 @@ const SAMPLES = {
   Float64: [0.5, 0.1, 1, -2.5, 1e300, Math.PI],
   Float16: [0x3c00, 0x3800, 0xc000, 0x7bff, 0x0400, 0x3555], // 1, 0.5, -2, max, min normal, ~1/3
   BFloat16: [0x3f80, 0x3f00, 0xc000, 0x7f7f, 0x0080, 0x3eab], // 1, 0.5, -2, max, min normal, ~1/3
+  Float8E4M3: [0x38, 0x30, 0xc0, 0x7e, 0x08, 0x2b], // 1, 0.5, -2, max (448), min normal (2^-6), ~1/3 (0.34375)
+  Float8E5M2: [0x3c, 0x38, 0xc0, 0x7b, 0x04, 0x35], // 1, 0.5, -2, max (57344), min normal (2^-14), ~1/3 (0.3125)
 };
 
 function sample(element, count, start = 0) {
@@ -285,10 +300,18 @@ addTensor(
   elements("Float32", Array.from({ length: 100 }, (_, index) => index * 0.5 - 10)),
 );
 
-/** NaN with a payload, +Infinity, -Infinity, -0.0 and the smallest subnormal, as bit patterns. */
+/**
+ * NaN with a payload, +Infinity, -Infinity, -0.0 and the smallest subnormal, as bit patterns.
+ * The FP8 types have their own (docs/tensor-quantized.md, "Conformance"): E4M3 has no infinity
+ * and two NaNs; E5M2 has six NaNs, every one listed with the sign clear.
+ */
 const SPECIALS = {
   Float16: [0x7e2a, 0x7c00, 0xfc00, 0x8000, 0x0001],
   BFloat16: [0x7fc5, 0x7f80, 0xff80, 0x8000, 0x0001],
+  // NaN, -NaN, 0, -0, smallest subnormal, largest subnormal, smallest normal, 448, -448.
+  Float8E4M3: [0x7f, 0xff, 0x00, 0x80, 0x01, 0x07, 0x08, 0x7e, 0xfe],
+  // +Infinity, -Infinity, three NaNs, -NaN, 0, -0, smallest subnormal, smallest normal, 57344.
+  Float8E5M2: [0x7c, 0xfc, 0x7d, 0x7e, 0x7f, 0xff, 0x00, 0x80, 0x01, 0x04, 0x7b],
   Float32: [0x7fc12345, 0x7f800000, 0xff800000, 0x80000000, 0x00000001],
   Float64: [
     0x7ff8000000012345n,
@@ -298,11 +321,11 @@ const SPECIALS = {
     0x0000000000000001n,
   ],
 };
-for (const element of ["Float16", "BFloat16", "Float32", "Float64"])
+for (const element of ["Float16", "BFloat16", "Float32", "Float64", "Float8E4M3", "Float8E5M2"])
   addTensor(
     `${element.toLowerCase()}-special-values`,
     element,
-    [5],
+    [SPECIALS[element].length],
     elements(element, SPECIALS[element], true),
   );
 
@@ -432,6 +455,10 @@ addTensorList("float16-equal-shapes", "Float16", [
 addTensorList("bfloat16-equal-shapes", "BFloat16", [
   item("BFloat16", [2, 2], 0),
   item("BFloat16", [2, 2], 2),
+]);
+addTensorList("float8e4m3-equal-shapes", "Float8E4M3", [
+  item("Float8E4M3", [2, 3], 0),
+  item("Float8E4M3", [2, 3], 1),
 ]);
 addTensorList("int64-equal-rank0", "Int64", [item("Int64", [], 2), item("Int64", [], 3)]);
 addTensorList("uint8-equal-empty-shapes", "UInt8", [item("UInt8", [0]), item("UInt8", [0])]);
@@ -577,6 +604,26 @@ addReject(
   "An empty typed list whose element descriptor is BFloat16.",
 );
 
+for (const [element, identifier] of [["Float8E4M3", 0x1a], ["Float8E5M2", 0x1b]]) {
+  const lower = element.toLowerCase();
+  const code = `0x${identifier.toString(16).toUpperCase()}`;
+  addReject(
+    `${lower}-descriptor-outside-tensor`,
+    tdu(TRU, [identifier]),
+    `${element} (${code}) as a descriptor of its own, sent as a TRU value. It is valid only as a tensor element.`,
+  );
+  addReject(
+    `${lower}-list-descriptor`,
+    tdu(TRU, [LIST_DESCRIPTOR, identifier]),
+    `TypedList<${element}> sent as a TRU value. ${element} is valid only as a tensor element.`,
+  );
+  addReject(
+    `${lower}-list-value`,
+    tdu(TYPED, [LIST_DESCRIPTOR, identifier]),
+    `An empty typed list whose element descriptor is ${element}.`,
+  );
+}
+
 addReject(
   "float32-list-length-not-multiple-of-4",
   tdu(TYPED, concat([LIST_DESCRIPTOR, 0x0a], ONE, [0, 0, 0x80])),
@@ -633,6 +680,8 @@ const DTYPES = {
   Int64: "int64",
   Float16: "float16",
   BFloat16: "bfloat16",
+  Float8E4M3: "float8_e4m3fn",
+  Float8E5M2: "float8_e5m2",
   Float32: "float32",
   Float64: "float64",
 };
@@ -653,22 +702,53 @@ const INTEGER_RANGES = {
 const FLOAT_FORMATS = { Float16: [5, 10], BFloat16: [8, 7], Float32: [8, 23], Float64: [11, 52] };
 
 /**
+ * The FP8 elements (docs/tensor-quantized.md, "Element types"): exponent and fraction bits, and
+ * whether the all-ones exponent is an infinity and NaNs as in IEEE (E5M2) or a binade of numbers
+ * whose top value alone is NaN (E4M3, the OCP "fn" form).
+ */
+const FLOAT8_FORMATS = {
+  Float8E4M3: { exponentBits: 4, fractionBits: 3, infinities: false },
+  Float8E5M2: { exponentBits: 5, fractionBits: 2, infinities: true },
+};
+
+/**
  * Reference conversion of a binary64 number to the bits of an IEEE-754 binary
  * format, rounding to nearest with ties to even, in exact integer arithmetic.
  * A magnitude that rounds past the largest finite value is an infinity. It
  * converts in one step: going through binary32 on the way to binary16 would
  * round twice.
+ *
+ * `float8` makes it the narrowing of docs/tensor-quantized.md ("Narrowing")
+ * instead: `{ infinities, saturate }` of an FP8 format. A magnitude that rounds
+ * past the largest finite value, and an infinity, is then NaN in E4M3 and an
+ * infinity in E5M2, or the largest finite value of the sign with `saturate`. A
+ * NaN is the NaN of its sign (the quiet one in E5M2), whatever its payload.
+ * `value` may be given as the binary64 bit pattern (a bigint), so that the sign
+ * of a NaN reaches it.
  */
-function referenceFloatBits(value, exponentBits, fractionBits) {
-  if (Number.isNaN(value)) throw new Error("A JSON number is never NaN.");
-  const raw = new DataView(new ArrayBuffer(8));
-  raw.setFloat64(0, value);
-  const bits = raw.getBigUint64(0);
+function referenceFloatBits(value, exponentBits, fractionBits, float8 = null) {
+  let bits;
+  if (typeof value === "bigint") bits = value;
+  else {
+    if (Number.isNaN(value) && float8 === null) throw new Error("A JSON number is never NaN.");
+    const raw = new DataView(new ArrayBuffer(8));
+    raw.setFloat64(0, value);
+    bits = raw.getBigUint64(0);
+  }
   const sign = (bits >> 63n) << BigInt(exponentBits + fractionBits);
   const allOnes = (1n << BigInt(exponentBits)) - 1n;
+  const fractionOnes = (1n << BigInt(fractionBits)) - 1n;
   const infinity = sign | (allOnes << BigInt(fractionBits));
   const exponentField = Number((bits >> 52n) & 0x7ffn);
   const fractionField = bits & 0xfffffffffffffn;
+  // What a magnitude past the largest finite value becomes.
+  let overflow = infinity;
+  if (float8 !== null) {
+    const nan = float8.infinities ? infinity | (1n << BigInt(fractionBits - 1)) : infinity | fractionOnes;
+    const largest = float8.infinities ? infinity - 1n : (infinity | fractionOnes) - 1n;
+    overflow = float8.saturate ? largest : float8.infinities ? infinity : nan;
+    if (exponentField === 0x7ff) return fractionField !== 0n ? nan : overflow;
+  }
   if (exponentField === 0x7ff) return infinity;
   // value = mantissa * 2^exponent, exactly.
   const mantissa = exponentField === 0 ? fractionField : fractionField | (1n << 52n);
@@ -696,8 +776,76 @@ function referenceFloatBits(value, exponentBits, fractionBits) {
   }
   if (scaled < implicit) return sign | scaled; // subnormal, or zero
   const biased = quantum + fractionBits - minExponent + 1;
-  if (biased >= Number(allOnes)) return infinity;
+  if (float8 !== null && !float8.infinities) {
+    // E4M3: the all-ones exponent holds numbers; only its largest significand is NaN.
+    if (biased > Number(allOnes) || (biased === Number(allOnes) && scaled - implicit === fractionOnes)) return overflow;
+  } else if (biased >= Number(allOnes)) return overflow;
   return sign | (BigInt(biased) << BigInt(fractionBits)) | (scaled - implicit);
+}
+
+/** The value of an FP8 bit pattern, by the fields of the format: the reference widening. */
+function referenceFloat8Value(element, bits) {
+  const { exponentBits, fractionBits, infinities } = FLOAT8_FORMATS[element];
+  const allOnes = (1 << exponentBits) - 1;
+  const bias = (1 << (exponentBits - 1)) - 1;
+  const exponent = (bits >> fractionBits) & allOnes;
+  const fraction = bits & ((1 << fractionBits) - 1);
+  const sign = bits & 0x80 ? -1 : 1;
+  if (infinities && exponent === allOnes) return fraction === 0 ? sign * Infinity : NaN;
+  if (!infinities && exponent === allOnes && fraction === (1 << fractionBits) - 1) return NaN;
+  if (exponent === 0) return sign * fraction * 2 ** (1 - bias - fractionBits);
+  return sign * ((1 << fractionBits) + fraction) * 2 ** (exponent - bias - fractionBits);
+}
+
+/** The reference narrowing of `value` (a number, or binary64 bits as a bigint) to an FP8 element. */
+function referenceFloat8(element, value, saturate = false) {
+  const { exponentBits, fractionBits, infinities } = FLOAT8_FORMATS[element];
+  return Number(referenceFloatBits(value, exponentBits, fractionBits, { infinities, saturate }));
+}
+
+const LIBRARY_FLOAT8 = {
+  Float8E4M3: { narrow: float8E4M3FromNumber, widen: float8E4M3ToNumber },
+  Float8E5M2: { narrow: float8E5M2FromNumber, widen: float8E5M2ToNumber },
+};
+
+// The reference narrowing is itself checked: every FP8 value narrows to its own
+// bits, every midpoint between two neighbours goes to the even one and the
+// binary64 on each side of it to the nearer one. The library is checked against
+// it on all of them, with and without saturate, and its widening against the
+// reference widening on every bit pattern.
+for (const element of Object.keys(FLOAT8_FORMATS)) {
+  const library = LIBRARY_FLOAT8[element];
+  const nextDouble = (value, step) => {
+    const raw = new DataView(new ArrayBuffer(8));
+    raw.setFloat64(0, value);
+    raw.setBigUint64(0, raw.getBigUint64(0) + step);
+    return raw.getFloat64(0);
+  };
+  const both = (value, expected, why) => {
+    for (const saturate of [false, true]) {
+      const reference = referenceFloat8(element, value, saturate);
+      if (reference !== expected) throw new Error(`The reference ${element} narrowing of ${value} is wrong (${why}).`);
+      if (library.narrow(value, saturate) !== expected)
+        throw new Error(`${element}: the library narrows ${value} to ${library.narrow(value, saturate)}, expected ${expected}.`);
+    }
+  };
+  for (let bits = 0; bits < 0x100; bits++) {
+    const value = referenceFloat8Value(element, bits);
+    const widened = library.widen(bits);
+    if (!(Object.is(widened, value) || (Number.isNaN(widened) && Number.isNaN(value))))
+      throw new Error(`${element}: the library widens ${bits} to ${widened}, expected ${value}.`);
+    if (Number.isNaN(value) || !Number.isFinite(value)) continue;
+    both(value, bits, "its own value");
+    const above = referenceFloat8Value(element, bits + 1);
+    if ((bits & 0x7f) === 0x7f || !Number.isFinite(above) || Number.isNaN(above) || (bits & 0x80) !== 0) continue;
+    // The midpoint above a positive value, and the doubles beside it.
+    const middle = (value + above) / 2;
+    const even = bits % 2 === 0 ? bits : bits + 1;
+    both(middle, even, "a midpoint");
+    both(-middle, even | 0x80, "a negative midpoint");
+    both(nextDouble(middle, -1n), bits, "below a midpoint");
+    both(nextDouble(middle, 1n), bits + 1, "above a midpoint");
+  }
 }
 
 // The reference conversion is itself checked: against the identity for
@@ -732,6 +880,7 @@ function referenceElement(element, value) {
     throw new Error("A Bool element is true, false or a number.");
   }
   if (typeof value !== "number") throw new Error("An element is a number.");
+  if (element in FLOAT8_FORMATS) return [referenceFloat8(element, value)];
   if (element in FLOAT_FORMATS) {
     const [exponentBits, fractionBits] = FLOAT_FORMATS[element];
     return littleEndian(referenceFloatBits(value, exponentBits, fractionBits), ELEMENTS[element][1]);
@@ -858,8 +1007,13 @@ for (const element of ELEMENT_NAMES) {
 }
 addJson("float32-empty-rank3", "Float32", [2, 0, 3], []);
 addJson("float32-rank8", "Float32", [1, 2, 1, 1, 2, 1, 1, 1], elements("Float32", sample("Float32", 4)));
-for (const element of ["Float16", "BFloat16", "Float32", "Float64"])
-  addJson(`${element.toLowerCase()}-special-values`, element, [5], elements(element, SPECIALS[element], true));
+for (const element of ["Float16", "BFloat16", "Float32", "Float64", "Float8E4M3", "Float8E5M2"])
+  addJson(
+    `${element.toLowerCase()}-special-values`,
+    element,
+    [SPECIALS[element].length],
+    elements(element, SPECIALS[element], true),
+  );
 // One, two and three bytes: two, one and no padding characters. The bytes need
 // the two characters in which the base64 alphabets differ, + and /.
 addJson("uint8-1-byte-two-padding", "UInt8", [1], [0xff]);
@@ -883,11 +1037,13 @@ const NESTED = {
   Float64: SAMPLES.Float64,
   Float16: [1, 0.5, -2, 65504, 0.00006103515625, 0.333251953125], // the values of SAMPLES.Float16
   BFloat16: [1, 0.5, -2, 3.3895313892515355e38, 1.1754943508222875e-38, 0.333984375], // SAMPLES.BFloat16
+  Float8E4M3: [1, 0.5, -2, 448, 0.015625, 0.34375], // SAMPLES.Float8E4M3
+  Float8E5M2: [1, 0.5, -2, 57344, 0.00006103515625, 0.3125], // SAMPLES.Float8E5M2
 };
 
 /** The elements that values of NESTED stand for, by the encoder of the binary sections. */
 function nestedElements(element, values) {
-  if (element === "Float16" || element === "BFloat16")
+  if (element === "Float16" || element === "BFloat16" || element in FLOAT8_FORMATS)
     return elements(
       element,
       values.map((value) => SAMPLES[element][NESTED[element].indexOf(value)]),
@@ -1071,6 +1227,29 @@ addNested(
   "0100" + "0000" + "0100" + "0200" + "0000" + "0080" + "8000",
 );
 addNested("bfloat16-negative-zero", "BFloat16", "[-0.0,0.0]", [2], "0080" + "0000");
+
+// The FP8 elements narrow once from binary64 to nearest, ties to even, by the
+// default rule of docs/tensor-quantized.md ("Narrowing"): an overflow is NaN in
+// Float8E4M3 and an infinity in Float8E5M2, never the largest finite value.
+// Every value here was checked against ml_dtypes 0.7.0.
+const json8 = (...values) => `[${values.map((value) => (Object.is(value, -0) ? "-0.0" : String(value))).join(",")}]`;
+// 1.0625 is the midpoint of 1 (38) and 1.125 (39); 1.1875 that of 39 and 1.25 (3a).
+addNested("float8e4m3-ties-to-even", "Float8E4M3", json8(1.0625, 1.1875), [2], "38" + "3a");
+// Above and below the midpoint by less than Float32 can tell: through Float32
+// both land on the midpoint and give 38.
+addNested("float8e4m3-rounds-once", "Float8E4M3", json8(1.0625 + 2 ** -30, 1.0625 - 2 ** -30), [2], "39" + "38");
+// 464 is the midpoint of 448 and 480, which E4M3 does not have; the tie goes to 448.
+addNested("float8e4m3-464-is-max", "Float8E4M3", json8(464), [1], "7e");
+addNested("float8e4m3-overflow-is-nan", "Float8E4M3", json8(464.0001, 465, -1000), [3], "7f" + "7f" + "ff");
+// The subnormal unit is 2^-9: half of it is a tie that goes to zero, 1.5 units go to 2^-9.
+addNested("float8e4m3-subnormals", "Float8E4M3", json8(2 ** -10, 1.5 * 2 ** -10, -(2 ** -10)), [3], "00" + "01" + "80");
+// 1.125 is the midpoint of 1 (3c) and 1.25 (3d); through Float16 1.125 + 2^-20 becomes 1.125 and 3c.
+addNested("float8e5m2-rounds-once", "Float8E5M2", json8(1.125 + 2 ** -20), [1], "3d");
+// 61440 is the midpoint of 57344 and 2^16; the tie goes up, to the infinity. -1000 is not an overflow.
+addNested("float8e5m2-overflow-is-infinity", "Float8E5M2", json8(61440, 61439, -1000), [3], "7c" + "7b" + "e4");
+addNested("float8e5m2-subnormals", "Float8E5M2", json8(2 ** -17, 2 ** -16), [2], "00" + "01");
+addNested("float8-negative-zero", "Float8E4M3", "[-0.0,0.0,-0,0]", [4], "80" + "00" + "80" + "00");
+addNested("float8e5m2-negative-zero", "Float8E5M2", "[-0.0,0.0,-0,0]", [4], "80" + "00" + "80" + "00");
 
 // ---- jsonReads: the object form as a reader has to take it --------------------
 //
@@ -1321,6 +1500,22 @@ addJsonReject(
   "complex64 is not an element type.",
   '{"dtype":"float64","shape":[1],"data":"AAAAAAAAAAA="}',
 );
+// docs/tensor-quantized.md, "Which E4M3": float8_e4m3 (ml_dtypes' IEEE-like E4M3) and the FNUZ
+// variants are other byte meanings, never mapped to Float8E4M3.
+addJsonReject(
+  "object-dtype-float8-e4m3",
+  null,
+  '{"dtype":"float8_e4m3","shape":[1],"data":"OA=="}',
+  "float8_e4m3 is ml_dtypes' IEEE-like E4M3, with infinities; Float8E4M3 is float8_e4m3fn.",
+  '{"dtype":"float8_e4m3fn","shape":[1],"data":"OA=="}',
+);
+addJsonReject(
+  "object-dtype-float8-e4m3fnuz",
+  null,
+  '{"dtype":"float8_e4m3fnuz","shape":[1],"data":"OA=="}',
+  "float8_e4m3fnuz (bias 8, NaN 0x80) is not an element type.",
+  '{"dtype":"float8_e4m3fn","shape":[1],"data":"OA=="}',
+);
 addJsonReject(
   "object-dtype-in-another-case",
   null,
@@ -1495,6 +1690,149 @@ addJsonReject(
   '{"dtype":"uint8","shape":[0],"data":""}',
 );
 
+// ---- float8Narrowing -----------------------------------------------------------
+//
+// docs/tensor-quantized.md, "Narrowing": the narrowing helper of every library,
+// from binary64 to an FP8 element, by the default rule (`bits`) and with
+// `saturate` (`saturateBits`). Python and Go have no JSON form, so these are the
+// vectors all four check their helpers against. `input` is the binary64 bit
+// pattern, big-endian, in hex: a test builds the number from those bits, never
+// from a platform NaN constant. `signVisible` marks an input whose result
+// depends on the sign of a NaN, which a JavaScript number does not carry
+// reliably; TypeScript skips those entries.
+//
+// The entry of kind "cast" is Casting rule 2 of docs/tensor-type.md, checked by
+// .NET and TypeScript only: `list`, given where `declared` is declared, becomes a
+// tensor of `dataHex`, on the sender and on the receiver alike.
+
+const float8Narrowing = [];
+const doubleBits = (value) => {
+  const raw = new DataView(new ArrayBuffer(8));
+  raw.setFloat64(0, value);
+  return raw.getBigUint64(0);
+};
+const doubleOfBits = (bits) => {
+  const raw = new DataView(new ArrayBuffer(8));
+  raw.setBigUint64(0, bits);
+  return raw.getFloat64(0);
+};
+function addNarrowing(name, element, input, bits, saturateBits, signVisible = false) {
+  const pattern = typeof input === "bigint" ? input : doubleBits(input);
+  for (const [saturate, expected] of [[false, bits], [true, saturateBits]]) {
+    const reference = referenceFloat8(element, pattern, saturate);
+    if (reference !== expected)
+      throw new Error(`float8Narrowing/${name}: the reference gives ${reference.toString(16)}, expected ${expected.toString(16)}.`);
+    if (!signVisible) {
+      const produced = LIBRARY_FLOAT8[element].narrow(doubleOfBits(pattern), saturate);
+      if (produced !== expected)
+        throw new Error(`float8Narrowing/${name}: the library gives ${produced.toString(16)}, expected ${expected.toString(16)}.`);
+    }
+    checked++;
+  }
+  float8Narrowing.push({
+    name,
+    kind: "narrow",
+    element,
+    input: pattern.toString(16).padStart(16, "0"),
+    bits: bits.toString(16).padStart(2, "0"),
+    saturateBits: saturateBits.toString(16).padStart(2, "0"),
+    signVisible,
+  });
+}
+
+/** An entry whose result does not depend on `saturate`. */
+const narrowing = (name, element, input, bits) => addNarrowing(name, element, input, bits, bits);
+
+// Float8E4M3: bias 7, no infinities, NaN only at S.1111.111, largest finite 448.
+narrowing("float8e4m3-one", "Float8E4M3", 1, 0x38);
+narrowing("float8e4m3-tie-to-even-down", "Float8E4M3", 1.0625, 0x38);
+narrowing("float8e4m3-tie-to-even-up", "Float8E4M3", 1.1875, 0x3a);
+narrowing("float8e4m3-rounds-once-above", "Float8E4M3", 1.0625 + 2 ** -30, 0x39);
+narrowing("float8e4m3-rounds-once-below", "Float8E4M3", 1.0625 - 2 ** -30, 0x38);
+narrowing("float8e4m3-largest-finite", "Float8E4M3", 448, 0x7e);
+narrowing("float8e4m3-negative-largest-finite", "Float8E4M3", -448, 0xfe);
+narrowing("float8e4m3-464", "Float8E4M3", 464, 0x7e);
+addNarrowing("float8e4m3-464.0001", "Float8E4M3", 464.0001, 0x7f, 0x7e);
+addNarrowing("float8e4m3-465", "Float8E4M3", 465, 0x7f, 0x7e);
+addNarrowing("float8e4m3-negative-1000", "Float8E4M3", -1000, 0xff, 0xfe);
+addNarrowing("float8e4m3-1e300", "Float8E4M3", 1e300, 0x7f, 0x7e);
+addNarrowing("float8e4m3-infinity", "Float8E4M3", Infinity, 0x7f, 0x7e);
+addNarrowing("float8e4m3-negative-infinity", "Float8E4M3", -Infinity, 0xff, 0xfe);
+narrowing("float8e4m3-smallest-normal", "Float8E4M3", 2 ** -6, 0x08);
+narrowing("float8e4m3-tie-below-smallest-normal", "Float8E4M3", 2 ** -6 - 2 ** -10, 0x08);
+narrowing("float8e4m3-largest-subnormal", "Float8E4M3", 7 * 2 ** -9, 0x07);
+narrowing("float8e4m3-smallest-subnormal", "Float8E4M3", 2 ** -9, 0x01);
+narrowing("float8e4m3-half-subnormal", "Float8E4M3", 2 ** -10, 0x00);
+narrowing("float8e4m3-negative-half-subnormal", "Float8E4M3", -(2 ** -10), 0x80);
+narrowing("float8e4m3-one-and-a-half-subnormals", "Float8E4M3", 1.5 * 2 ** -10, 0x01);
+narrowing("float8e4m3-above-half-subnormal", "Float8E4M3", 2 ** -10 + 2 ** -40, 0x01);
+narrowing("float8e4m3-smallest-double", "Float8E4M3", 5e-324, 0x00);
+narrowing("float8e4m3-zero", "Float8E4M3", 0, 0x00);
+narrowing("float8e4m3-negative-zero", "Float8E4M3", -0, 0x80);
+narrowing("float8e4m3-nan", "Float8E4M3", 0x7ff8000000000000n, 0x7f);
+narrowing("float8e4m3-nan-payload", "Float8E4M3", 0x7ff0000000000001n, 0x7f);
+addNarrowing("float8e4m3-negative-nan", "Float8E4M3", 0xfff8000000000000n, 0xff, 0xff, true);
+
+// Float8E5M2: bias 15, the upper byte of a binary16, largest finite 57344.
+narrowing("float8e5m2-one", "Float8E5M2", 1, 0x3c);
+narrowing("float8e5m2-tie-to-even", "Float8E5M2", 1.125, 0x3c);
+narrowing("float8e5m2-rounds-once", "Float8E5M2", 1.125 + 2 ** -20, 0x3d);
+narrowing("float8e5m2-largest-finite", "Float8E5M2", 57344, 0x7b);
+narrowing("float8e5m2-61439", "Float8E5M2", 61439, 0x7b);
+addNarrowing("float8e5m2-61440", "Float8E5M2", 61440, 0x7c, 0x7b);
+addNarrowing("float8e5m2-negative-61440", "Float8E5M2", -61440, 0xfc, 0xfb);
+narrowing("float8e5m2-negative-1000", "Float8E5M2", -1000, 0xe4);
+addNarrowing("float8e5m2-negative-1e6", "Float8E5M2", -1e6, 0xfc, 0xfb);
+addNarrowing("float8e5m2-infinity", "Float8E5M2", Infinity, 0x7c, 0x7b);
+addNarrowing("float8e5m2-negative-infinity", "Float8E5M2", -Infinity, 0xfc, 0xfb);
+narrowing("float8e5m2-smallest-normal", "Float8E5M2", 2 ** -14, 0x04);
+narrowing("float8e5m2-smallest-subnormal", "Float8E5M2", 2 ** -16, 0x01);
+narrowing("float8e5m2-half-subnormal", "Float8E5M2", 2 ** -17, 0x00);
+narrowing("float8e5m2-negative-half-subnormal", "Float8E5M2", -(2 ** -17), 0x80);
+narrowing("float8e5m2-one-and-a-half-subnormals", "Float8E5M2", 1.5 * 2 ** -16, 0x02);
+narrowing("float8e5m2-zero", "Float8E5M2", 0, 0x00);
+narrowing("float8e5m2-negative-zero", "Float8E5M2", -0, 0x80);
+narrowing("float8e5m2-nan", "Float8E5M2", 0x7ff8000000000000n, 0x7e);
+narrowing("float8e5m2-nan-payload", "Float8E5M2", 0x7ff0000000000001n, 0x7e);
+narrowing("float8e5m2-nan-quiet-payload", "Float8E5M2", 0x7ff4000000000000n, 0x7e);
+addNarrowing("float8e5m2-negative-nan", "Float8E5M2", 0xfff8000000000000n, 0xfe, 0xfe, true);
+
+// Every input of the jsonNested entries of the FP8 elements is here too.
+for (const entry of jsonNested.filter((entry) => entry.element in FLOAT8_FORMATS && !/-rank\d$|-empty$/.test(entry.name))) {
+  const values = JSON.parse(entry.json).flat(Infinity);
+  values.forEach((value, at) => {
+    const known = float8Narrowing.some(
+      (other) => other.element === entry.element && other.input === doubleBits(value).toString(16).padStart(16, "0"),
+    );
+    if (!known) throw new Error(`float8Narrowing: ${value} of jsonNested/${entry.name} has no entry.`);
+    if (entry.dataHex.slice(at * 2, at * 2 + 2) !== referenceFloat8(entry.element, value).toString(16).padStart(2, "0"))
+      throw new Error(`jsonNested/${entry.name}: element ${at} disagrees with the narrowing.`);
+  });
+}
+
+// Casting rule 2: a list of numbers where a tensor of an FP8 element is declared.
+function addCast(name, element, declared, list, dataHex) {
+  const declaration = libDescriptor(element, false, declared.length, declared);
+  for (const receive of [false, true]) {
+    const tensor = castToDeclared(declaration, list, () => "Argument `values` of `Load`", receive);
+    if (!(tensor instanceof Tensor) || TruIdentifier[tensor.element] !== element || hex(tensor.toBytes()) !== dataHex)
+      throw new Error(`float8Narrowing/${name}: the library casts to ${tensor}.`);
+    checked++;
+  }
+  const reference = hex(list.map((value) => referenceFloat8(element, value)));
+  if (reference !== dataHex) throw new Error(`float8Narrowing/${name}: the reference gives ${reference}.`);
+  float8Narrowing.push({
+    name,
+    kind: "cast",
+    element,
+    declared: hex(descriptor(element, false, declared.length, declared)),
+    list,
+    dataHex,
+  });
+}
+
+addCast("float8e4m3-casting-rule-2", "Float8E4M3", [null], [1, 465], "38" + "7f");
+
 // ---- regions ------------------------------------------------------------------
 //
 // docs/tensor-type.md, "Region updates". A region is `size` elements in every
@@ -1535,6 +1873,9 @@ function distinct(element, count, seed = 0) {
         return 0x3c00 + index + seed; // bit patterns: 1 and the values after it
       case "BFloat16":
         return 0x3f80 + index + seed; // bit patterns: 1 and the values after it
+      case "Float8E4M3":
+      case "Float8E5M2":
+        return (0x38 + index + seed) & 0xff; // bit patterns
       default:
         throw new Error(`Unknown element ${element}.`);
     }
@@ -1691,6 +2032,7 @@ addRegionReject("region-of-an-empty-tensor", "Float32", [0, 3], [0, 0], [1, 3]);
 addRegionReject("int64-one-past-the-edge", "Int64", [2, 2], [1, 1], [1, 2]);
 addRegionReject("float16-one-past-the-edge", "Float16", [2, 2], [1, 1], [2, 1]);
 addRegionReject("bfloat16-one-past-the-edge", "BFloat16", [2, 2], [1, 1], [1, 2]);
+addRegionReject("float8e5m2-one-past-the-edge", "Float8E5M2", [2, 2], [1, 1], [2, 1]);
 addRegionReject("bool-size-larger-than-the-dimension", "Bool", [3], [0], [4]);
 
 // ---- notifications ------------------------------------------------------------
@@ -1943,6 +2285,13 @@ addNotification(
   "BFloat16",
   [5],
   elements("BFloat16", SPECIALS.BFloat16, true),
+);
+addNotification(
+  "region-float8e4m3",
+  part(7, "302", "301", 1, [0, 1], { generation: OTHER_GENERATION, recordedAt: "2026-12-09T00:00:00.000Z" }),
+  "Float8E4M3",
+  [2, 2],
+  filled("Float8E4M3", [2, 2]),
 );
 addNotification(
   "whole-float64-special-values",
@@ -4095,7 +4444,10 @@ DOTNET.forEach(([produced, expected], at) => {
 //   { lease, head: { dtype, shape } }   a head, paired with the lease id `lease`
 //   { text } and { tensor }             as in the journal sections
 //   { record: { typeDefId, fields } }   a Record: its fields in declared order,
-//                                       its type in the entry's `records`
+//                                       its type in the entry's `records`; the
+//                                       TypeDef id is a decimal string, as every
+//                                       TypeDef id of the file
+//                                       (docs/tensor-quantized.md, "The record")
 //   { tuple: { types, elements } }      a Tuple: the TRU of each element (hex)
 //                                       and the elements
 //
@@ -4214,9 +4566,32 @@ Object.entries(RECORD_TYPES).forEach(([name, fields], at) => {
   const Class = libRecordClass(name, fields);
   const typeDef = LEASE_WAREHOUSE.getLocalTypeDefByType(Class);
   if (Number(typeDef.id) !== at + 1) throw new Error(`leases: the record ${name} is TypeDef ${typeDef.id}.`);
-  RECORDS[name] = { typeDefId: at + 1, Class, fields };
+  RECORDS[name] = { typeDefId: String(at + 1), id: at + 1, Class, fields };
 });
-const recordOf = (name) => Object.entries(RECORDS).find(([, record]) => record.typeDefId === name)?.[0];
+const recordOf = (typeDefId) => Object.entries(RECORDS).find(([, record]) => record.typeDefId === typeDefId)?.[0];
+
+// The well-known Esiur.QuantizedTensor (docs/tensor-quantized.md, "Heads and leases"): its
+// definition is built into every library, so an entry that holds one names no record type in
+// `records`, and its id is read from the built-in table, never from the fixture. Its other
+// fields take three value kinds of their own: {"null":true}, {"uint8":n} and {"uint32":n}, each
+// written as its declared TRU in the narrowest form that holds it.
+const LEASE_QUANTIZED_ID = 0xffffffffffffff01n;
+const LEASE_QUANTIZED = String(LEASE_QUANTIZED_ID);
+const LEASE_QUANTIZED_FIELDS = [
+  ["Axis", "UInt8?"],
+  ["BlockSize", "UInt32"],
+  ["Packing", "UInt8"],
+  ["Scale", declaredTensor("Float32", null)],
+  ["Values", "Dynamic"],
+  ["Width", "UInt32"],
+  ["ZeroPoint", "Dynamic"],
+];
+/** The fields of a record of the lease sections, with the type each is declared as. */
+const recordFieldsOf = (typeDefId) =>
+  typeDefId === LEASE_QUANTIZED ? LEASE_QUANTIZED_FIELDS : RECORDS[recordOf(typeDefId)].fields;
+/** The reference of a record's type: LocalType64 for the well-known one, LocalType8 for a counted one. */
+const recordReference = (typeDefId) =>
+  typeDefId === LEASE_QUANTIZED ? [0x46, ...littleEndian(LEASE_QUANTIZED_ID, 8)] : [LOCAL_TYPE8, Number(typeDefId)];
 const recordDefinition = (name) => ({
   typeDefId: RECORDS[name].typeDefId,
   name,
@@ -4226,6 +4601,18 @@ const recordDefinition = (name) => ({
 // Tagged values.
 const leaseV = (lease, element, shape) => ({ lease, head: { dtype: DTYPES[element], shape } });
 const recordV = (name, fields) => ({ record: { typeDefId: RECORDS[name].typeDefId, fields } });
+const quantizedV = (fields) => ({
+  record: {
+    typeDefId: LEASE_QUANTIZED,
+    fields: LEASE_QUANTIZED_FIELDS.map(([field]) => {
+      if (!(field in fields)) throw new Error(`A QuantizedTensor of the lease sections names its ${field}.`);
+      return fields[field];
+    }),
+  },
+});
+const nullV = { null: true };
+const uint8V = (value) => ({ uint8: value });
+const uint32V = (value) => ({ uint32: value });
 const tupleV = (types, elements) => ({ tuple: { types: types.map((type) => hex(referenceDeclared(type))), elements, declared: types } });
 /** A List<Int32> (TypedList<Int32>); the reference writes values 0 to 63, one zigzag byte each. */
 const int32ListV = (values) => ({ int32List: values });
@@ -4249,7 +4636,7 @@ function referenceTypedParts(value) {
     const full = referenceArgument(value);
     const metadata =
       "record" in value
-        ? [LOCAL_TYPE8, value.record.typeDefId]
+        ? recordReference(value.record.typeDefId)
         : [TUPLE_TRU[value.tuple.declared.length], ...value.tuple.declared.flatMap(referenceDeclared)];
     const lengthBytes = (full[0] >> 3) & 0x7;
     return { metadata, content: full.slice(1 + lengthBytes + metadata.length) };
@@ -4289,17 +4676,19 @@ function referenceMember(type, value) {
 
 function referenceArgument(value) {
   if ("lease" in value) return referenceHead(ELEMENT_OF_DTYPE[value.head.dtype], value.head.shape);
+  if ("null" in value) return [0x00];
+  if ("uint8" in value) return unsigned(BigInt(value.uint8));
+  if ("uint32" in value) return unsigned(BigInt(value.uint32));
   if ("int32List" in value) {
     const { metadata, content } = referenceTypedParts(value);
     return tdu(TYPED, concat(metadata, content));
   }
   if ("record" in value) {
-    const name = recordOf(value.record.typeDefId);
-    const fields = RECORDS[name].fields;
+    const fields = recordFieldsOf(value.record.typeDefId);
     return tdu(
       TYPED,
       concat(
-        [LOCAL_TYPE8, value.record.typeDefId],
+        recordReference(value.record.typeDefId),
         ...value.record.fields.map((field, at) => referenceMember(fields[at][1], field)),
       ),
     );
@@ -4320,6 +4709,15 @@ function referenceArgument(value) {
 
 function libArgument(value) {
   if ("lease" in value) return new LeaseRef(value.lease, libHead(value.head));
+  if ("null" in value) return null;
+  // A plain number: the record composer writes it as the field's declared TRU.
+  if ("uint8" in value) return value.uint8;
+  if ("uint32" in value) return value.uint32;
+  if ("record" in value && value.record.typeDefId === LEASE_QUANTIZED) {
+    const record = new lib.QuantizedTensor();
+    LEASE_QUANTIZED_FIELDS.forEach(([field], at) => (record[field] = libArgument(value.record.fields[at])));
+    return record;
+  }
   if ("record" in value) {
     const name = recordOf(value.record.typeDefId);
     const record = new RECORDS[name].Class();
@@ -4334,6 +4732,17 @@ function libArgument(value) {
 /** What the library read, as a tagged value. */
 function taggedArgument(value) {
   if (value instanceof LeaseRef) return leaseV(value.leaseId, TruIdentifier[value.head.element], [...value.head.shape]);
+  if (value instanceof lib.QuantizedTensor)
+    return quantizedV(
+      Object.fromEntries(
+        LEASE_QUANTIZED_FIELDS.map(([field, type]) => {
+          const read = value[field];
+          if (read === null) return [field, nullV];
+          if (typeof read === "number") return [field, type.startsWith("UInt8") ? uint8V(read) : uint32V(read)];
+          return [field, taggedArgument(read)];
+        }),
+      ),
+    );
   for (const [name, record] of Object.entries(RECORDS))
     if (value instanceof record.Class)
       return recordV(
@@ -4380,7 +4789,8 @@ const recordsUsed = (values) => {
   const names = new Set();
   const walk = (value) => {
     if ("record" in value) {
-      names.add(recordOf(value.record.typeDefId));
+      // A well-known record is built in: no entry names its definition.
+      if (value.record.typeDefId !== LEASE_QUANTIZED) names.add(recordOf(value.record.typeDefId));
       value.record.fields.forEach(walk);
     }
     if ("tuple" in value) value.tuple.elements.forEach(walk);
@@ -4493,6 +4903,27 @@ async function addLeasedCall(name, { request = "InvokeFunction", callbackId = 5,
   checked++;
 
   const values = args.map(({ value }) => value);
+  // A call that names no counted record is composed and read the same with no warehouse: a
+  // well-known record's lease positions come from the built-in definition.
+  if (recordsUsed(values).length === 0) {
+    const bare = composeCallRequest(
+      libCallTarget(request, target),
+      form === "list" ? args.map(({ value }) => libArgument(value)) : new Map(args.map(({ index, value }) => [index, libArgument(value)])),
+      { senderParity: opened ? 0 : 1 },
+    );
+    if (hex(EpPacket.composeRequest(EpPacketRequest[request], callbackId, bare.value)) !== packet || !same(bare.leases, leases))
+      throw new Error(`leasedCalls/${name}: composes otherwise with no warehouse.`);
+    const bareRead = await readCallRequest(Uint8Array.from(reference), 5, callTargetCount(EpPacketRequest[request]), {
+      senderParity: opened ? 0 : 1,
+    });
+    const bareArgs =
+      bareRead.form === "list"
+        ? bareRead.arguments.map((value, index) => ({ index, value: taggedArgument(value) }))
+        : [...bareRead.arguments].map(([index, value]) => ({ index, value: taggedArgument(value) }));
+    if (!same(bareArgs, readArgs) || !same(libLeases(bareRead.leases), heads))
+      throw new Error(`leasedCalls/${name}: reads otherwise with no warehouse.`);
+    checked++;
+  }
   leasedCalls.push({
     name,
     request,
@@ -4594,6 +5025,44 @@ for (const [name, values] of Object.entries(continuationCalls))
   for (const form of ["list", "map"])
     await addLeasedCall(`continuations-${name}${form === "map" ? "-map" : ""}`, { target: INVOKE_7_0, form, args: at0(...values) });
 
+// docs/tensor-quantized.md, "Bytes": a QuantizedTensor argument (position 5) whose `Values` is
+// a head (position 6), Tensor<Int8>[4096,4096] leased as 2, with a per-tensor scale inline. No
+// record is named: the definition is built in.
+const quantizedLeased = (fields) =>
+  quantizedV({
+    Axis: nullV,
+    BlockSize: uint32V(0),
+    Packing: uint8V(0),
+    Scale: tensorV("Float32", [], elements("Float32", [0.25])),
+    Width: uint32V(0),
+    ZeroPoint: nullV,
+    ...fields,
+  });
+// The 41 bytes of that record: the reference, the seven fields, the head of `Values`.
+const DOC_QUANTIZED_RECORD =
+  "8827" + "4601ffffffffffffff" + "00" + "0800" + "0800" + "8807490a00" + "0000803e" +
+  "880b490402" + "00100000" + "00100000" + "0800" + "00";
+const DOC_QUANTIZED_CALL = "6005000000" + "4a34" + "0807" + "0800" + "4a29" + DOC_QUANTIZED_RECORD + "8803480802";
+const quantizedCall = await addLeasedCall("quantized-values-leased", {
+  target: INVOKE_7_0,
+  args: at0(quantizedLeased({ Values: leaseV(2, "Int8", [4096, 4096]) })),
+});
+if (quantizedCall !== DOC_QUANTIZED_CALL)
+  throw new Error(`leasedCalls/quantized-values-leased: the document has ${DOC_QUANTIZED_CALL}, the rules give ${quantizedCall}.`);
+// `Scale` may be a head too, counted in byte order with `Values`: a blocked scale
+// Tensor<Float32>[4096,128] (block size 32 on axis 1) leased as 2, before `Values` as 4.
+await addLeasedCall("quantized-scale-and-values-leased", {
+  target: INVOKE_7_0,
+  args: at0(
+    quantizedLeased({
+      Axis: uint8V(1),
+      BlockSize: uint32V(32),
+      Scale: leaseV(2, "Float32", [4096, 128]),
+      Values: leaseV(4, "Int8", [4096, 4096]),
+    }),
+  ),
+});
+
 // ---- leasedReplies ------------------------------------------------------------
 //
 // Leased (0x3) replies: `value` is the result, `leases` the Leases item. The
@@ -4615,6 +5084,16 @@ async function addLeasedReply(name, { callbackId = 5, opened = false, value }) {
   if (!same(taggedArgument(read.value), comparable(value)) || !same(libLeases(read.leases), heads))
     throw new Error(`leasedReplies/${name}: does not read back.`);
   checked++;
+  // A reply that names no counted record is composed and read the same with no warehouse.
+  if (recordsUsed([value]).length === 0) {
+    const bare = composeLeasedReply(libArgument(value), { senderParity: opened ? 0 : 1 });
+    if (hex(EpPacket.composeReply(EpPacketReply.Leased, callbackId, bare.value)) !== packet || !same(bare.leases, leases))
+      throw new Error(`leasedReplies/${name}: composes otherwise with no warehouse.`);
+    const bareRead = await readLeasedReply(Uint8Array.from(reference), 5, { senderParity: opened ? 0 : 1 });
+    if (!same(taggedArgument(bareRead.value), comparable(value)) || !same(libLeases(bareRead.leases), heads))
+      throw new Error(`leasedReplies/${name}: reads otherwise with no warehouse.`);
+    checked++;
+  }
 
   leasedReplies.push({ name, callbackId, opened, value: stored(value), leases, heads, records: recordsUsed([value]), packet });
   return packet;
@@ -4648,6 +5127,22 @@ await addLeasedReply("tuple-three-equal-inline-tensors-and-a-head", {
 // The node returns the caller's own lease: the caller uses its tensor.
 await addLeasedReply("return-to-owner", { value: leaseV(2, "Float32", [2048, 1024]) });
 await addLeasedReply("from-the-opening-side", { opened: true, callbackId: 1, value: leaseV(2, "BFloat16", [3 * MIB]) });
+// docs/tensor-quantized.md, "Bytes": the record of quantized-values-leased as the value of a
+// Leased reply (position 7), its `Values` (position 8) leased as 1.
+const DOC_QUANTIZED_LEASED = "a305000000" + "4a2e" + DOC_QUANTIZED_RECORD + "8803480801";
+const quantizedReply = await addLeasedReply("quantized-values-leased", {
+  value: quantizedLeased({ Values: leaseV(1, "Int8", [4096, 4096]) }),
+});
+if (quantizedReply !== DOC_QUANTIZED_LEASED)
+  throw new Error(`leasedReplies/quantized-values-leased: the document has ${DOC_QUANTIZED_LEASED}, the rules give ${quantizedReply}.`);
+await addLeasedReply("quantized-scale-and-values-leased", {
+  value: quantizedLeased({
+    Axis: uint8V(1),
+    BlockSize: uint32V(32),
+    Scale: leaseV(1, "Float32", [4096, 128]),
+    Values: leaseV(3, "Int8", [4096, 4096]),
+  }),
+});
 
 // ---- leaseReads ---------------------------------------------------------------
 //
@@ -4739,6 +5234,8 @@ await addLeaseRead("uint8-far-rows", { leaseId: 0x80000001, callbackId: 70000 },
 await addLeaseRead("int16-rank0", { leaseId: 5 }, "Int16", [], [], []);
 await addLeaseRead("float16-3x4-interior", { leaseId: 7 }, "Float16", [3, 4], [1, 1], [2, 2]);
 await addLeaseRead("bfloat16-3x4-interior", { leaseId: 9 }, "BFloat16", [3, 4], [1, 1], [2, 2]);
+await addLeaseRead("float8e4m3-3x4-interior", { leaseId: 11 }, "Float8E4M3", [3, 4], [1, 1], [2, 2]);
+await addLeaseRead("float8e5m2-3x4-interior", { leaseId: 12 }, "Float8E5M2", [3, 4], [1, 1], [2, 2]);
 await addLeaseRead("float64-rank3", { leaseId: 4 }, "Float64", [3, 4, 5], [1, 1, 1], [1, 2, 3]);
 
 const DOC_ENDED_RELEASE = "2c4a06880348080100";
@@ -4956,11 +5453,11 @@ await addLeaseReject("head-in-a-map-in-an-argument", {
 });
 const innerLayer = tdu(
   TYPED,
-  concat([LOCAL_TYPE8, RECORDS.LeasedLayer.typeDefId], referenceHead("Float32", [2048, 1024]), tensorValue("Float32", [2, 3], sixFloats), tdu(TYPE_OF_TARGET, twoFloats), tdu(STRING, [0x78])),
+  concat([LOCAL_TYPE8, RECORDS.LeasedLayer.id], referenceHead("Float32", [2048, 1024]), tensorValue("Float32", [2, 3], sixFloats), tdu(TYPE_OF_TARGET, twoFloats), tdu(STRING, [0x78])),
 );
 await addLeaseReject("head-two-records-deep", {
   message: "InvokeFunction",
-  packet: call(listOf(tdu(TYPED, concat([LOCAL_TYPE8, RECORDS.LeasedOuter.typeDefId], innerLayer, tdu(STRING, [0x31])))), referenceLeases([2])),
+  packet: call(listOf(tdu(TYPED, concat([LOCAL_TYPE8, RECORDS.LeasedOuter.id], innerLayer, tdu(STRING, [0x31])))), referenceLeases([2])),
   reason: "A head as a field of a record that is a field of the argument.",
 });
 await addLeaseReject("head-as-type-of-target", {
@@ -4969,7 +5466,7 @@ await addLeaseReject("head-as-type-of-target", {
     listOf(
       tdu(
         TYPED,
-        concat([LOCAL_TYPE8, RECORDS.LeasedLayer.typeDefId], [TYPE_OF_TARGET], tensorValue("Float32", [2, 3], sixFloats), tdu(TYPE_OF_TARGET, twoFloats), tdu(STRING, [0x78])),
+        concat([LOCAL_TYPE8, RECORDS.LeasedLayer.id], [TYPE_OF_TARGET], tensorValue("Float32", [2, 3], sixFloats), tdu(TYPE_OF_TARGET, twoFloats), tdu(STRING, [0x78])),
       ),
     ),
     referenceLeases([2]),
@@ -5286,6 +5783,568 @@ addLeaseScript("read-of-a-lease", {
   expect: { kind: "reply", packet: leaseReads.find((entry) => entry.name === "float32-interior").reply },
 });
 
+// ---- quantized tensors (docs/tensor-quantized.md) --------------------------------
+//
+// The well-known record Esiur.QuantizedTensor, TypeDef 0xFFFFFFFFFFFFFF01, built into every
+// library and referenced as LocalType64. Every TypeDef id here is a decimal string.
+//
+// `wellKnown` pins the definition: its fields with the TRU each is declared as (hex), the two
+// byte strings of its fixed TypeDefInfo (`canonical`: Id 0 and no Signature; `answer`: what
+// TypeDefById answers) and the signature, a decimal string, which every library must hold.
+// It also pins the references to it, and RemoteType64 as a reject with its message.
+//
+// `quantized` holds records with their bytes and fields and the dequantized Float32 values,
+// `{ shape, data }` with the bit patterns little-endian in hex, or the message `dequantize`
+// refuses the record with. A tensor field is `{ dtype, shape, data }` as in the lease sections,
+// or null. Each library composes the fields to the bytes, reads the bytes back to the fields
+// and dequantizes.
+//
+// `quantizedAccepts` holds declarations (hex) and values (hex) that a member accepts.
+//
+// `quantizedRejects` holds, for each message of "Validation", a record that decodes and is
+// refused at the member boundary with that message (`kind: "record"`), with the outcome at each
+// boundary; a record inside a list, which no boundary checks (`kind: "nested"`, `message`
+// null); and references that fail to parse (`kind: "reference"`).
+
+const { QuantizedTensor, QUANTIZED_TENSOR_TYPEDEF_ID, wellKnownTypeDefById } = lib;
+const { createHash } = await import("node:crypto");
+
+const QUANTIZED_ID = 0xffffffffffffff01n;
+const QUANTIZED_NAME = "Esiur.QuantizedTensor";
+const LOCAL_TYPE64 = 0x46;
+const REMOTE_TYPE64 = 0x47;
+if (QUANTIZED_TENSOR_TYPEDEF_ID !== QUANTIZED_ID) throw new Error("The library's QuantizedTensor id is not 0xFFFFFFFFFFFFFF01.");
+
+/** The fields of Esiur.QuantizedTensor in order, with the TRU each is declared as. */
+const QUANTIZED_FIELDS = [
+  ["Axis", [0x83]], // UInt8?
+  ["BlockSize", [0x08]], // UInt32
+  ["Packing", [0x03]], // UInt8
+  ["Scale", [0x49, 0x0a, 0xff]], // Tensor<Float32>, any rank
+  ["Values", [0x01]], // Dynamic
+  ["Width", [0x08]], // UInt32
+  ["ZeroPoint", [0x01]], // Dynamic
+];
+const PACKINGS = ["none", "Int4", "UInt4", "Float4E2M1"];
+const QUANTIZED_ELEMENTS = ["Int8", "UInt8", "Int16", "UInt16", "Int32", "Float8E4M3", "Float8E5M2"];
+
+const referenceTypeDefRef = (identifier, id, nullable = false) => [(nullable ? 0x80 : 0) | identifier, ...littleEndian(id, 8)];
+/** SHA-256 of the bytes, first 8 bytes little-endian; 0 is reserved for "unknown" (docs/typedef-sync.md). */
+function referenceSignature(bytes) {
+  const digest = createHash("sha256").update(Uint8Array.from(bytes)).digest();
+  let value = 0n;
+  for (let i = 7; i >= 0; i--) value = (value << 8n) | BigInt(digest[i]);
+  return value === 0n ? 1n : value;
+}
+const referenceName64 = (name) => {
+  const digest = createHash("sha256").update(name, "utf8").digest();
+  return littleEndian(digest.readBigUInt64LE(0), 8);
+};
+
+// ---- wellKnown ----------------------------------------------------------------
+
+const wellKnown = [];
+{
+  const builtIn = wellKnownTypeDefById(QUANTIZED_ID);
+  if (!builtIn || builtIn.name !== QUANTIZED_NAME) throw new Error("wellKnown: the library has no Esiur.QuantizedTensor.");
+  const { canonical, answer, signature } = builtIn.info;
+
+  // The constant has to say what "The fixed TypeDefInfo" says, member by member.
+  const absent = ["namespace", "parent", "usage", "description", "example", "category", "since", "annotations"];
+  const memberAbsent = [
+    "description", "usage", "examples", "tags", "unit", "minimum", "maximum", "allowedValues", "pattern",
+    "format", "preconditions", "postconditions", "warnings", "relatedMembers", "deprecationMessage",
+    "annotations", "defaultValue",
+  ];
+  for (const [form, bytes, id, sig] of [["canonical", canonical, 0n, undefined], ["answer", answer, QUANTIZED_ID, signature]]) {
+    const info = Codec.parse(bytes);
+    const fail = (what) => {
+      throw new Error(`wellKnown: the ${form} TypeDefInfo ${what}.`);
+    };
+    if (info.version !== 1) fail(`has version ${info.version}`);
+    if (BigInt(info.id) !== id) fail(`has id ${info.id}`);
+    if (info.name !== QUANTIZED_NAME) fail(`is named ${info.name}`);
+    if (info.kind !== 1) fail("is not a Record");
+    if (sig === undefined ? info.signature !== undefined : BigInt(info.signature) !== sig) fail("has the wrong signature");
+    for (const member of absent) if (info[member] !== undefined) fail(`has ${member}`);
+    for (const list of ["functions", "events", "constants"])
+      if (!Array.isArray(info[list]) || info[list].length !== 0) fail(`has ${list}`);
+    if (info.properties.length !== QUANTIZED_FIELDS.length) fail("has another number of properties");
+    info.properties.forEach((property, index) => {
+      const [name, type] = QUANTIZED_FIELDS[index];
+      if (property.index !== index || property.name !== name) fail(`has ${property.name} at ${index}`);
+      if (hex(property.valueType.compose()) !== hex(type)) fail(`declares ${name} as ${property.valueType}`);
+      if (property.flags !== 0 || property.orderingControl !== 0 || property.historyControl !== 0)
+        fail(`has flags or controls on ${name}`);
+      for (const member of memberAbsent) if (property[member] !== undefined) fail(`has ${member} on ${name}`);
+    });
+    checked++;
+  }
+  if (hex(canonical) === hex(answer)) throw new Error("wellKnown: the canonical form is the answer.");
+  if (referenceSignature(canonical) !== signature) throw new Error("wellKnown: the signature is not that of the canonical form.");
+  checked++;
+
+  wellKnown.push({
+    name: "quantized-tensor",
+    kind: "definition",
+    typeDefId: String(QUANTIZED_ID),
+    typeName: QUANTIZED_NAME,
+    fields: QUANTIZED_FIELDS.map(([name, type]) => ({ name, type: hex(type) })),
+    canonical: hex(canonical),
+    answer: hex(answer),
+    signature: String(signature),
+  });
+
+  // The references: LocalType64 and the id; in a signature, the hash of the name.
+  const declared = t.quantizedTensor;
+  const references = [
+    ["quantized-tensor-reference", false, agree("wellKnown/quantized-tensor-reference", referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID), declared.compose(null))],
+    [
+      "quantized-tensor-nullable-reference",
+      true,
+      agree("wellKnown/quantized-tensor-nullable-reference", referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID, true), t.nullable(declared).compose(null)),
+    ],
+  ];
+  // A connection does not make it RemoteType: the id means the same to every receiver.
+  agree("wellKnown/quantized-tensor-reference on a connection", referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID), declared.compose({}));
+  for (const [name, nullable, bytes] of references) {
+    const parsed = Tru.parseSync(Uint8Array.from(bytesOf(bytes)), 0);
+    if (parsed.value.typeDef !== wellKnownTypeDefById(QUANTIZED_ID) || parsed.value.nullable !== nullable)
+      throw new Error(`wellKnown/${name}: the library does not read the built-in definition.`);
+    wellKnown.push({ name, kind: "reference", hex: bytes, typeDefId: String(QUANTIZED_ID), nullable });
+  }
+  wellKnown.push({
+    name: "quantized-tensor-signature-reference",
+    kind: "signatureReference",
+    hex: hex([LOCAL_TYPE64, ...referenceName64(QUANTIZED_NAME)]),
+  });
+
+  const remote = referenceTypeDefRef(REMOTE_TYPE64, QUANTIZED_ID);
+  const message = `TypeDef ${QUANTIZED_ID} is well-known and is referenced as LocalType64.`;
+  let refused = null;
+  try {
+    Tru.parseSync(Uint8Array.from(remote), 0);
+  } catch (error) {
+    refused = error.message;
+  }
+  if (refused !== message) throw new Error(`wellKnown/remote: the library says ${refused}.`);
+  checked++;
+  wellKnown.push({ name: "quantized-tensor-remote-reference", kind: "reject", hex: hex(remote), message });
+}
+
+// ---- quantized ----------------------------------------------------------------
+
+const qTensor = (element, shape, values) => ({ dtype: DTYPES[element], shape, data: hex(elements(element, values)) });
+const qBits = (element, shape, bits) => ({ dtype: DTYPES[element], shape, data: hex(bits) });
+const qRecord = (fields) => ({ Axis: null, BlockSize: 0, Packing: 0, Scale: null, Values: null, Width: 0, ZeroPoint: null, ...fields });
+
+/** Reference encoding of a record: Typed, LocalType64 and the id, then the fields in order. */
+function referenceQuantized(record) {
+  const field = (tensor) => (tensor === null ? [0x00] : tensorValue(ELEMENT_OF_DTYPE[tensor.dtype], tensor.shape, bytesOf(tensor.data)));
+  return tdu(
+    TYPED,
+    concat(
+      referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID),
+      record.Axis === null ? [0x00] : unsigned(BigInt(record.Axis)),
+      unsigned(BigInt(record.BlockSize)),
+      unsigned(BigInt(record.Packing)),
+      field(record.Scale),
+      field(record.Values),
+      unsigned(BigInt(record.Width)),
+      field(record.ZeroPoint),
+    ),
+  );
+}
+
+function libQuantized(record) {
+  const field = (tensor) => (tensor === null ? null : tensorOfV(tensor));
+  return new QuantizedTensor({
+    Axis: record.Axis,
+    BlockSize: record.BlockSize,
+    Packing: record.Packing,
+    Scale: field(record.Scale),
+    Values: field(record.Values),
+    Width: record.Width,
+    ZeroPoint: field(record.ZeroPoint),
+  });
+}
+
+/** The record as the library read it, in the form of the fixture. */
+function taggedQuantized(value) {
+  if (!(value instanceof QuantizedTensor)) throw new Error("A quantized vector reads as something else.");
+  const field = (tensor) => (tensor === null ? null : { dtype: DTYPES[TruIdentifier[tensor.element]], shape: [...tensor.shape], data: hex(tensor.toBytes()) });
+  return {
+    Axis: value.Axis,
+    BlockSize: value.BlockSize,
+    Packing: value.Packing,
+    Scale: field(value.Scale),
+    Values: field(value.Values),
+    Width: value.Width,
+    ZeroPoint: field(value.ZeroPoint),
+  };
+}
+
+/** The elements of a tensor field as numbers, by the reference widening. */
+function referenceNumbers(tensor) {
+  const element = ELEMENT_OF_DTYPE[tensor.dtype];
+  const bytes = Uint8Array.from(bytesOf(tensor.data));
+  const view = new DataView(bytes.buffer);
+  const width = ELEMENTS[element][1];
+  return Array.from({ length: bytes.length / width }, (_, i) => {
+    switch (element) {
+      case "Int8": return view.getInt8(i);
+      case "UInt8": return view.getUint8(i);
+      case "Int16": return view.getInt16(i * 2, true);
+      case "UInt16": return view.getUint16(i * 2, true);
+      case "Int32": return view.getInt32(i * 4, true);
+      case "Float32": return view.getFloat32(i * 4, true);
+      case "Float8E4M3":
+      case "Float8E5M2": return referenceFloat8Value(element, bytes[i]);
+      default: throw new Error(`No quantized ${element} here.`);
+    }
+  });
+}
+
+/** OCP MX FP4 E2M1 by its fields: bias 1, one fraction bit, no NaN or infinity. */
+const referenceFloat4 = (code) => {
+  const sign = code & 8 ? -1 : 1;
+  const exponent = (code >> 1) & 3;
+  const fraction = code & 1;
+  return exponent === 0 ? sign * fraction / 2 : sign * (2 + fraction) * 2 ** (exponent - 2);
+};
+
+/**
+ * Reference dequantization, element by element, in the evaluation order of "Dequantization":
+ * value and zero point as binary64, subtracted, multiplied by the scale as binary64, and the
+ * product rounded once to binary32 by the reference conversion.
+ */
+function referenceDequantize(record) {
+  const values = record.Values;
+  const logical = record.Packing === 0 ? [...values.shape] : [...values.shape.slice(0, -1), record.Width];
+  const count = product(logical);
+  let valueAt;
+  if (record.Packing === 0) {
+    const numbers = referenceNumbers(values);
+    valueAt = (index) => numbers[index];
+  } else {
+    const bytes = bytesOf(values.data);
+    const rowBytes = Math.ceil(record.Width / 2);
+    const decode = [null, (c) => (c < 8 ? c : c - 16), (c) => c, referenceFloat4][record.Packing];
+    valueAt = (index) => {
+      const coordinates = coordinatesOf(index, logical);
+      const last = coordinates[coordinates.length - 1];
+      const row = Math.floor(index / record.Width);
+      const byte = bytes[row * rowBytes + Math.floor(last / 2)];
+      return decode(last % 2 === 0 ? byte & 0x0f : byte >> 4);
+    };
+  }
+  const scales = referenceNumbers(record.Scale);
+  const zeros = record.ZeroPoint === null ? null : referenceNumbers(record.ZeroPoint);
+  const scaleShape = record.Scale.shape;
+  const out = [];
+  for (let index = 0; index < count; index++) {
+    const coordinates = coordinatesOf(index, logical);
+    let at;
+    if (scaleShape.length === 0) at = [];
+    else if (record.BlockSize === 0) at = [coordinates[record.Axis]];
+    else at = coordinates.map((c, d) => (d === record.Axis ? Math.floor(c / record.BlockSize) : c));
+    const j = at.reduce((flat, c, d) => flat * scaleShape[d] + c, 0);
+    const real = (valueAt(index) - (zeros ? zeros[j] : 0)) * scales[j];
+    out.push(...littleEndian(referenceFloatBits(real, 8, 23), 4));
+  }
+  return { shape: logical, data: hex(out) };
+}
+
+/** The coordinates of a flat row-major index. */
+function coordinatesOf(index, shape) {
+  const out = new Array(shape.length);
+  for (let d = shape.length - 1; d >= 0; d--) {
+    out[d] = index % shape[d];
+    index = Math.floor(index / shape[d]);
+  }
+  return out;
+}
+
+/** The thrown message of a synchronous call, or null. */
+function thrownNow(run) {
+  try {
+    run();
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  return null;
+}
+
+const quantized = [];
+function addQuantized(name, fields, expectedHex = null, refusal = null) {
+  const record = qRecord(fields);
+  const reference = referenceQuantized(record);
+  if (expectedHex !== null && hex(reference) !== expectedHex.replace(/ /g, "").toLowerCase())
+    throw new Error(`quantized/${name}: the reference is not the document's bytes.\n  ${hex(reference)}`);
+  const encoded = agree(`quantized/${name}`, reference, Codec.compose(libQuantized(record)));
+  const read = Codec.parse(Uint8Array.from(reference));
+  if (!same(taggedQuantized(read), record)) throw new Error(`quantized/${name}: the library reads other fields.`);
+  if (thrownNow(() => read.validate()) !== null) throw new Error(`quantized/${name}: the library refuses it: ${thrownNow(() => read.validate())}`);
+  checked++;
+
+  const entry = { name, hex: encoded, fields: record };
+  if (refusal !== null) {
+    const message = thrownNow(() => read.dequantize());
+    if (message !== refusal) throw new Error(`quantized/${name}: dequantize says ${message}.`);
+    entry.dequantized = null;
+    entry.refusal = refusal;
+  } else {
+    const expected = referenceDequantize(record);
+    const produced = read.dequantize();
+    const actual = { shape: [...produced.shape], data: hex(produced.toBytes()) };
+    if (!same(actual, expected))
+      throw new Error(`quantized/${name}: the library dequantizes to ${JSON.stringify(actual)}, not ${JSON.stringify(expected)}.`);
+    // The reference rounding agrees with the host's binary32 rounding.
+    const host = Float32Array.from(new Float32Array(Uint8Array.from(bytesOf(expected.data)).buffer));
+    if (hex(new Uint8Array(host.buffer)) !== expected.data) throw new Error(`quantized/${name}: not binary32.`);
+    entry.dequantized = expected;
+    entry.refusal = null;
+  }
+  checked++;
+  quantized.push(entry);
+}
+
+const scalar = (value) => qTensor("Float32", [], [value]);
+
+// The three examples under "Bytes".
+addQuantized(
+  "per-channel-int8",
+  { Axis: 0, Scale: qTensor("Float32", [2], [0.5, 0.25]), Values: qTensor("Int8", [2, 3], [1, -2, 3, -4, 5, -6]) },
+  "88 36 46 01 FF FF FF FF FF FF FF 08 00 08 00 08 00 88 0F 49 0A 01 02 00 00 00 00 00 00 3F 00 00 80 3E" +
+    "88 11 49 04 02 02 00 00 00 03 00 00 00 01 FE 03 FC 05 FA 08 00 00",
+);
+addQuantized(
+  "packed-int4",
+  { Packing: 1, Width: 3, Scale: scalar(0.125), Values: qBits("UInt8", [2, 2], [0xe1, 0x03, 0x78, 0x00]) },
+  "88 2B 46 01 FF FF FF FF FF FF FF 00 08 00 08 01 88 07 49 0A 00 00 00 00 3E" +
+    "88 0F 49 03 02 02 00 00 00 02 00 00 00 E1 03 78 00 08 03 00",
+);
+addQuantized(
+  "per-tensor-float8e4m3",
+  { Scale: scalar(0.25), Values: qBits("Float8E4M3", [2, 2], [0x38, 0xc0, 0x30, 0x7e]) },
+  "88 2B 46 01 FF FF FF FF FF FF FF 00 08 00 08 00 88 07 49 0A 00 00 00 80 3E" +
+    "88 0F 49 1A 02 02 00 00 00 02 00 00 00 38 C0 30 7E 08 00 00",
+);
+// Per tensor UInt8 with a zero point of 128.
+addQuantized("per-tensor-uint8-zero-point", {
+  Scale: scalar(0.5),
+  Values: qTensor("UInt8", [5], [0, 1, 127, 128, 255]),
+  ZeroPoint: qTensor("UInt8", [], [128]),
+});
+// Per axis on the last axis, with a zero point per channel.
+addQuantized("per-axis-last-axis", {
+  Axis: 1,
+  Scale: qTensor("Float32", [3], [1, 0.5, 0.1]),
+  Values: qTensor("Int8", [2, 3], [10, -20, 30, -40, 50, -60]),
+  ZeroPoint: qTensor("Int8", [3], [0, 2, -3]),
+});
+// Blocked: [4, 6] on axis 1, block size 4, a scale of [4, 2].
+addQuantized("blocked-axis-1", {
+  Axis: 1,
+  BlockSize: 4,
+  Scale: qTensor("Float32", [4, 2], [0.5, 2, 0.25, 4, 1, 0.125, 3, 0.1]),
+  Values: qTensor("Int8", [4, 6], Array.from({ length: 24 }, (_, i) => i * 5 - 60)),
+  ZeroPoint: qTensor("Int8", [4, 2], [0, 1, -1, 2, -2, 3, -3, 4]),
+});
+// Per channel Float8E5M2 on axis 1 of a rank-3 tensor.
+addQuantized("per-channel-float8e5m2-rank-3", {
+  Axis: 1,
+  Scale: qTensor("Float32", [3], [2, 0.5, 0.3]),
+  Values: qBits("Float8E5M2", [2, 3, 2], [0x3c, 0xc0, 0x7b, 0x01, 0x04, 0x80, 0x38, 0x45, 0xbc, 0x3e, 0x00, 0x7c]),
+});
+// Int16 per tensor, a zero point and a scale that is not a power of two.
+addQuantized("per-tensor-int16", {
+  Scale: scalar(0.001),
+  Values: qTensor("Int16", [4], [-32768, -1, 1000, 32767]),
+  ZeroPoint: qTensor("Int16", [], [100]),
+});
+// Int32 with |v - z| above 2^24 and a scale that is not a power of two: 16777217 × 3 is
+// 50331651, which is 50331652 in Float32 by this rule and 50331648 computed in Float32.
+addQuantized("per-tensor-int32-beyond-2-24", {
+  Scale: scalar(3),
+  Values: qTensor("Int32", [3], [16777224, -16777210, 2000000007]),
+  ZeroPoint: qTensor("Int32", [], [7]),
+});
+// UInt4 and Float4E2M1 packing with an even width.
+addQuantized("packed-uint4-even-width", {
+  Packing: 2,
+  Width: 4,
+  Scale: scalar(0.5),
+  Values: qBits("UInt8", [2, 2], [0x10, 0x32, 0xf8, 0x7e]),
+  ZeroPoint: qTensor("UInt8", [], [8]),
+});
+addQuantized("packed-float4e2m1-even-width", {
+  Packing: 3,
+  Width: 8,
+  Axis: 0,
+  Scale: qTensor("Float32", [2], [1, 0.25]),
+  Values: qBits("UInt8", [2, 4], [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]),
+});
+// A rank-0 Values.
+addQuantized("rank-0-values", { Scale: scalar(0.5), Values: qTensor("Int8", [], [-7]) });
+// An empty Values with a rank-1 scale of size 0.
+addQuantized("empty-values-empty-scale", { Axis: 0, Scale: qTensor("Float32", [0], []), Values: qTensor("Int8", [0], []) });
+// An empty packed Int4 Values with Width 0 and a rank-0 scale.
+addQuantized("empty-packed-int4", { Packing: 1, Width: 0, Scale: scalar(1), Values: qBits("UInt8", [2, 0], []) });
+// An unknown packing code: it passes the reduced check and round-trips; dequantize refuses it.
+addQuantized(
+  "unknown-packing-9",
+  { Packing: 9, Width: 5, Scale: scalar(1), Values: qBits("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
+  null,
+  "Packing 9 is not known here.",
+);
+// UInt16, the one element of rule 1 the document's list leaves out.
+addQuantized("per-axis-uint16", {
+  Axis: 0,
+  Scale: qTensor("Float32", [2], [0.25, 0.75]),
+  Values: qTensor("UInt16", [2, 2], [0, 65535, 32768, 1]),
+  ZeroPoint: qTensor("UInt16", [2], [32768, 0]),
+});
+for (const element of QUANTIZED_ELEMENTS)
+  if (!quantized.some((entry) => entry.fields.Packing === 0 && entry.fields.Values.dtype === DTYPES[element]))
+    throw new Error(`quantized: no vector has Values of ${element}.`);
+PACKINGS.forEach((packing, code) => {
+  if (!quantized.some((entry) => entry.fields.Packing === code)) throw new Error(`quantized: no vector packs ${packing}.`);
+});
+if (!quantized.some((entry) => entry.fields.Values.dtype === DTYPES.Int32 && entry.dequantized.data.startsWith(hex(littleEndian(referenceFloatBits(50331652, 8, 23), 4)))))
+  throw new Error("quantized: no vector shows 16777217 × 3 as 50331652.");
+
+// ---- quantizedAccepts -----------------------------------------------------------
+
+const quantizedAccepts = [];
+function addQuantizedAccept(name, declaredBytes, valueBytes) {
+  const declared = Tru.parseSync(Uint8Array.from(declaredBytes), 0).value;
+  const value = Codec.parse(Uint8Array.from(valueBytes));
+  if (declared.typeDef !== wellKnownTypeDefById(QUANTIZED_ID)) throw new Error(`quantizedAccepts/${name}: not the built-in.`);
+  if (value === null ? !declared.nullable : !(value instanceof QuantizedTensor))
+    throw new Error(`quantizedAccepts/${name}: the value does not fit the declaration.`);
+  if (castToDeclared(declared, value, () => name) !== value) throw new Error(`quantizedAccepts/${name}: the library refuses it.`);
+  checked++;
+  quantizedAccepts.push({ name, declared: hex(declaredBytes), value: hex(valueBytes) });
+}
+const firstRecord = bytesOf(quantized[0].hex);
+addQuantizedAccept("record-for-record", referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID), firstRecord);
+addQuantizedAccept("record-for-nullable-record", referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID, true), firstRecord);
+addQuantizedAccept("null-for-nullable-record", referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID, true), [0x00]);
+
+// ---- quantizedRejects -----------------------------------------------------------
+
+// The outcome at each member boundary of a record that fails validation (docs/tensor-quantized.md,
+// "Validation"): Execution RuntimeException with the rule's message where a request or a reply
+// carries it, the attach failing in an attach or reattach reply, and a notification dropped
+// without a reattach. A sender refuses the record before anything is stored or sent.
+const QUANTIZED_OUTCOMES = {
+  send: "refused",
+  argument: { errorType: "Exception", code: CODES.exception.RuntimeException },
+  writtenProperty: { errorType: "Exception", code: CODES.exception.RuntimeException },
+  returnValue: { errorType: "Exception", code: CODES.exception.RuntimeException },
+  reply: { errorType: "Exception", code: CODES.exception.RuntimeException, local: true },
+  attachReply: "attachFails",
+  notification: "dropped",
+};
+
+const quantizedRejects = [];
+function addQuantizedReject(name, fields, message) {
+  const record = qRecord(fields);
+  const reference = referenceQuantized(record);
+  const encoded = agree(`quantizedRejects/${name}`, reference, Codec.compose(libQuantized(record)));
+  // The parser never validates: the record decodes, and is refused only at a member.
+  const read = Codec.parse(Uint8Array.from(reference));
+  if (!same(taggedQuantized(read), record)) throw new Error(`quantizedRejects/${name}: the library reads other fields.`);
+  const said = thrownNow(() => read.validate());
+  if (said !== `QuantizedTensor ${message}`) throw new Error(`quantizedRejects/${name}: the library says ${said}.`);
+  if (thrownNow(() => read.dequantize()) !== said) throw new Error(`quantizedRejects/${name}: dequantize does not validate first.`);
+  checked++;
+  quantizedRejects.push({ name, kind: "record", hex: encoded, fields: record, message: `QuantizedTensor ${message}`, outcomes: QUANTIZED_OUTCOMES });
+}
+
+const int8x3 = qTensor("Int8", [3], [1, 2, 3]);
+const rows = (shape) => qTensor("Int8", shape, Array.from({ length: product(shape) }, (_, i) => i - 4));
+// Rule 1.
+addQuantizedReject("values-float32", { Scale: scalar(1), Values: qTensor("Float32", [2], [1, 2]) },
+  "`Values` must be a tensor of a quantized element type, not Float32.");
+addQuantizedReject("values-null", { Scale: scalar(1) }, "`Values` must be a tensor of a quantized element type, not Null.");
+// Rule 2.
+addQuantizedReject("packing-int4-values-int8", { Packing: 1, Width: 6, Scale: scalar(1), Values: int8x3 },
+  "`Values` with packing Int4 must be a tensor of UInt8 of rank 1 or more, not Tensor<Int8>[3].");
+addQuantizedReject("packing-int4-rank-0", { Packing: 1, Width: 1, Scale: scalar(1), Values: qTensor("UInt8", [], [1]) },
+  "`Values` with packing Int4 must be a tensor of UInt8 of rank 1 or more, not Tensor<UInt8>[].");
+addQuantizedReject("packing-int4-width-7-last-3", { Packing: 1, Width: 7, Scale: scalar(1), Values: qTensor("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
+  "`Values` with packing Int4 and width 7 must have 4 in its last dimension, not 3.");
+addQuantizedReject("width-without-packing", { Width: 3, Scale: scalar(1), Values: int8x3 },
+  "`Width` must be 0 without a packing, not 3.");
+// Rule 3.
+addQuantizedReject("scale-null", { Values: int8x3 }, "`Scale` must not be null.");
+addQuantizedReject("axis-outside", { Axis: 3, Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]) },
+  "`Axis` 3 is outside values of rank 2.");
+// Rule 4.
+addQuantizedReject("scale-rank-0-with-axis", { Axis: 0, Scale: scalar(1), Values: int8x3 },
+  "`Scale` of rank 0 must have a null `Axis` and block size 0.");
+addQuantizedReject("scale-rank-0-with-block-size", { BlockSize: 2, Scale: scalar(1), Values: int8x3 },
+  "`Scale` of rank 0 must have a null `Axis` and block size 0.");
+addQuantizedReject("scale-rank-1-without-axis", { Scale: qTensor("Float32", [3], [1, 2, 3]), Values: int8x3 },
+  "`Scale` of rank 1 needs an `Axis`.");
+addQuantizedReject("scale-rank-2-without-axis", { Scale: qTensor("Float32", [2, 1], [1, 2]), Values: rows([2, 3]) },
+  "`Scale` of rank 2 needs an `Axis`.");
+addQuantizedReject("per-axis-scale-size", { Axis: 0, Scale: qTensor("Float32", [3], [1, 2, 3]), Values: rows([4, 2]) },
+  "`Scale` is Tensor<Float32>[3] and the values have 4 along axis 0.");
+addQuantizedReject("blocked-scale-shape", { Axis: 1, BlockSize: 4, Scale: qTensor("Float32", [4, 1], [1, 2, 3, 4]), Values: rows([4, 6]) },
+  "`Scale` is Tensor<Float32>[4,1]; block size 4 on axis 1 of [4,6] needs [4,2].");
+// Rule 5.
+addQuantizedReject("zero-point-element", { Axis: 0, Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]), ZeroPoint: qTensor("UInt8", [2], [1, 2]) },
+  "`ZeroPoint` must be null or a tensor of Int8 with shape [2].");
+addQuantizedReject("zero-point-shape", { Axis: 0, Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]), ZeroPoint: qTensor("Int8", [], [1]) },
+  "`ZeroPoint` must be null or a tensor of Int8 with shape [2].");
+addQuantizedReject("zero-point-int4-is-int8", { Packing: 1, Width: 2, Scale: scalar(1), Values: qTensor("UInt8", [3, 1], [1, 2, 3]), ZeroPoint: qTensor("UInt8", [], [1]) },
+  "`ZeroPoint` must be null or a tensor of Int8 with shape [].");
+addQuantizedReject("zero-point-float4e2m1", { Packing: 3, Width: 2, Scale: scalar(1), Values: qTensor("UInt8", [3, 1], [1, 2, 3]), ZeroPoint: qTensor("UInt8", [], [1]) },
+  "`ZeroPoint` must be null with packing Float4E2M1.");
+// An unknown packing code: the reduced rules.
+addQuantizedReject("packing-9-values-int8", { Packing: 9, Width: 3, Scale: scalar(1), Values: int8x3 },
+  "`Values` with packing 9 must be a tensor of UInt8 of rank 1 or more, not Tensor<Int8>[3].");
+addQuantizedReject("packing-9-width-0", { Packing: 9, Width: 0, Scale: scalar(1), Values: qTensor("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
+  "`Width` 0 with packing 9 needs 0 in the last dimension of `Values`, not 3.");
+addQuantizedReject("packing-9-axis-outside", { Packing: 9, Width: 5, Axis: 2, Scale: qTensor("Float32", [2], [1, 2]), Values: qTensor("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
+  "`Axis` 2 is outside values of rank 2.");
+
+// The same record inside a list: no boundary checks a nested record, so the list is accepted.
+{
+  const record = qRecord({ Scale: scalar(1), Values: qTensor("Float32", [2], [1, 2]) });
+  const reference = tdu(LIST, referenceQuantized(record));
+  const encoded = agree("quantizedRejects/nested-in-list", reference, Codec.compose([libQuantized(record)]));
+  const read = Codec.parse(Uint8Array.from(reference));
+  if (!Array.isArray(read) || read.length !== 1 || !same(taggedQuantized(read[0]), record))
+    throw new Error("quantizedRejects/nested-in-list: the library reads something else.");
+  if (thrownNow(() => read[0].validate()) === null) throw new Error("quantizedRejects/nested-in-list: the record is valid.");
+  checked++;
+  quantizedRejects.push({
+    name: "nested-in-list",
+    kind: "nested",
+    hex: encoded,
+    fields: record,
+    message: null,
+    reason: "The record of values-float32 as the item of a List: a record nested in another value is checked on neither side.",
+  });
+}
+
+// References that fail to parse.
+for (const [name, bytes, message] of [
+  ["reserved-unknown-reference", referenceTypeDefRef(LOCAL_TYPE64, 0xffffffffffffff02n), "TypeDef 18446744073709551362 is reserved and not known here."],
+  ["reserved-unknown-nullable-reference", referenceTypeDefRef(LOCAL_TYPE64, 0xffffffffffffff02n, true), "TypeDef 18446744073709551362 is reserved and not known here."],
+]) {
+  const said = thrownNow(() => Tru.parseSync(Uint8Array.from(bytes), 0));
+  if (said !== message) throw new Error(`quantizedRejects/${name}: the library says ${said}.`);
+  // As the type of a value, the parse fails the same way.
+  if (thrownNow(() => Codec.parse(Uint8Array.from(tdu(TYPED, bytes)))) === null) throw new Error(`quantizedRejects/${name}: a value parses.`);
+  checked++;
+  quantizedRejects.push({ name, kind: "reference", hex: hex(bytes), message });
+}
+
 const sections = {
   descriptors,
   tensors,
@@ -5297,6 +6356,7 @@ const sections = {
   jsonNested,
   jsonRejects,
   jsonReads,
+  float8Narrowing,
   regions,
   regionRejects,
   notifications,
@@ -5316,6 +6376,10 @@ const sections = {
   leaseChoices,
   leaseRejects,
   leaseScripts,
+  wellKnown,
+  quantized,
+  quantizedAccepts,
+  quantizedRejects,
 };
 for (const [section, entries] of Object.entries(sections))
   if (new Set(entries.map((entry) => entry.name)).size !== entries.length)

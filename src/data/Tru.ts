@@ -7,6 +7,11 @@ import type { ComposableTru } from "./Tdu.js";
 import type { ITypeDef } from "./types/ITypeDef.js";
 import { ensureTypeMetadataDepth } from "./ParserGuard.js";
 import { LocalTypeDef } from "../resource/typedef.js";
+import {
+  isWellKnownTypeDefId,
+  resolveWellKnownTypeDef,
+  wellKnownRemoteReferenceError,
+} from "./wellKnown.js";
 
 export interface RemoteTypeDefResolver {
   (
@@ -72,9 +77,12 @@ export abstract class Tru implements ComposableTru {
       if (subsCount === 0) {
         // TypeDef reference (record/enum/resource): id follows, width by identifier.
         const ref = readTypeDefId(data, offset, identifier);
-        if (ref.remote)
+        // A well-known definition is built in: resolved before the warehouse, never fetched.
+        if (!isWellKnownTypeDefId(ref.id) && ref.remote)
           throw new Error("Remote type definitions require a connection (Phase 5).");
-        const typeDef = typeDefResolver(warehouse, ref.id);
+        const typeDef = isWellKnownTypeDefId(ref.id)
+          ? wellKnownTypeDef(ref)
+          : typeDefResolver(warehouse, ref.id);
         return { value: new TruTypeDef(nullable, typeDef), size: 1 + ref.size };
       }
 
@@ -90,7 +98,7 @@ export abstract class Tru implements ComposableTru {
       return { value: new TruComposite(identifier, nullable, subTypes), size: offset - start };
     }
 
-    rejectFloat16OutsideTensor(identifier);
+    rejectTensorOnlyOutsideTensor(identifier);
     return { value: new TruPrimitive(identifier, nullable), size: 1 };
   }
 
@@ -113,9 +121,12 @@ export abstract class Tru implements ComposableTru {
       const subsCount = (header >> 3) & 0x7;
       if (subsCount === 0) {
         const ref = readTypeDefId(data, offset, identifier);
-        const typeDef = ref.remote
-          ? await resolveRemoteTypeDef(remoteResolver, ref.id, requestSequence)
-          : typeDefResolver(warehouse, ref.id);
+        // A well-known definition is built in: resolved before the warehouse and before any fetch.
+        const typeDef = isWellKnownTypeDefId(ref.id)
+          ? wellKnownTypeDef(ref)
+          : ref.remote
+            ? await resolveRemoteTypeDef(remoteResolver, ref.id, requestSequence)
+            : typeDefResolver(warehouse, ref.id);
         return { value: new TruTypeDef(nullable, typeDef), size: 1 + ref.size };
       }
 
@@ -138,7 +149,7 @@ export abstract class Tru implements ComposableTru {
       return { value: new TruComposite(identifier, nullable, subTypes), size: offset - start };
     }
 
-    rejectFloat16OutsideTensor(identifier);
+    rejectTensorOnlyOutsideTensor(identifier);
     return { value: new TruPrimitive(identifier, nullable), size: 1 };
   }
 }
@@ -151,8 +162,8 @@ export class TruPrimitive extends Tru {
 
   override compose(): Uint8Array {
     // A tensor writes its element byte itself, so this is only reached for a
-    // Float16 or BFloat16 used as a type of its own, which no parser accepts.
-    rejectFloat16OutsideTensor(this.identifier);
+    // tensor-only element type used as a type of its own, which no parser accepts.
+    rejectTensorOnlyOutsideTensor(this.identifier);
     return Uint8Array.of(this.headerByte);
   }
 
@@ -209,6 +220,8 @@ export function tensorElementSize(identifier: TruIdentifier): number {
     case TruIdentifier.Bool:
     case TruIdentifier.UInt8:
     case TruIdentifier.Int8:
+    case TruIdentifier.Float8E4M3:
+    case TruIdentifier.Float8E5M2:
       return 1;
     case TruIdentifier.UInt16:
     case TruIdentifier.Int16:
@@ -228,8 +241,21 @@ export function tensorElementSize(identifier: TruIdentifier): number {
   }
 }
 
-function rejectFloat16OutsideTensor(identifier: TruIdentifier): void {
-  if (identifier === TruIdentifier.Float16 || identifier === TruIdentifier.BFloat16)
+/** The element types that exist only as the element of a tensor: no value, list, map or tuple of them. */
+const TENSOR_ONLY: ReadonlySet<TruIdentifier> = new Set([
+  TruIdentifier.Float16,
+  TruIdentifier.BFloat16,
+  TruIdentifier.Float8E4M3,
+  TruIdentifier.Float8E5M2,
+]);
+
+/** True for an element type that is valid only as the element of a tensor (`Float16`, `BFloat16` and the FP8 types). */
+export function isTensorOnly(identifier: TruIdentifier): boolean {
+  return TENSOR_ONLY.has(identifier);
+}
+
+function rejectTensorOnlyOutsideTensor(identifier: TruIdentifier): void {
+  if (TENSOR_ONLY.has(identifier))
     throw new Error(`${TruIdentifier[identifier]} is valid only as the element type of a tensor.`);
 }
 
@@ -467,6 +493,15 @@ function readTypeDefId(
   }
 }
 
+/**
+ * The built-in definition of an id in the reserved range (docs/tensor-quantized.md, "Well-known
+ * definitions"). `RemoteType64` is refused: no conforming writer produces it for such an id.
+ */
+function wellKnownTypeDef(ref: { id: bigint; remote: boolean }): ITypeDef {
+  if (ref.remote) throw wellKnownRemoteReferenceError(ref.id);
+  return resolveWellKnownTypeDef(ref.id);
+}
+
 async function resolveRemoteTypeDef(
   resolver: RemoteTypeDefResolver | undefined,
   id: bigint,
@@ -500,8 +535,10 @@ export class TruTypeDef extends Tru {
     // The receiver reads LocalType as one of its own definitions and RemoteType as one of the
     // sender's, which it fetches (as esiur-dotnet does). So a definition of this node, sent
     // over a connection, is remote to the receiver. A definition received from the peer keeps
-    // LocalType with the peer's id.
-    const remote = connection != null && this.typeDef instanceof LocalTypeDef;
+    // LocalType with the peer's id. A well-known definition means the same to every receiver
+    // and is always LocalType64.
+    const remote =
+      connection != null && this.typeDef instanceof LocalTypeDef && !isWellKnownTypeDefId(id);
     const header = remote ? this.headerByte + 1 : this.headerByte;
     let idBytes: Uint8Array;
     switch (this.identifier) {

@@ -12,6 +12,8 @@ import { OrderingControl } from "../src/data/OrderingControl.js";
 import { OperationEffects } from "../src/data/types/OperationEffects.js";
 import { StreamMode } from "../src/data/types/StreamMode.js";
 import { Tensor, fromBFloat16Bits, toBFloat16Bits } from "../src/data/Tensor.js";
+import { TruIdentifier } from "../src/data/TruIdentifier.js";
+import { QuantizedTensor } from "../src/resource/QuantizedTensor.js";
 
 class MetadataResource extends Resource {
   @Export(t.i32) accessor value = 7;
@@ -49,6 +51,51 @@ class LeaseResource extends Resource {
   }
   @Export(t.tensor(t.f32), [t.i32, t.i32]) ramp(rows: number, columns: number): Tensor {
     return new Tensor(t.f32, [rows, columns], Float32Array.from({ length: rows * columns }, (_, i) => i));
+  }
+}
+
+// FP8 tensors and the well-known QuantizedTensor record hosted by TypeScript for the C# client
+// (docs/tensor-quantized.md, "Live exchange"; interop/QuantizedClient.cs): two FP8 properties, a
+// record property, a function that negates every FP8 value and doubles the scale, and one whose
+// result breaks rule 3. The node leases results above 1024 bytes.
+class QuantizedResource extends Resource {
+  // 1, -2, 448, NaN, the smallest subnormal and -0.
+  @Export(t.tensor(t.f8e4m3)) accessor small: Tensor = new Tensor(
+    t.f8e4m3,
+    [6],
+    new Uint8Array([0x38, 0xc0, 0x7e, 0x7f, 0x01, 0x80]),
+  );
+  // 1, -2, 57344, +Infinity, NaN and the smallest subnormal.
+  @Export(t.tensor(t.f8e5m2)) accessor wide: Tensor = new Tensor(
+    t.f8e5m2,
+    [6],
+    new Uint8Array([0x3c, 0xc0, 0x7b, 0x7c, 0x7e, 0x01]),
+  );
+  // The first example under "Bytes": per-channel Int8 weights.
+  @Export(t.quantizedTensor) accessor weights: QuantizedTensor = new QuantizedTensor({
+    Axis: 0,
+    Scale: new Tensor(t.f32, [2], new Float32Array([0.5, 0.25])),
+    Values: new Tensor(t.i8, [2, 3], new Int8Array([1, -2, 3, -4, 5, -6])),
+  });
+  @Export(t.quantizedTensor, [t.quantizedTensor]) negateAndDouble(value: QuantizedTensor): QuantizedTensor {
+    value.validate();
+    const values = value.Values as Tensor;
+    const fp8 = values.element === TruIdentifier.Float8E4M3 || values.element === TruIdentifier.Float8E5M2;
+    const scale = value.Scale as Tensor;
+    return new QuantizedTensor({
+      Axis: value.Axis,
+      BlockSize: value.BlockSize,
+      Packing: value.Packing,
+      Scale: new Tensor(t.f32, scale.shape, (scale.data as Float32Array).map((x) => x * 2)),
+      Values: fp8
+        ? new Tensor(values.element, values.shape, (values.data as Uint8Array).map((bits) => bits ^ 0x80))
+        : values,
+      Width: value.Width,
+      ZeroPoint: value.ZeroPoint,
+    });
+  }
+  @Export(t.quantizedTensor, []) broken(): QuantizedTensor {
+    return new QuantizedTensor({ Values: new Tensor(t.i8, [2], new Int8Array([1, 2])) });
   }
 }
 
@@ -119,6 +166,7 @@ describe("cross-language: C# Esiur client ↔ TS server", () => {
     await warehouse.put("sys/metadata", new MetadataResource());
     await warehouse.put("sys/brain", new BrainResource());
     await warehouse.put("sys/lease", new LeaseResource());
+    await warehouse.put("sys/quantized", new QuantizedResource());
     await warehouse.open();
     const server = await EpServer.listen({ port: 0, warehouse, inlineTensorLimit: 1024 });
 
@@ -144,6 +192,10 @@ describe("cross-language: C# Esiur client ↔ TS server", () => {
       expect(stdout).toContain("ESIUR-DOTNET-CLIENT-OK sys/parent/kid");
       expect(stdout).toContain("ESIUR-DOTNET-TYPEDEF-OK Interop.TypeScript.MetadataResource");
       expect(stdout).toContain("ESIUR-DOTNET-BFLOAT16-OK");
+      expect(stdout).toContain("ESIUR-DOTNET-QUANTIZED-PROPERTIES-OK");
+      expect(stdout).toContain("ESIUR-DOTNET-QUANTIZED-FP8-OK");
+      expect(stdout).toContain("ESIUR-DOTNET-QUANTIZED-LEASED-OK");
+      expect(stdout).toContain("ESIUR-DOTNET-QUANTIZED-OK");
       expect(stdout).toContain("ESIUR-DOTNET-LEASE-OK");
     } finally {
       await server.close();

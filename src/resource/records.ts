@@ -10,6 +10,9 @@ import {
 import { composeInternal, registerComposer } from "../data/Codec.js";
 import { castContained, isCastDeclaration } from "../data/TensorCast.js";
 import { merge } from "../data/DC.js";
+import { TruIdentifier } from "../data/TruIdentifier.js";
+import { UInt8, UInt32 } from "../data/widths.js";
+import { wellKnownTypeDefByType } from "../data/wellKnown.js";
 import type { ITypeDef } from "../data/types/ITypeDef.js";
 import type { LocalTypeDef } from "./typedef.js";
 import type { Warehouse } from "./Warehouse.js";
@@ -26,9 +29,25 @@ export function isRecord(value: unknown): value is Record {
   return value instanceof Record;
 }
 
-/** Compose a record as a Typed TDU: `TruTypeDef` metadata + each property value. */
+/**
+ * A field of a well-known record declared as an unsigned integer, written as that type: a number
+ * carries no width and would compose as a signed `Int8` (docs/tensor-quantized.md, "QuantizedTensor").
+ */
+function wellKnownField(declared: Tru | undefined, value: unknown): unknown {
+  if (typeof value !== "number" || !declared) return value;
+  if (declared.identifier === TruIdentifier.UInt8) return new UInt8(value);
+  if (declared.identifier === TruIdentifier.UInt32) return new UInt32(value);
+  return value;
+}
+
+/**
+ * Compose a record as a Typed TDU: `TruTypeDef` metadata + each property value. The class of a
+ * well-known definition is looked up in the built-in table first, so a record such as
+ * `QuantizedTensor` composes without a warehouse.
+ */
 export function recordCompose(value: object, warehouse: Warehouse, connection: unknown): Tdu {
-  const typeDef = warehouse.getLocalTypeDefByType(value.constructor) as LocalTypeDef;
+  const builtIn = wellKnownTypeDefByType(value.constructor);
+  const typeDef = (builtIn ?? warehouse.getLocalTypeDefByType(value.constructor)) as LocalTypeDef;
   const metadata = new TruTypeDef(false, typeDef);
 
   const bag = value as { [key: string]: unknown };
@@ -43,7 +62,9 @@ export function recordCompose(value: object, warehouse: Warehouse, connection: u
           bag[pt.name],
           () => `Property \`${pt.name}\` of record \`${typeDef.name}\``,
         )
-      : bag[pt.name];
+      : builtIn
+        ? wellKnownField(pt.valueType, bag[pt.name])
+        : bag[pt.name];
     const tdu = composeInternal(field, warehouse, connection);
     // A head is written in full, even where the declared field fixes every size
     // (docs/tensor-arguments.md, "Where a head is valid").

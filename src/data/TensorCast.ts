@@ -1,5 +1,5 @@
 import { Tensor, type TensorData } from "./Tensor.js";
-import { TruComposite, TruPrimitive, TruTensor, type Tru } from "./Tru.js";
+import { TruComposite, TruPrimitive, TruTensor, isTensorOnly, type Tru } from "./Tru.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import { TypedList, type TypedListValues } from "./descriptors.js";
 
@@ -127,9 +127,8 @@ function cast(
       !(element instanceof TruPrimitive) ||
       element.nullable ||
       element.identifier !== value.element ||
-      // There is no list of Float16 or BFloat16: they are element types of tensors only.
-      element.identifier === TruIdentifier.Float16 ||
-      element.identifier === TruIdentifier.BFloat16
+      // There is no list of Float16, BFloat16 or an FP8 type: they are element types of tensors only.
+      isTensorOnly(element.identifier)
     )
       return refuse("the element type of a tensor is never converted");
     if (value.rank !== 1) return refuse("only a tensor of rank 1 converts to a list");

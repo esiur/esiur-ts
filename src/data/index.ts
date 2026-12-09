@@ -25,6 +25,16 @@ export * from "./types/ITypeDef.js";
 export * from "./types/TypeDefInfo.js";
 export * from "./types/StreamMode.js";
 export * from "./descriptors.js";
+export {
+  QUANTIZED_TENSOR_NAME,
+  QUANTIZED_TENSOR_TYPEDEF_ID,
+  WELL_KNOWN_TYPEDEF_FIRST,
+  WELL_KNOWN_TYPEDEF_LAST,
+  WellKnownTypeDef,
+  isWellKnownTypeDefId,
+  wellKnownTypeDefById,
+  type WellKnownTypeDefInfo,
+} from "./wellKnown.js";
 export * as Codec from "./Codec.js";
 export * as DataSerializer from "./DataSerializer.js";
 export * as DataDeserializer from "./DataDeserializer.js";

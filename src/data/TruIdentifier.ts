@@ -35,6 +35,16 @@ export enum TruIdentifier {
   Float16 = 0x18,
   /** bfloat16, the upper half of an IEEE-754 binary32. Valid only as the element type of a {@link TruIdentifier.Tensor}. */
   BFloat16 = 0x19,
+  /**
+   * OCP 8-bit E4M3 (`float8_e4m3fn`): bias 7, no infinities, NaN only at `S.1111.111`, largest
+   * finite 448. Valid only as the element type of a {@link TruIdentifier.Tensor}.
+   */
+  Float8E4M3 = 0x1a,
+  /**
+   * OCP 8-bit E5M2 (`float8_e5m2`), the upper byte of an IEEE-754 binary16. Valid only as the
+   * element type of a {@link TruIdentifier.Tensor}.
+   */
+  Float8E5M2 = 0x1b,
 
   LocalType8 = 0x40,
   RemoteType8 = 0x41,
