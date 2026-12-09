@@ -260,6 +260,13 @@ export class EpResource implements IResource, IDynamicRegionResource {
    */
   needsFullReattach = false;
 
+  /**
+   * The node notifies this proxy, or will once the connection is restored. False before the
+   * attach and after a detach, and when the node gave up the attachment and refused a new one
+   * ({@link EpConnection.onResourceLost}).
+   */
+  attached = false;
+
   typeDefId?: bigint;
   age = 0;
   cursor = ResourceCursor.empty();
@@ -1093,6 +1100,21 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
     if (done) this.completeLoad(load);
     else this.pump(load);
+  }
+
+  /**
+   * @internal The node gave up the attachment of this proxy and refused a new one. The values
+   * stay as they are; what waits for elements fails.
+   */
+  attachmentLost(error: AsyncException): void {
+    this.attached = false;
+    // Should the application reattach this proxy, it asks for every property.
+    this.needsFullReattach = true;
+    this.keepLoaded.clear();
+    for (const load of [...this.loads.values()]) this.onChunkFailed(load, error);
+    const waiting = [...this.loadWaiters.values()].flat();
+    this.loadWaiters.clear();
+    for (const waiter of waiting) waiter.reply.triggerError(error);
   }
 
   private onChunkFailed(load: TensorLoad, error: unknown): void {

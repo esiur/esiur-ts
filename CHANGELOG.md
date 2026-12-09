@@ -106,6 +106,11 @@
   unfit on that connection, and fails an attach or reattach reply with `ParserLimitExceeded`; a
   call whose offsets alone do not fit is refused by the new sender rule 6. A ragged value as the
   `Value` of a region is refused with `ParseError`.
+- **A lost attachment is reported.** When the node gives up a proxy's attachment to resynchronize
+  it (a node without reattach is asked by detach and attach) and then refuses to attach it again,
+  the new `connection.onResourceLost({ resource, error })` is called and the new
+  `resource.attached` becomes false; the proxy used to stop updating in silence. `attach` makes a
+  new proxy.
 - **Casting.** A list of lists of numbers, typed arrays of the element type or a list of tensors is
   accepted where a ragged tensor is declared and becomes the ragged value (rule 2r,
   `RaggedTensor.fromList`); a dense tensor for a ragged declaration, a ragged value for a tensor
