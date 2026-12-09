@@ -1,4 +1,5 @@
 import { LeaseRef } from "../data/LeaseRef.js";
+import { RaggedTensor } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
 import { TypedTuple } from "../data/descriptors.js";
 import { isRecord } from "../resource/records.js";
@@ -13,7 +14,7 @@ import { TensorLease } from "./EpConnectionLeases.js";
 /** A tensor or a handle where a head may be, and what is composed in its place. */
 export interface LeaseSlot {
   /** What the code gave. */
-  readonly value: Tensor | TensorLease;
+  readonly value: Tensor | RaggedTensor | TensorLease;
   /** What stands there when the value is rebuilt: the value itself until it is decided. */
   replacement: unknown;
 }
@@ -28,8 +29,8 @@ export interface LeasePositions {
   rebuild(): unknown;
 }
 
-function isLeasable(value: unknown): value is Tensor | TensorLease {
-  return value instanceof Tensor || value instanceof TensorLease;
+function isLeasable(value: unknown): value is Tensor | RaggedTensor | TensorLease {
+  return value instanceof Tensor || value instanceof RaggedTensor || value instanceof TensorLease;
 }
 
 const NONE = (value: unknown): LeasePositions => ({ slots: [], rebuild: () => value });
@@ -123,7 +124,7 @@ export function replaceLeaseRefs(value: unknown, replace: (ref: LeaseRef) => unk
     for (let i = 0; i < value.length; i++) if (value[i] instanceof LeaseRef) value[i] = replace(value[i] as LeaseRef);
     return value;
   }
-  if (value !== null && typeof value === "object" && !(value instanceof Tensor) && !(value instanceof Map)) {
+  if (value !== null && typeof value === "object" && !(value instanceof Tensor) && !(value instanceof RaggedTensor) && !(value instanceof Map)) {
     const bag = value as { [name: string]: unknown };
     for (const name of memberNames(value)) {
       let field: unknown;

@@ -1,5 +1,6 @@
 import type { IResource } from "./IResource.js";
 import { ResourceCursor } from "./ResourceCursor.js";
+import { RaggedTensor } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorRegion, regionFits } from "../data/TensorRegion.js";
 import { QuantizedTensor } from "./QuantizedTensor.js";
@@ -160,14 +161,18 @@ function memberOf(state: JournalState, index: number): JournalMember {
 }
 
 function describe(member: JournalMember, whole: unknown): void {
-  const tensor = whole instanceof Tensor ? whole : undefined;
+  // A region of a ragged value is one of its values tensor (docs/tensor-ragged.md, "The journal").
+  const tensor = whole instanceof Tensor ? whole : whole instanceof RaggedTensor ? whole.values : undefined;
   member.hasWhole = true;
   member.element = tensor?.element;
   member.shape = tensor ? [...tensor.shape] : null;
 }
 
-function copyOf(tensor: Tensor): Tensor {
-  return tensor.copyRegion(new Array<number>(tensor.rank).fill(0), tensor.shape);
+function copyOf<T extends Tensor | RaggedTensor>(tensor: T): T {
+  // A ragged value is copied whole, offsets and elements.
+  if (tensor instanceof RaggedTensor) return tensor.copy() as T;
+  const values = tensor as Tensor;
+  return values.copyRegion(new Array<number>(values.rank).fill(0), values.shape) as T;
 }
 
 /**
@@ -175,11 +180,13 @@ function copyOf(tensor: Tensor): Tensor {
  * own copy. Any other value is kept by reference, as it always was.
  */
 function ownCopy(value: unknown): unknown {
-  return value instanceof Tensor ? copyOf(value) : value;
+  return value instanceof Tensor || value instanceof RaggedTensor ? copyOf(value) : value;
 }
 
 function tensorBytesOf(entry: ResourceJournalEntry): number {
   if (entry.value instanceof Tensor) return entry.value.data.byteLength;
+  // A ragged value counts its content bytes, offsets and elements; a region its element bytes.
+  if (entry.value instanceof RaggedTensor) return entry.value.contentLength;
   if (entry.value instanceof TensorRegion) return entry.value.value.data.byteLength;
   // The tensors of a QuantizedTensor count too (docs/tensor-quantized.md, "Properties, regions,
   // the journal and storage"), so a record property that changes per batch is bounded by bytes.
@@ -240,7 +247,7 @@ function retained(state: JournalState, entry: ResourceJournalEntry): ResourceJou
   // journaled whole, or not as a tensor this region is part of. The tensor
   // before the change is gone, since the change is made in place before it is
   // published, so the whole value after it is recorded instead.
-  if (!(entry.wholeValue instanceof Tensor))
+  if (!(entry.wholeValue instanceof Tensor) && !(entry.wholeValue instanceof RaggedTensor))
     throw new TypeError(
       "A region entry is appended with the whole value of the property, which is recorded " +
         "when the journal holds no whole value for the region to apply to.",
@@ -278,7 +285,7 @@ function discard(state: JournalState): void {
     member.baseOwned = false;
   } else {
     // A base exists: a region is retained only after a whole value of its property.
-    let whole = member.base as Tensor;
+    let whole = member.base as Tensor | RaggedTensor;
 
     if (!member.baseOwned) {
       whole = copyOf(whole);
@@ -350,12 +357,12 @@ function queryState(state: JournalState, query: ResourceJournalQuery): ResourceJ
       shared = false;
     } else {
       if (!own) {
-        value = copyOf(value as Tensor);
+        value = copyOf(value as Tensor | RaggedTensor);
         own = true;
         shared = false;
       }
 
-      (value as Tensor).assignRegion(entry.value as TensorRegion);
+      (value as Tensor | RaggedTensor).assignRegion(entry.value as TensorRegion);
     }
 
     found = true;
@@ -364,7 +371,7 @@ function queryState(state: JournalState, query: ResourceJournalQuery): ResourceJ
   }
 
   // The base the buffer writes later regions into is never handed out.
-  if (shared) value = copyOf(value as Tensor);
+  if (shared) value = copyOf(value as Tensor | RaggedTensor);
 
   // No entry and not expired: the journal holds no change of the property up to there.
   return page(

@@ -1,6 +1,7 @@
 import { composeInternal } from "../data/Codec.js";
 import { Tdu } from "../data/Tdu.js";
 import { TduIdentifier } from "../data/TduIdentifier.js";
+import { RaggedTensor } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
 import { t, typedList } from "../data/descriptors.js";
@@ -31,14 +32,15 @@ export class SharedPropertyPacket {
 
   /**
    * @param tensor the whole value, or the elements of the region; a head when this node holds
-   *   no elements itself, as a relay of an unloaded tensor does
+   *   no elements itself, as a relay of an unloaded tensor does. A ragged value is a whole value
+   *   only (docs/tensor-ragged.md, "Notifications and delivery").
    * @param offset where the region starts; `undefined` for a whole value
    * @param baseAge the age the property had before a region update; not sent with a whole value
    */
   constructor(
     private readonly resourceId: number,
     private readonly index: number,
-    private readonly tensor: Tensor | TensorHead,
+    private readonly tensor: Tensor | RaggedTensor | TensorHead,
     private readonly offset: readonly number[] | undefined,
     private readonly cursor: ResourceCursor,
     private readonly recordedAt: Date,
@@ -58,7 +60,28 @@ export class SharedPropertyPacket {
 
   /** Bytes the receiver allocates for the elements. */
   get elementBytes(): number {
-    return this.tensor instanceof TensorHead ? this.tensor.byteLength : this.tensor.data.byteLength;
+    return this.tensor instanceof TensorHead
+      ? this.tensor.byteLength
+      : this.tensor instanceof RaggedTensor
+        ? this.tensor.values.data.byteLength
+        : this.tensor.data.byteLength;
+  }
+
+  /**
+   * Whether the offsets of a ragged value, which travel inline as a head too, fit the peer: at
+   * most the smaller of its allocation limit and half its packet limit (docs/tensor-ragged.md,
+   * "Properties, heads and loading"). A property whose offsets do not fit is unfit. Always true
+   * for a tensor. Zero means no limit.
+   */
+  offsetsFit(allocationLimit: number, packetLimit: number): boolean {
+    const offsets =
+      this.tensor instanceof RaggedTensor
+        ? this.tensor.offsetBytes
+        : this.tensor instanceof TensorHead
+          ? (this.tensor.ragged?.contentLength ?? 0)
+          : 0;
+    if (allocationLimit > 0 && offsets > allocationLimit) return false;
+    return !(packetLimit > 0 && offsets > Math.floor(packetLimit / 2));
   }
 
   /**
@@ -73,9 +96,11 @@ export class SharedPropertyPacket {
   needsHead(inlineLimit: number, allocationLimit: number, packetLimit: number): boolean {
     if (this.tensor instanceof TensorHead) return true;
 
-    const bytes = this.tensor.data.byteLength;
-    // A tensor without elements has no head, and always fits.
-    if (bytes === 0) return false;
+    // A ragged value is sized by its content length, offsets and elements.
+    const elements = this.elementBytes;
+    const bytes = this.tensor instanceof RaggedTensor ? this.tensor.contentLength : elements;
+    // A tensor or a ragged value without elements has no head; it travels as it is.
+    if (elements === 0) return false;
     if (inlineLimit > 0 && bytes > inlineLimit) return true;
     if (bytes > 0x7fffffff - 4096) return true;
     if (allocationLimit > 0 && bytes > allocationLimit) return true;
@@ -184,7 +209,7 @@ export class SharedPropertyPacket {
   }
 
   /**
-   * Compose a notification whose arguments are `head` followed by one tensor.
+   * Compose a notification whose arguments are `head` followed by one tensor or ragged value.
    * The result equals what the general composer gives for the same arguments;
    * the difference is that the elements are copied once, from the tensor into
    * their place in the packet.
@@ -192,7 +217,7 @@ export class SharedPropertyPacket {
   static compose(
     action: EpPacketNotification,
     head: readonly unknown[],
-    tensor: Tensor,
+    tensor: Tensor | RaggedTensor,
     warehouse: unknown = null,
   ): { packet: Uint8Array; elementOffset: number } {
     const parts = head.map((argument) => composeInternal(argument, warehouse, null).composed);
@@ -200,7 +225,7 @@ export class SharedPropertyPacket {
     for (const part of parts) prefixLength += part.length;
 
     const metadata = tensor.descriptor.compose();
-    const elements = tensor.toBytes();
+    const elements = tensor instanceof RaggedTensor ? tensor.contentBytes() : tensor.toBytes();
 
     const tensorLength = metadata.length + elements.length;
     const tensorHeader = Tdu.header(TduIdentifier.Typed, tensorLength);
@@ -282,7 +307,7 @@ export function sharedModification(
     );
   } else {
     wire = wireValue();
-    if (instance && (wire instanceof Tensor || wire instanceof TensorHead))
+    if (instance && (wire instanceof Tensor || wire instanceof RaggedTensor || wire instanceof TensorHead))
       shared = new SharedPropertyPacket(
         instance.id,
         info.property.index,

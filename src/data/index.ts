@@ -16,6 +16,7 @@ export * from "./widths.js";
 export * from "./TruIdentifier.js";
 export * from "./Tru.js";
 export * from "./Tensor.js";
+export * from "./RaggedTensor.js";
 export { TensorRegion } from "./TensorRegion.js";
 export * from "./TensorHead.js";
 export * from "./TensorChunks.js";

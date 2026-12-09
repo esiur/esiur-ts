@@ -9,6 +9,7 @@ import { IndexedStructure } from "./IndexedStructure.js";
 import { toIndexedMap } from "./IndexedStructureCodec.js";
 import type { Tru } from "./Tru.js";
 import type { Tensor } from "./Tensor.js";
+import type { RaggedTensor } from "./RaggedTensor.js";
 import type { TensorHead } from "./TensorHead.js";
 
 /**
@@ -161,10 +162,26 @@ export function tensorComposer(value: Tensor, connection: unknown = null): Tdu {
 }
 
 /**
- * Compose a tensor head: the tensor's descriptor and no elements (docs/tensor-large.md).
+ * Compose a {@link RaggedTensor} as a `Typed` TDU (docs/tensor-ragged.md, "Value"): its own
+ * descriptor, every size fixed or ragged, then the offsets of each ragged dimension, outermost
+ * first, then the elements. It is one object, checked against the peer's allocation limit with
+ * its content length (offsets and elements).
+ */
+export function raggedComposer(value: RaggedTensor, connection: unknown = null): Tdu {
+  const content = value.contentBytes();
+  ensureRemoteAllocation(connection, content.length, "ragged tensor");
+  return new Tdu(TduIdentifier.Typed, content, content.length, value.descriptor, connection);
+}
+
+/**
+ * Compose a tensor head: the tensor's descriptor and no elements (docs/tensor-large.md). A ragged
+ * head is its ragged descriptor and its offsets, and no elements (docs/tensor-ragged.md, "Heads").
  */
 export function tensorHeadComposer(value: TensorHead, connection: unknown = null): Tdu {
-  const tdu = new Tdu(TduIdentifier.Typed, new Uint8Array(0), 0, value.descriptor, connection);
+  const ragged = value.ragged;
+  const content = ragged ? ragged.contentBytes() : new Uint8Array(0);
+  if (ragged) ensureRemoteAllocation(connection, content.length, "ragged tensor head");
+  const tdu = new Tdu(TduIdentifier.Typed, content, content.length, ragged?.descriptor ?? value.descriptor, connection);
   tdu.head = true;
   return tdu;
 }

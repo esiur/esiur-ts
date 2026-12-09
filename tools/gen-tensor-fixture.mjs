@@ -47,6 +47,13 @@
 // Esiur.QuantizedTensor and records of it with their bytes, fields and dequantized values; the
 // reference here composes them byte by byte and dequantizes them element by
 // element in the document's evaluation order.
+//
+// The ragged sections (raggedDescriptors, ragged, raggedRejects, raggedAccepts, raggedJson,
+// raggedCasting: docs/tensor-ragged.md) hold ragged descriptors and values with their bytes and
+// JSON text, the bytes and messages a parser refuses, which declarations accept which values, and
+// what the casting rules make of lists. Entries of existing sections whose value is ragged write a
+// ragged dimension as "~" and carry `offsets`, one list per ragged dimension. The reference encoder
+// for them is the "ragged reference encoder" below, which later ragged entries reuse.
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -56,6 +63,7 @@ const lib = await import(new URL("../dist/index.js", import.meta.url).href);
 const { Codec, Tensor, TensorRegion, Tru, TruIdentifier, TruTensor, t, typedList, typedMap, u8, u16, u32: uint32, u64 } = lib;
 const { castToDeclared, float8E4M3FromNumber, float8E4M3ToNumber, float8E5M2FromNumber, float8E5M2ToNumber } = lib;
 const { ResourceCursor, ResourceJournalBuffer, ResourceJournalEntryKind, Uuid } = lib;
+const { RaggedTensor, TruRagged, describeTensorMismatch } = lib;
 
 if (new Uint8Array(new Uint16Array([1]).buffer)[0] !== 1)
   throw new Error("Run the generator on a little-endian host.");
@@ -173,6 +181,73 @@ function elements(element, values, bits = false) {
   return out;
 }
 
+// ---- ragged reference encoder (docs/tensor-ragged.md) -------------------------
+//
+// A shape here writes a ragged dimension as "~" and a free size as null, as the fixture does;
+// offsets are lists of integers, one per ragged dimension, outermost first.
+
+const RAGGED = "~";
+
+/** Ragged TRU = header | element | rank | size[rank]; 0xFFFFFFFE is ragged, 0xFFFFFFFF free. */
+function raggedDescriptor(element, nullable, rank, sizes) {
+  return [
+    nullable ? 0xca : 0x4a,
+    ELEMENTS[element][0],
+    rank === null ? 0xff : rank,
+    ...sizes.flatMap((size) => u32(size === null ? 0xffffffff : size === RAGGED ? 0xfffffffe : size)),
+  ];
+}
+
+/**
+ * The shape of the values tensor by the counting rule of "Value", checking the offsets as it goes:
+ * each list has the count before it plus one entries, starts at 0 and never decreases.
+ */
+function raggedValuesShape(shape, offsets) {
+  let count = 1;
+  let next = 0;
+  let last = -1;
+  shape.forEach((size, dimension) => {
+    if (size !== RAGGED) {
+      count *= size;
+      return;
+    }
+    const list = offsets[next++];
+    if (list.length !== count + 1 || list[0] !== 0 || list.some((offset, i) => i > 0 && offset < list[i - 1]))
+      throw new Error(`The offsets ${JSON.stringify(list)} of dimension ${dimension} are not those of ${count} items.`);
+    count = list[list.length - 1];
+    last = dimension;
+  });
+  if (next !== offsets.length) throw new Error("More offset lists than ragged dimensions.");
+  return [offsets[offsets.length - 1].at(-1), ...shape.slice(last + 1)];
+}
+
+/** A ragged value: Typed TDU = its descriptor (sizes fixed or ~), every offset list, the elements. */
+function raggedValue(element, shape, offsets, data) {
+  const valuesShape = raggedValuesShape(shape, offsets);
+  if (data.length !== valuesShape.reduce((a, b) => a * b, 1) * ELEMENTS[element][1])
+    throw new Error("The elements are not those of the offsets.");
+  return tdu(TYPED, concat(raggedDescriptor(element, false, shape.length, shape), ...offsets.map((list) => list.flatMap(u32)), data));
+}
+
+/** The content of a ragged value without its descriptor: what a continuation or TypeOfTarget carries. */
+function raggedContent(offsets, data) {
+  return concat(...offsets.map((list) => list.flatMap(u32)), data);
+}
+
+/** The text of a ragged descriptor, `Ragged<Int32>[*,~,768]`, as the document writes it. */
+function raggedText(element, nullable, rank, sizes) {
+  const shape = rank === null ? "" : `[${sizes.map((size) => (size === null ? "*" : String(size))).join(",")}]`;
+  return `Ragged<${element}>${shape}${nullable ? "?" : ""}`;
+}
+
+/** The JSON form of a ragged value: dtype, shape with null for ~, offsets, data, in that order. */
+function raggedJsonText(element, shape, offsets, data) {
+  return (
+    `{"dtype":${JSON.stringify(DTYPES[element])},"shape":[${shape.map((size) => (size === RAGGED ? "null" : String(size))).join(",")}],` +
+    `"offsets":[${offsets.map((list) => `[${list.join(",")}]`).join(",")}],"data":"${Buffer.from(data).toString("base64")}"}`
+  );
+}
+
 // ---- the library under test ---------------------------------------------------
 
 const ARRAYS = {
@@ -204,6 +279,26 @@ function libTensor(element, shape, data) {
 
 function libDescriptor(element, nullable, rank, sizes) {
   return new TruTensor(TruIdentifier[element], nullable, rank === null ? null : sizes);
+}
+
+function libRaggedDescriptor(element, nullable, rank, sizes) {
+  return new TruRagged(TruIdentifier[element], nullable, rank === null ? null : sizes);
+}
+
+/** A ragged value of the library, from offsets and elements as they travel. */
+function libRagged(element, shape, offsets, data) {
+  return RaggedTensor.fromBytes(TruIdentifier[element], shape, offsets, Uint8Array.from(data));
+}
+
+/** A ragged value of the library as the fixture describes one. */
+function describeRagged(value) {
+  if (!(value instanceof RaggedTensor)) throw new Error(`A ragged vector reads as ${String(value)}.`);
+  return {
+    element: TruIdentifier[value.element],
+    shape: [...value.shape],
+    offsets: value.offsets.map((list) => Array.from(list)),
+    dataHex: hex(value.values.toBytes()),
+  };
 }
 
 let checked = 0;
@@ -462,6 +557,43 @@ addTensorList("float8e4m3-equal-shapes", "Float8E4M3", [
 ]);
 addTensorList("int64-equal-rank0", "Int64", [item("Int64", [], 2), item("Int64", [], 3)]);
 addTensorList("uint8-equal-empty-shapes", "UInt8", [item("UInt8", [0]), item("UInt8", [0])]);
+
+// Ragged values in a TypedList<Ragged<element>> with any rank (docs/tensor-ragged.md, "Inside
+// other values"): an item is a continuation when its descriptor equals the previous item's, which
+// two values with the same shape and different rows have. Items carry `offsets`.
+function addRaggedList(name, element, items) {
+  let previous = null;
+  const content = items.flatMap((item) => {
+    const own = hex(raggedDescriptor(element, false, item.shape.length, item.shape));
+    const part =
+      own === previous
+        ? tdu(TYPE_CONTINUATION, raggedContent(item.offsets, item.data))
+        : raggedValue(element, item.shape, item.offsets, item.data);
+    previous = own;
+    return part;
+  });
+  const reference = tdu(TYPED, concat([LIST_DESCRIPTOR, ...raggedDescriptor(element, false, null, [])], content));
+  const value = typedList(
+    libRaggedDescriptor(element, false, null, []),
+    items.map((item) => libRagged(element, item.shape, item.offsets, item.data)),
+  );
+  const encoded = agree(`tensorLists/${name}`, reference, Codec.compose(value));
+  const read = Codec.parse(Uint8Array.from(reference));
+  const described = items.map((item) => ({ element, shape: item.shape, offsets: item.offsets, dataHex: hex(item.data) }));
+  if (!Array.isArray(read) || JSON.stringify(read.map(describeRagged)) !== JSON.stringify(described))
+    throw new Error(`tensorLists/${name}: the library reads other values.`);
+  tensorLists.push({ name, element, items: described, hex: encoded });
+}
+
+const int32s = (...values) => elements("Int32", values);
+addRaggedList("ragged-continuation", "Int32", [
+  { shape: [2, RAGGED], offsets: [[0, 1, 3]], data: int32s(1, 2, 3) },
+  { shape: [2, RAGGED], offsets: [[0, 2, 2]], data: int32s(4, 5) },
+]);
+addRaggedList("ragged-different-shapes", "Int32", [
+  { shape: [2, RAGGED], offsets: [[0, 1, 3]], data: int32s(1, 2, 3) },
+  { shape: [3, RAGGED], offsets: [[0, 1, 1, 2]], data: int32s(4, 5) },
+]);
 
 // ---- rejections ---------------------------------------------------------------
 //
@@ -2326,14 +2458,26 @@ const regionV = (offset, element, shape, data) => ({
 });
 const textV = (text) => ({ text });
 
-/** Tensor bytes of a value: what a journal counts against its bound on bytes. */
-const tensorBytesOfV = (value) => ("text" in value ? 0 : (value.tensor ?? value.region).data.length / 2);
+/**
+ * Tensor bytes of a value: what a journal counts against its bound on bytes. A ragged value
+ * counts its content, offsets and elements (docs/tensor-ragged.md, "The journal").
+ */
+const tensorBytesOfV = (value) =>
+  "text" in value
+    ? 0
+    : "ragged" in value
+      ? value.ragged.offsets.reduce((sum, list) => sum + 4 * list.length, 0) + value.ragged.data.length / 2
+      : (value.tensor ?? value.region).data.length / 2;
 
 /** Reference encoding of a value. A region is the list [Offset, Value] of the notification. */
 function referenceValue(value) {
   if ("text" in value) return tdu(STRING, [...Buffer.from(value.text, "utf8")]);
   if ("tensor" in value)
     return tensorValue(ELEMENT_OF_DTYPE[value.tensor.dtype], value.tensor.shape, bytesOf(value.tensor.data));
+  if ("ragged" in value) {
+    const { dtype, shape, offsets, data } = value.ragged;
+    return raggedValue(ELEMENT_OF_DTYPE[dtype], shape, offsets, bytesOf(data));
+  }
   const { offset, dtype, shape, data } = value.region;
   return tdu(
     LIST,
@@ -2345,11 +2489,22 @@ function referenceValue(value) {
 }
 
 const tensorOfV = ({ dtype, shape, data }) => libTensor(ELEMENT_OF_DTYPE[dtype], shape, bytesOf(data));
+const raggedOfV = ({ dtype, shape, offsets, data }) => libRagged(ELEMENT_OF_DTYPE[dtype], shape, offsets, bytesOf(data));
+/** A ragged value of the library as a tagged value: { ragged: { dtype, shape, offsets, data } }. */
+const raggedTagOf = (value) => ({
+  ragged: {
+    dtype: DTYPES[TruIdentifier[value.element]],
+    shape: [...value.shape],
+    offsets: value.offsets.map((list) => Array.from(list)),
+    data: hex(value.values.toBytes()),
+  },
+});
 
 /** The value as the library holds it in a journal entry. */
 function libValue(value) {
   if ("text" in value) return value.text;
   if ("tensor" in value) return tensorOfV(value.tensor);
+  if ("ragged" in value) return raggedOfV(value.ragged);
   return new TensorRegion(value.region.offset, tensorOfV(value.region));
 }
 
@@ -2357,6 +2512,7 @@ function libValue(value) {
 function taggedValue(value) {
   if (typeof value === "string") return textV(value);
   if (value instanceof Tensor) return tensorV(TruIdentifier[value.element], [...value.shape], value.toBytes());
+  if (value instanceof RaggedTensor) return raggedTagOf(value);
   if (value instanceof TensorRegion)
     return regionV(
       [...value.offset],
@@ -2364,7 +2520,7 @@ function taggedValue(value) {
       [...value.value.shape],
       value.value.toBytes(),
     );
-  throw new Error("A journal value here is a tensor, a region or a text.");
+  throw new Error("A journal value here is a tensor, a ragged value, a region or a text.");
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -2596,6 +2752,15 @@ addJournalReply(
 // (`throughRevision` null: through the high watermark).
 
 const journalScripts = [];
+/** The live value after a region, `{dtype, shape, data}` or with `offsets` for a ragged value, as a tagged value. */
+const liveWholeV = (whole) => (whole.offsets ? { ragged: whole } : { tensor: whole });
+/** What the reference knows of a whole value: the element type and the shape a region applies to. */
+const knownWholeOf = (value) =>
+  "ragged" in value
+    ? { dtype: value.ragged.dtype, shape: raggedValuesShape(value.ragged.shape, value.ragged.offsets) }
+    : (value.tensor ?? {});
+/** A tagged ragged value from its parts. */
+const raggedTagRaw = (element, shape, offsets, data) => ({ ragged: { dtype: DTYPES[element], shape, offsets, data: hex(data) } });
 function addJournalScript(name, maximumEntries, maximumBytes, generation, build) {
   // The values of the properties as a node holds them: a region changes the tensor in place.
   const live = new Map();
@@ -2611,6 +2776,13 @@ function addJournalScript(name, maximumEntries, maximumBytes, generation, build)
       const data = elements(element, distinct(element, product(shape), seed));
       live.set(memberIndex, { element, shape, data });
       push("whole", memberIndex, retain, tensorV(element, shape, data), null);
+    },
+    /** A whole ragged value: its regions are regions of its values tensor (docs/tensor-ragged.md). */
+    ragged(memberIndex, element, raggedShape, offsets, seed = 0, retain = true) {
+      const shape = raggedValuesShape(raggedShape, offsets);
+      const data = elements(element, distinct(element, product(shape), seed));
+      live.set(memberIndex, { element, shape, data, raggedShape, offsets });
+      push("whole", memberIndex, retain, raggedTagRaw(element, raggedShape, offsets, data), null);
     },
     text(memberIndex, text, retain = true) {
       live.set(memberIndex, { text });
@@ -2629,11 +2801,15 @@ function addJournalScript(name, maximumEntries, maximumBytes, generation, build)
       referencePositions(tensor.shape, offset, size).forEach((position, index) =>
         tensor.data.set(patch.subarray(index * width, (index + 1) * width), position * width),
       );
-      push("region", memberIndex, retain, regionV(offset, tensor.element, size, patch), {
-        dtype: DTYPES[tensor.element],
-        shape: tensor.shape,
-        data: hex(tensor.data),
-      });
+      push(
+        "region",
+        memberIndex,
+        retain,
+        regionV(offset, tensor.element, size, patch),
+        tensor.offsets
+          ? { dtype: DTYPES[tensor.element], shape: tensor.raggedShape, offsets: tensor.offsets, data: hex(tensor.data) }
+          : { dtype: DTYPES[tensor.element], shape: tensor.shape, data: hex(tensor.data) },
+      );
     },
     event(memberIndex, text, retain = true) {
       push("event", memberIndex, retain, textV(text), null);
@@ -2651,7 +2827,7 @@ function addJournalScript(name, maximumEntries, maximumBytes, generation, build)
       let value = step.value;
       if (step.op === "whole") {
         kind = 0;
-        wholes.set(step.memberIndex, step.value.tensor ?? {});
+        wholes.set(step.memberIndex, knownWholeOf(step.value));
       } else if (step.op === "region") {
         const known = wholes.get(step.memberIndex);
         const region = step.value.region;
@@ -2660,8 +2836,8 @@ function addJournalScript(name, maximumEntries, maximumBytes, generation, build)
         else {
           // Nothing recorded that the region is part of: the whole value is recorded.
           kind = 0;
-          value = { tensor: step.whole };
-          wholes.set(step.memberIndex, step.whole);
+          value = liveWholeV(step.whole);
+          wholes.set(step.memberIndex, knownWholeOf(value));
         }
       }
       kept.push({ revision: step.revision, kind, memberIndex: step.memberIndex, value });
@@ -2702,7 +2878,7 @@ function addJournalScript(name, maximumEntries, maximumBytes, generation, build)
           ? {
               revision: last.revision,
               recordedAt: last.recordedAt,
-              value: last.op === "whole" ? last.value : { tensor: last.whole },
+              value: last.op === "whole" ? last.value : liveWholeV(last.whole),
             }
           : null,
       });
@@ -2730,11 +2906,16 @@ function addJournalScript(name, maximumEntries, maximumBytes, generation, build)
       memberIndex: step.memberIndex,
       value: libValue(step.value),
     };
-    if (step.whole) entry.wholeValue = tensorOfV(step.whole);
+    if (step.whole) entry.wholeValue = libValue(liveWholeV(step.whole));
     if (journal.appendJournalEntry(resource, entry, step.retain) !== true) fail(`step ${step.revision}`);
     // The node goes on changing its tensors in place; the journal must not follow.
-    for (const tensor of [step.op === "whole" ? entry.value : undefined, entry.wholeValue])
+    for (const tensor of [step.op === "whole" ? entry.value : undefined, entry.wholeValue]) {
       if (tensor instanceof Tensor) new Uint8Array(tensor.data.buffer).fill(0xee);
+      if (tensor instanceof RaggedTensor) {
+        const values = tensor.values.data;
+        new Uint8Array(values.buffer, values.byteOffset, values.byteLength).fill(0xee);
+      }
+    }
   }
 
   const page = journal.queryJournal(resource, { limit: 10000 });
@@ -2987,7 +3168,16 @@ const { TensorHead, TensorChunks, RegionLog, EpConnection, EpAuthPacketHeader, W
 
 /** Reference encoding of a head: the Typed TDU of the tensor, without content after the descriptor. */
 const referenceHead = (element, shape) => tdu(TYPED, descriptor(element, false, shape.length, shape));
-const headV = (element, shape) => ({ head: { dtype: DTYPES[element], shape } });
+/**
+ * Reference encoding of a ragged head (docs/tensor-ragged.md, "Heads"): the Typed TDU of the
+ * ragged value whose content is its offsets and nothing else.
+ */
+const referenceRaggedHead = (element, shape, offsets) =>
+  tdu(TYPED, concat(raggedDescriptor(element, false, shape.length, shape), ...offsets.map((list) => list.flatMap(u32))));
+/** A head as the fixture tags it; a ragged head has `offsets` and its shape writes "~". */
+const headV = (element, shape, offsets) => ({
+  head: offsets ? { dtype: DTYPES[element], shape, offsets } : { dtype: DTYPES[element], shape },
+});
 const referenceDate = (text) => [DATE_TIME, ...littleEndian(BigInt(Date.parse(text)) * 10000n + UNIX_EPOCH_TICKS, 8)];
 /** TypedList<UInt32>. `continued` is the form of an item whose type is that of the item before it. */
 const referenceUInt32List = (values, continued = false) =>
@@ -2995,12 +3185,28 @@ const referenceUInt32List = (values, continued = false) =>
     ? tdu(TYPE_CONTINUATION, groupUInt32(values))
     : tdu(TYPED, concat([LIST_DESCRIPTOR, UINT32_ELEMENT], groupUInt32(values)));
 
-const referenceState = (value) =>
-  "head" in value ? referenceHead(ELEMENT_OF_DTYPE[value.head.dtype], value.head.shape) : referenceValue(value);
-const libHead = ({ dtype, shape }) => new TensorHead(TruIdentifier[ELEMENT_OF_DTYPE[dtype]], shape);
+const referenceAnyHead = ({ dtype, shape, offsets }) =>
+  offsets
+    ? referenceRaggedHead(ELEMENT_OF_DTYPE[dtype], shape, offsets)
+    : referenceHead(ELEMENT_OF_DTYPE[dtype], shape);
+const referenceState = (value) => ("head" in value ? referenceAnyHead(value.head) : referenceValue(value));
+/** A head of the library; a ragged one is the head of its values tensor with its offsets. */
+function libHead({ dtype, shape, offsets }) {
+  const element = ELEMENT_OF_DTYPE[dtype];
+  if (!offsets) return new TensorHead(TruIdentifier[element], shape);
+  return new TensorHead(
+    TruIdentifier[element],
+    raggedValuesShape(shape, offsets),
+    new lib.RaggedHead(libRaggedDescriptor(element, false, shape.length, shape), offsets.map((list) => Uint32Array.from(list))),
+  );
+}
 const libState = (value) => ("head" in value ? libHead(value.head) : libValue(value));
-const taggedState = (value) =>
-  value instanceof TensorHead ? headV(TruIdentifier[value.element], [...value.shape]) : taggedValue(value);
+/** A head of the library as the fixture tags it. */
+const headTagOf = (value) =>
+  value.ragged
+    ? headV(TruIdentifier[value.element], [...value.ragged.descriptor.sizes], value.ragged.offsets.map((list) => Array.from(list)))
+    : headV(TruIdentifier[value.element], [...value.shape]);
+const taggedState = (value) => (value instanceof TensorHead ? headTagOf(value) : taggedValue(value));
 
 /** Whether the library refuses the bytes. */
 async function refuses(read) {
@@ -3340,7 +3546,7 @@ async function addHeadReject(name, bytes, reason, stateIndex = null) {
   const refused =
     stateIndex === null
       ? (await refuses(() => Codec.parse(data))) && (await refuses(() => Codec.parseAsync(data, 0, null, undefined, null)))
-      : await refuses(() => Codec.parseNotificationAsync(data, 0, stateIndex, null, undefined, null));
+      : await refuses(() => Codec.parseNotificationAsync(data, 0, stateIndex, null, undefined, null, stateIndex !== 7));
   if (!refused) throw new Error(`headRejects/${name}: the library accepted it.`);
   checked++;
   headRejects.push({ name, hex: hex(data), stateIndex, reason });
@@ -4599,7 +4805,7 @@ const recordDefinition = (name) => ({
 });
 
 // Tagged values.
-const leaseV = (lease, element, shape) => ({ lease, head: { dtype: DTYPES[element], shape } });
+const leaseV = (lease, element, shape, offsets) => ({ lease, ...headV(element, shape, offsets) });
 const recordV = (name, fields) => ({ record: { typeDefId: RECORDS[name].typeDefId, fields } });
 const quantizedV = (fields) => ({
   record: {
@@ -4675,7 +4881,7 @@ function referenceMember(type, value) {
 }
 
 function referenceArgument(value) {
-  if ("lease" in value) return referenceHead(ELEMENT_OF_DTYPE[value.head.dtype], value.head.shape);
+  if ("lease" in value) return referenceAnyHead(value.head);
   if ("null" in value) return [0x00];
   if ("uint8" in value) return unsigned(BigInt(value.uint8));
   if ("uint32" in value) return unsigned(BigInt(value.uint32));
@@ -4731,7 +4937,7 @@ function libArgument(value) {
 
 /** What the library read, as a tagged value. */
 function taggedArgument(value) {
-  if (value instanceof LeaseRef) return leaseV(value.leaseId, TruIdentifier[value.head.element], [...value.head.shape]);
+  if (value instanceof LeaseRef) return { lease: value.leaseId, ...headTagOf(value.head) };
   if (value instanceof lib.QuantizedTensor)
     return quantizedV(
       Object.fromEntries(
@@ -4779,6 +4985,7 @@ function headsOf(value, argument, receiverParity) {
     returned: (lease.lease & 1) === receiverParity,
     dtype: lease.head.dtype,
     shape: lease.head.shape,
+    ...(lease.head.offsets ? { offsets: lease.head.offsets } : {}),
   });
   if ("lease" in value) return [head(value, null)];
   const members = "record" in value ? value.record.fields : "tuple" in value ? value.tuple.elements : [];
@@ -4805,8 +5012,7 @@ const libLeases = (leases) =>
     argument: lease.position.argument,
     member: lease.position.member,
     returned: lease.returned,
-    dtype: DTYPES[TruIdentifier[lease.head.element]],
-    shape: [...lease.head.shape],
+    ...(({ dtype, shape, offsets }) => (offsets ? { dtype, shape, offsets } : { dtype, shape }))(headTagOf(lease.head).head),
   }));
 
 /** The thrown message, or null when nothing is thrown. */
@@ -5156,7 +5362,9 @@ await addLeasedReply("quantized-scale-and-values-leased", {
 // a release), sent `from` the owner or the holder.
 
 const leaseReads = [];
-async function addLeaseRead(name, { leaseId, callbackId = 9 }, element, shape, offset, size, withReply = true) {
+async function addLeaseRead(name, { leaseId, callbackId = 9 }, element, raggedOrTensorShape, offset, size, withReply = true, offsets = null) {
+  // A lease of a ragged value reads its values tensor (docs/tensor-ragged.md, "Leases").
+  const shape = offsets ? raggedValuesShape(raggedOrTensorShape, offsets) : raggedOrTensorShape;
   if (!referenceFits(shape, offset, size)) throw new Error(`leaseReads/${name}: the region does not exist.`);
   const request = agree(
     `leaseReads/${name} (request)`,
@@ -5196,7 +5404,21 @@ async function addLeaseRead(name, { leaseId, callbackId = 9 }, element, shape, o
     region = hex(regionData);
   }
   checked++;
-  leaseReads.push({ name, kind: "read", leaseId, callbackId, dtype: DTYPES[element], shape, whole, offset, size, region, request, reply });
+  leaseReads.push({
+    name,
+    kind: "read",
+    leaseId,
+    callbackId,
+    dtype: DTYPES[element],
+    shape: raggedOrTensorShape,
+    ...(offsets ? { offsets } : {}),
+    whole,
+    offset,
+    size,
+    region,
+    request,
+    reply,
+  });
   return { request, reply };
 }
 
@@ -5605,7 +5827,12 @@ function addLeaseScript(name, { side, opened, leases = [], limits = { maximumAll
     name,
     side,
     opened,
-    leases: leases.map(({ leaseId, element, shape }) => ({ leaseId, dtype: DTYPES[element], shape })),
+    leases: leases.map(({ leaseId, element, shape, offsets }) => ({
+      leaseId,
+      dtype: DTYPES[element],
+      shape,
+      ...(offsets ? { offsets } : {}),
+    })),
     limits,
     steps,
     expect,
@@ -5943,7 +6170,13 @@ const qRecord = (fields) => ({ Axis: null, BlockSize: 0, Packing: 0, Scale: null
  * gives the bytes of an integer field written as some other TDU than its declared type (rule 0).
  */
 function referenceQuantized(record, raw = {}) {
-  const field = (tensor) => (tensor === null ? [0x00] : tensorValue(ELEMENT_OF_DTYPE[tensor.dtype], tensor.shape, bytesOf(tensor.data)));
+  // A field with `offsets` is a ragged value (docs/tensor-ragged.md, "Inside other values").
+  const field = (tensor) =>
+    tensor === null
+      ? [0x00]
+      : tensor.offsets
+        ? raggedValue(ELEMENT_OF_DTYPE[tensor.dtype], tensor.shape, tensor.offsets, bytesOf(tensor.data))
+        : tensorValue(ELEMENT_OF_DTYPE[tensor.dtype], tensor.shape, bytesOf(tensor.data));
   return tdu(
     TYPED,
     concat(
@@ -5960,7 +6193,12 @@ function referenceQuantized(record, raw = {}) {
 }
 
 function libQuantized(record) {
-  const field = (tensor) => (tensor === null ? null : tensorOfV(tensor));
+  const field = (tensor) =>
+    tensor === null
+      ? null
+      : tensor.offsets
+        ? libRagged(ELEMENT_OF_DTYPE[tensor.dtype], tensor.shape, tensor.offsets, bytesOf(tensor.data))
+        : tensorOfV(tensor);
   return new QuantizedTensor({
     Axis: record.Axis,
     BlockSize: record.BlockSize,
@@ -5975,7 +6213,17 @@ function libQuantized(record) {
 /** The record as the library read it, in the form of the fixture. */
 function taggedQuantized(value) {
   if (!(value instanceof QuantizedTensor)) throw new Error("A quantized vector reads as something else.");
-  const field = (tensor) => (tensor === null ? null : { dtype: DTYPES[TruIdentifier[tensor.element]], shape: [...tensor.shape], data: hex(tensor.toBytes()) });
+  const field = (tensor) =>
+    tensor === null
+      ? null
+      : tensor instanceof RaggedTensor
+        ? {
+            dtype: DTYPES[TruIdentifier[tensor.element]],
+            shape: [...tensor.shape],
+            offsets: tensor.offsets.map((list) => Array.from(list)),
+            data: hex(tensor.values.toBytes()),
+          }
+        : { dtype: DTYPES[TruIdentifier[tensor.element]], shape: [...tensor.shape], data: hex(tensor.toBytes()) };
   return {
     Axis: value.Axis,
     BlockSize: value.BlockSize,
@@ -6348,6 +6596,14 @@ for (const [name, bytes, message] of [
   quantizedRejects.push({ name, kind: "reference", hex: hex(bytes), message });
 }
 
+// Rule 1 for a ragged `Values` (docs/tensor-ragged.md, "Inside other values"): `Values` is declared
+// Dynamic, so a decoded record can hold one; it is named by its descriptor, the same in every library.
+addQuantizedReject(
+  "values-ragged",
+  { Scale: scalar(1), Values: { dtype: "int8", shape: [2, RAGGED], offsets: [[0, 1, 3]], data: hex(elements("Int8", [1, -2, 3])) } },
+  "`Values` must be a tensor of a quantized element type, not Ragged<Int8>[2,~].",
+);
+
 // ---- quantizedFields ------------------------------------------------------------
 
 // docs/tensor-quantized.md, rule 0 of "Validation": a record of a `quantized` entry with integer
@@ -6428,6 +6684,909 @@ addQuantizedField("packing-null", "packed-int4", { Packing: fieldTdu.null() }, {
 addQuantizedField("axis-int8-blocksize-uint64", "blocked-axis-1", { Axis: fieldTdu.int8(1), BlockSize: fieldTdu.uint64(4) }, { Axis: 1, BlockSize: 4n }, null);
 addQuantizedField("width-uint16", "packed-int4", { Width: fieldTdu.uint16(3) }, { Width: 3 }, null);
 
+// ---- raggedDescriptors (docs/tensor-ragged.md, "Type descriptor") ---------------
+//
+// A ragged descriptor alone: composed to `hex`, parsed back and printed as `text`. `shape` is null
+// for any rank.
+
+const raggedDescriptors = [];
+function addRaggedDescriptor(name, element, nullable, shape, text, expectedHex = null) {
+  const rank = shape === null ? null : shape.length;
+  const sizes = shape ?? [];
+  const reference = raggedDescriptor(element, nullable, rank, sizes);
+  if (expectedHex !== null && hex(reference) !== expectedHex.replace(/ /g, "").toLowerCase())
+    throw new Error(`raggedDescriptors/${name}: the reference is not the document's bytes.`);
+  if (raggedText(element, nullable, rank, sizes) !== text) throw new Error(`raggedDescriptors/${name}: the reference prints otherwise.`);
+  const tru = libRaggedDescriptor(element, nullable, rank, sizes);
+  const encoded = agree(`raggedDescriptors/${name}`, reference, tru.compose());
+  const parsed = Tru.parseSync(Uint8Array.from(reference), 0);
+  if (parsed.size !== reference.length || !(parsed.value instanceof TruRagged) || !tru.match(parsed.value) || parsed.value.nullable !== nullable)
+    throw new Error(`raggedDescriptors/${name}: does not parse back.`);
+  if (parsed.value.toString() !== text || tru.toString() !== text)
+    throw new Error(`raggedDescriptors/${name}: the library prints ${parsed.value.toString()}.`);
+  raggedDescriptors.push({ name, hex: encoded, text, element, nullable, shape });
+}
+
+addRaggedDescriptor("int32-any-rank", "Int32", false, null, "Ragged<Int32>", "4A 09 FF");
+addRaggedDescriptor("int32-free-ragged", "Int32", false, [null, RAGGED], "Ragged<Int32>[*,~]");
+addRaggedDescriptor("doc-example-int32-tokens-768", "Int32", false, [null, RAGGED, 768], "Ragged<Int32>[*,~,768]",
+  "4A 09 03 FF FF FF FF FE FF FF FF 00 03 00 00");
+addRaggedDescriptor("doc-example-int32-tokens-768-nullable", "Int32", true, [null, RAGGED, 768], "Ragged<Int32>[*,~,768]?",
+  "CA 09 03 FF FF FF FF FE FF FF FF 00 03 00 00");
+addRaggedDescriptor("float32-value-2-ragged-2", "Float32", false, [2, RAGGED, 2], "Ragged<Float32>[2,~,2]");
+addRaggedDescriptor("int32-two-ragged", "Int32", false, [null, RAGGED, RAGGED], "Ragged<Int32>[*,~,~]");
+addRaggedDescriptor("int32-uniform-before-ragged", "Int32", false, [null, 4, RAGGED], "Ragged<Int32>[*,4,~]");
+addRaggedDescriptor("int32-ragged-uniform-ragged", "Int32", false, [null, RAGGED, 4, RAGGED], "Ragged<Int32>[*,~,4,~]");
+addRaggedDescriptor("float16-rank-8", "Float16", false, [null, RAGGED, 2, 1, 2, 1, 2, RAGGED], "Ragged<Float16>[*,~,2,1,2,1,2,~]");
+addRaggedDescriptor("bool-fixed-rows", "Bool", false, [3, RAGGED], "Ragged<Bool>[3,~]");
+
+// ---- ragged (docs/tensor-ragged.md, "Value" and "JSON") ---------------------------
+//
+// A ragged value: composed to `hex`, parsed back, written as `json` and read from it. `dataHex` is
+// the elements as they travel. A value of 8-byte elements is read with its elements aligned.
+
+const ragged = [];
+function addRagged(name, element, shape, offsets, data, expectedHex = null) {
+  const reference = raggedValue(element, shape, offsets, data);
+  if (expectedHex !== null && hex(reference) !== expectedHex.replace(/ /g, "").toLowerCase())
+    throw new Error(`ragged/${name}: the reference is not the document's bytes.\n  ${hex(reference)}`);
+  const value = libRagged(element, shape, offsets, data);
+  const encoded = agree(`ragged/${name}`, reference, Codec.compose(value));
+  if (hex(value.compose()) !== encoded) throw new Error(`ragged/${name}: compose() writes other bytes.`);
+  const described = { element, shape, offsets, dataHex: hex(data) };
+  for (const read of [Codec.parse(Uint8Array.from(reference)), RaggedTensor.parse(Uint8Array.from(reference))]) {
+    if (JSON.stringify(describeRagged(read)) !== JSON.stringify(described)) throw new Error(`ragged/${name}: the library reads another value.`);
+    if (read.values.data.byteOffset % ELEMENTS[element][1] !== 0) throw new Error(`ragged/${name}: the elements are not aligned.`);
+  }
+  const json = raggedJsonText(element, shape, offsets, data);
+  if (JSON.stringify(value) !== json) throw new Error(`ragged/${name}: the library writes ${JSON.stringify(value)}.`);
+  if (hex(Codec.compose(RaggedTensor.fromJSON(JSON.parse(json)))) !== encoded) throw new Error(`ragged/${name}: the library reads the JSON otherwise.`);
+  checked++;
+  ragged.push({ name, element, shape, offsets, dataHex: hex(data), hex: encoded, json });
+}
+
+// One per element type, rows of 1 and 2 elements; the float ones hold a NaN with a payload and -0.0.
+const TWO_ROWS = {
+  Bool: [[1, 0, 1]],
+  UInt8: [[0, 255, 42]],
+  Int8: [[-128, 127, -1]],
+  UInt16: [[0, 65535, 0x1234]],
+  Int16: [[-32768, 32767, -1]],
+  UInt32: [[0, 0xffffffff, 42]],
+  Int32: [[-2147483648, 2147483647, -1]],
+  Float32: [[0x3fc00000, 0x7fc00001, 0x80000000], true],
+  UInt64: [[0n, 2n ** 64n - 1n, 42n]],
+  Int64: [[-(2n ** 63n), 2n ** 63n - 1n, -1n]],
+  Float64: [[0x3ff8000000000000n, 0x7ff8000000000001n, 0x8000000000000000n], true],
+  Float16: [[0x3e00, 0x7e01, 0x8000]],
+  BFloat16: [[0x3fc0, 0x7fc1, 0x8000]],
+  Float8E4M3: [[0x3c, 0xff, 0x80]],
+  Float8E5M2: [[0x3e, 0x7d, 0x80]],
+};
+for (const element of ELEMENT_NAMES) {
+  const [values, bits = false] = TWO_ROWS[element];
+  addRagged(`${element.toLowerCase()}-two-rows`, element, [2, RAGGED], [[0, 1, 3]], elements(element, values, bits));
+}
+// The examples under "Value", byte for byte.
+addRagged("doc-example-int32", "Int32", [2, RAGGED], [[0, 3, 4]], int32s(1, 2, 3, 4),
+  "88 27 4A 09 02 02 00 00 00 FE FF FF FF 00 00 00 00 03 00 00 00 04 00 00 00 01 00 00 00 02 00 00 00 03 00 00 00 04 00 00 00");
+addRagged("doc-example-float32-tokens", "Float32", [2, RAGGED, 2], [[0, 2, 3]], elements("Float32", [0.5, 0.25, 1, 2, 3, 4]),
+  "88 33 4A 0A 03 02 00 00 00 FE FF FF FF 02 00 00 00 00 00 00 00 02 00 00 00 03 00 00 00 " +
+    "00 00 00 3F 00 00 80 3E 00 00 80 3F 00 00 00 40 00 00 40 40 00 00 80 40");
+addRagged("empty-batch", "Int32", [0, RAGGED], [[0]], [], "88 0F 4A 09 02 00 00 00 00 FE FF FF FF 00 00 00 00");
+addRagged("empty-row", "Int32", [3, RAGGED], [[0, 2, 2, 3]], int32s(1, 2, 3),
+  "88 27 4A 09 02 03 00 00 00 FE FF FF FF 00 00 00 00 02 00 00 00 02 00 00 00 03 00 00 00 01 00 00 00 02 00 00 00 03 00 00 00");
+addRagged("all-rows-empty", "Int32", [3, RAGGED], [[0, 0, 0, 0]], []);
+addRagged("single-row", "Int32", [1, RAGGED], [[0, 3]], int32s(7, 8, 9));
+addRagged("nested-two-ragged", "Int32", [2, RAGGED, RAGGED], [[0, 2, 3], [0, 2, 3, 6]], int32s(1, 2, 3, 4, 5, 6),
+  "88 43 4A 09 03 02 00 00 00 FE FF FF FF FE FF FF FF 00 00 00 00 02 00 00 00 03 00 00 00 " +
+    "00 00 00 00 02 00 00 00 03 00 00 00 06 00 00 00 " +
+    "01 00 00 00 02 00 00 00 03 00 00 00 04 00 00 00 05 00 00 00 06 00 00 00");
+// A document with no sentences, and a document whose first sentence has no tokens.
+addRagged("nested-empty-inner", "Int32", [2, RAGGED, RAGGED], [[0, 0, 2], [0, 0, 2]], int32s(1, 2));
+addRagged("uniform-before-ragged", "Int32", [2, 2, RAGGED], [[0, 1, 1, 3, 4]], int32s(1, 2, 3, 4),
+  "88 33 4A 09 03 02 00 00 00 02 00 00 00 FE FF FF FF 00 00 00 00 01 00 00 00 01 00 00 00 03 00 00 00 04 00 00 00 " +
+    "01 00 00 00 02 00 00 00 03 00 00 00 04 00 00 00");
+addRagged("ragged-uniform-ragged", "Int32", [2, RAGGED, 4, RAGGED], [[0, 1, 2], [0, 1, 1, 3, 4, 4, 4, 5, 8]], int32s(1, 2, 3, 4, 5, 6, 7, 8));
+addRagged("rank-8", "Int32", [1, RAGGED, 1, 1, 1, 1, 1, RAGGED], [[0, 2], [0, 1, 3]], int32s(1, 2, 3));
+
+const raggedEntry = (name) => ragged.find((entry) => entry.name === name);
+if (raggedEntry("float64-two-rows").offsets[0].length % 2 !== 1)
+  throw new Error("ragged/float64-two-rows: its elements have to start at an odd multiple of 4.");
+
+// ---- raggedRejects (docs/tensor-ragged.md, "Type descriptor", "Validation of a value") ----
+//
+// `kind` "descriptor": the bytes of a type descriptor alone, handed to the TRU parser. `kind`
+// "value": one complete TDU, handed to the value parser. Each is refused with `message`, word for
+// word.
+
+const raggedRejects = [];
+function addRaggedReject(name, kind, bytes, message, expectedHex = null) {
+  if (expectedHex !== null && hex(bytes) !== expectedHex.replace(/ /g, "").toLowerCase())
+    throw new Error(`raggedRejects/${name}: the bytes are not the document's.\n  ${hex(bytes)}`);
+  const said =
+    kind === "descriptor"
+      ? thrownNow(() => Tru.parseSync(Uint8Array.from(bytes), 0))
+      : thrownNow(() => Codec.parse(Uint8Array.from(bytes)));
+  if (said !== message) throw new Error(`raggedRejects/${name}: the library says ${said}.`);
+  if (kind === "value" && thrownNow(() => RaggedTensor.parse(Uint8Array.from(bytes))) === null)
+    throw new Error(`raggedRejects/${name}: RaggedTensor.parse reads it.`);
+  checked++;
+  raggedRejects.push({ name, kind, hex: hex(bytes), message });
+}
+
+const RANK_MESSAGE = (rank) => `Ragged tensor rank ${rank} is outside 2 to 8.`;
+const TRUNCATED_RAGGED = "Truncated ragged tensor type descriptor.";
+const ragged2 = raggedDescriptor("Int32", false, 2, [2, RAGGED]);
+// Rules 1 to 8 of "Type descriptor".
+addRaggedReject("rank-0", "descriptor", [0x4a, 0x09, 0x00], RANK_MESSAGE(0));
+addRaggedReject("rank-1", "descriptor", [0x4a, 0x09, 0x01, ...u32(2)], RANK_MESSAGE(1));
+addRaggedReject("rank-9", "descriptor", [0x4a, 0x09, 0x09, ...u32(1), ...u32(0xfffffffe), ...repeat(u32(1), 7)], RANK_MESSAGE(9));
+addRaggedReject("dimension-0-ragged", "descriptor", raggedDescriptor("Int32", false, 2, [RAGGED, RAGGED]),
+  "Dimension 0 of a ragged tensor cannot be ragged.");
+addRaggedReject("no-ragged-dimension", "descriptor", raggedDescriptor("Int32", false, 2, [null, 3]),
+  "A ragged tensor has at least one ragged dimension.");
+addRaggedReject("nullable-element", "descriptor", [0x4a, 0x89, 0x02, ...u32(0xffffffff), ...u32(0xfffffffe)],
+  "A tensor element type cannot be nullable.");
+addRaggedReject("string-element", "descriptor", [0x4a, 0x12, 0x02, ...u32(0xffffffff), ...u32(0xfffffffe)],
+  "TRU 0x12 is not a tensor element type.");
+// A ragged descriptor is no tensor element: the message .NET adopts with this design.
+addRaggedReject("ragged-as-tensor-element", "descriptor", [0x49, 0x4a, 0x01, ...u32(2)], "TRU 0x4a is not a tensor element type.");
+addRaggedReject("truncated-descriptor", "descriptor", raggedDescriptor("Int32", false, 3, [null, RAGGED, 768]).slice(0, -2), TRUNCATED_RAGGED,
+  "4A 09 03 FF FF FF FF FE FF FF FF 00 03");
+addRaggedReject("truncated-before-the-rank", "descriptor", [0x4a, 0x09], TRUNCATED_RAGGED);
+addRaggedReject("truncated-sizes-dimension-0-ragged", "descriptor", [0x4a, 0x09, 0x02, ...u32(0xfffffffe)], TRUNCATED_RAGGED);
+addRaggedReject("rank-1-with-a-ragged-size", "descriptor", [0x4a, 0x09, 0x01, ...u32(0xfffffffe)], RANK_MESSAGE(1));
+// Rules 1 and 3 to 5 of "Validation of a value". Rule 2, the allocation limit, has each library's own text.
+addRaggedReject("free-size-in-value", "value", tdu(TYPED, concat(raggedDescriptor("Int32", false, 2, [null, RAGGED]), u32(0))),
+  "A ragged tensor value needs a descriptor with a fixed rank and fixed sizes; received Ragged<Int32>[*,~].");
+addRaggedReject("free-rank-in-value", "value", tdu(TYPED, concat(raggedDescriptor("Int32", false, null, []), u32(0))),
+  "A ragged tensor value needs a descriptor with a fixed rank and fixed sizes; received Ragged<Int32>.");
+addRaggedReject("offsets-truncated", "value", tdu(TYPED, concat(ragged2, u32(0), u32(3))),
+  "Ragged<Int32>[2,~] needs 3 offsets for dimension 1; 2 fit in the rest of the content.");
+addRaggedReject("nested-offsets-truncated", "value",
+  tdu(TYPED, concat(raggedDescriptor("Int32", false, 3, [2, RAGGED, RAGGED]), [0, 2, 3].flatMap(u32), [0, 2].flatMap(u32))),
+  "Ragged<Int32>[2,~,~] needs 4 offsets for dimension 2; 2 fit in the rest of the content.");
+addRaggedReject("first-offset-not-zero", "value", tdu(TYPED, concat(ragged2, [1, 3, 4].flatMap(u32), int32s(1, 2, 3, 4))),
+  "Offsets of dimension 1 start at 1, not 0.");
+addRaggedReject("offsets-decrease", "value",
+  tdu(TYPED, concat(raggedDescriptor("Int32", false, 2, [3, RAGGED]), [0, 5, 3, 6].flatMap(u32), int32s(1, 2, 3, 4, 5, 6))),
+  "Offsets of dimension 1 decrease at entry 2: 3 after 5.");
+addRaggedReject("offset-above-the-largest", "value", tdu(TYPED, concat(raggedDescriptor("Int8", false, 2, [1, RAGGED]), u32(0), u32(0xffffffff))),
+  "Offsets of dimension 1 reach 4294967295 at entry 1; an offset is at most 4294967294.",
+  "88 13 4A 04 02 01 00 00 00 FE FF FF FF 00 00 00 00 FF FF FF FF");
+addRaggedReject("content-one-element-short", "value", tdu(TYPED, concat(ragged2, [0, 3, 4].flatMap(u32), int32s(1, 2, 3))),
+  "Ragged<Int32>[2,~] with these offsets requires 28 content bytes; 24 follow the descriptor.");
+addRaggedReject("content-one-byte-long", "value", tdu(TYPED, concat(ragged2, [0, 3, 4].flatMap(u32), int32s(1, 2, 3, 4), [0])),
+  "Ragged<Int32>[2,~] with these offsets requires 28 content bytes; 29 follow the descriptor.");
+addRaggedReject("head-outside-head-position", "value", tdu(TYPED, concat(ragged2, [0, 3, 4].flatMap(u32))),
+  "Ragged<Int32>[2,~] has 4 elements; only its offsets follow the descriptor.");
+addRaggedReject("rows-product-overflow", "value",
+  tdu(TYPED, concat(raggedDescriptor("Int32", false, 4, [4294967293, 4294967293, 4294967293, RAGGED]), u32(0))),
+  "Ragged<Int32>[4294967293,4294967293,4294967293,~] needs 18446744073709551615 offsets for dimension 3; 1 fit in the rest of the content.",
+  "88 17 4A 09 04 FD FF FF FF FD FF FF FF FD FF FF FF FE FF FF FF 00 00 00 00");
+addRaggedReject("content-bytes-overflow", "value",
+  tdu(TYPED, concat(raggedDescriptor("Float64", false, 4, [1, RAGGED, 4294967293, 4294967293]), u32(0), u32(1), new Array(8).fill(0))),
+  "Ragged<Float64>[1,~,4294967293,4294967293] with these offsets requires 18446744073709551615 content bytes; 16 follow the descriptor.",
+  "88 23 4A 0D 04 01 00 00 00 FE FF FF FF FD FF FF FF FD FF FF FF 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00");
+
+// ---- raggedAccepts (docs/tensor-ragged.md, "Type descriptor", "Shape validation") ----
+//
+// `declared` is the bytes of a declared type, `value` one complete TDU. `message` is the tail of
+// the shape-check message, or null when the declaration accepts the value.
+
+const raggedAccepts = [];
+function addRaggedAccept(name, declaredBytes, valueBytes, message) {
+  const declared = Tru.parseSync(Uint8Array.from(declaredBytes), 0).value;
+  const value = Codec.parse(Uint8Array.from(valueBytes));
+  const said = describeTensorMismatch(declared, value);
+  if (said !== message) throw new Error(`raggedAccepts/${name}: the library says ${said}.`);
+  // The member boundary refuses exactly what the shape check refuses, on both sides.
+  for (const receive of [false, true]) {
+    const refused = thrownNow(() => castToDeclared(declared, value, () => "The value", receive));
+    if (message === null ? refused !== null : refused !== `The value ${message}`)
+      throw new Error(`raggedAccepts/${name}: the boundary says ${refused}.`);
+  }
+  checked++;
+  raggedAccepts.push({ name, declared: hex(declaredBytes), value: hex(valueBytes), accepted: message === null, message });
+}
+
+const docInt32 = bytesOf(raggedEntry("doc-example-int32").hex);
+const docTokens = bytesOf(raggedEntry("doc-example-float32-tokens").hex);
+addRaggedAccept("free-rank", raggedDescriptor("Int32", false, null, []), docInt32, null);
+addRaggedAccept("free-rows", raggedDescriptor("Int32", false, 2, [null, RAGGED]), docInt32, null);
+addRaggedAccept("fixed-768", raggedDescriptor("Float32", false, 3, [null, RAGGED, 768]),
+  raggedValue("Float32", [2, RAGGED, 768], [[0, 1, 1]], elements("Float32", Array.from({ length: 768 }, (_, i) => i / 4))), null);
+addRaggedAccept("wrong-uniform-size", raggedDescriptor("Float32", false, 3, [null, RAGGED, 768]), docTokens,
+  "is declared Ragged<Float32>[*,~,768] and cannot hold Ragged<Float32>[2,~,2].");
+addRaggedAccept("ragged-position-differs", raggedDescriptor("Int32", false, 3, [null, 2, RAGGED]),
+  raggedValue("Int32", [2, RAGGED, 2], [[0, 1, 2]], int32s(1, 2, 3, 4)),
+  "is declared Ragged<Int32>[*,2,~] and cannot hold Ragged<Int32>[2,~,2].");
+addRaggedAccept("rank-differs", raggedDescriptor("Int32", false, 3, [null, RAGGED, RAGGED]), docInt32,
+  "is declared Ragged<Int32>[*,~,~] and cannot hold Ragged<Int32>[2,~].");
+addRaggedAccept("element-differs", raggedDescriptor("Int64", false, 2, [null, RAGGED]), docInt32,
+  "is declared Ragged<Int64>[*,~] and cannot hold Ragged<Int32>[2,~].");
+addRaggedAccept("tensor-for-ragged", raggedDescriptor("Int32", false, 2, [null, RAGGED]), tensorValue("Int32", [2, 3], int32s(1, 2, 3, 4, 5, 6)),
+  "is declared Ragged<Int32>[*,~] and cannot hold Tensor<Int32>[2,3].");
+addRaggedAccept("ragged-for-tensor", descriptor("Int32", false, 2, [null, null]), docInt32,
+  "is declared Tensor<Int32>[*,*] and cannot hold Ragged<Int32>[2,~].");
+addRaggedAccept("dynamic", [0x01], docInt32, null);
+addRaggedAccept("null-for-nullable", raggedDescriptor("Int32", true, 2, [null, RAGGED]), [0x00], null);
+
+// ---- raggedJson (docs/tensor-ragged.md, "JSON") ---------------------------------
+//
+// `nested`: nested arrays read against `declared` (the bytes of a declared type) as the value
+// `hex`. `read`: an object no writer produces that a reader takes. `reject`: JSON a reader told
+// `declared` refuses; `reason` says why and is not pinned as text, as in jsonRejects.
+
+const raggedJson = [];
+function addRaggedJsonNested(name, declaredBytes, json, valueHex) {
+  const declared = Tru.parseSync(Uint8Array.from(declaredBytes), 0).value;
+  const read = RaggedTensor.fromJSON(JSON.parse(json), declared);
+  if (hex(Codec.compose(read)) !== valueHex) throw new Error(`raggedJson/${name}: the library reads ${read.toString()}.`);
+  checked++;
+  raggedJson.push({ name, kind: "nested", declared: hex(declaredBytes), json, hex: valueHex });
+}
+function addRaggedJsonRead(name, json, valueHex) {
+  const read = RaggedTensor.fromJSON(JSON.parse(json));
+  if (hex(Codec.compose(read)) !== valueHex) throw new Error(`raggedJson/${name}: the library reads ${read.toString()}.`);
+  checked++;
+  raggedJson.push({ name, kind: "read", json, hex: valueHex });
+}
+// What the library's refusal says for each reject, so that each is refused for its reason.
+const RAGGED_JSON_REFUSALS = {
+  "object-offsets-missing": /no "offsets" member/,
+  "object-offsets-wrong-count": /needs 3 offsets for dimension 1; 2 are given/,
+  "object-offsets-not-from-zero": /start at 1, not 0/,
+  "object-offsets-decrease": /decrease at entry 2/,
+  "object-offset-not-an-integer": /is 1\.5; an offset is an integer/,
+  "object-offset-out-of-range": /is 4294967295; an offset is an integer from 0 to 4294967294/,
+  "object-rank-9": /rank 9 is outside 2 to 8/,
+  "object-no-ragged-dimension": /at least one ragged dimension/,
+  "object-shape-ragged-dimension-0": /Dimension 0 of a ragged tensor cannot be ragged/,
+  "nested-free-rank": /known rank/,
+  "nested-uniform-dimension-differs": /item \[1,0\] has 3 entries where dimension 2 is 2/,
+  "object-dtype-differs": /dtype "int32" where "int64" is declared/,
+  "object-data-length": /has 4 elements, 16 bytes; 12 are given/,
+  "nested-free-uniform-without-items": /dimension 2 has no item to take its size from/,
+};
+function addRaggedJsonReject(name, declaredBytes, json, reason) {
+  const declared = Tru.parseSync(Uint8Array.from(declaredBytes), 0).value;
+  const said = thrownNow(() => RaggedTensor.fromJSON(JSON.parse(json), declared));
+  if (said === null) throw new Error(`raggedJson/${name}: the library reads it.`);
+  if (!RAGGED_JSON_REFUSALS[name].test(said)) throw new Error(`raggedJson/${name}: the library refuses it with ${said}`);
+  checked++;
+  raggedJson.push({ name, kind: "reject", declared: hex(declaredBytes), json, reason });
+}
+
+const INT32_ROWS = raggedDescriptor("Int32", false, 2, [null, RAGGED]);
+const docInt32Json = raggedEntry("doc-example-int32").json;
+addRaggedJsonNested("nested-int32-two-rows", INT32_ROWS, "[[1,2,3],[4]]", raggedEntry("doc-example-int32").hex);
+addRaggedJsonNested("nested-empty-batch", INT32_ROWS, "[]", raggedEntry("empty-batch").hex);
+addRaggedJsonNested("nested-empty-row", INT32_ROWS, "[[1,2],[],[3]]", raggedEntry("empty-row").hex);
+addRaggedJsonNested("nested-two-ragged", raggedDescriptor("Int32", false, 3, [null, RAGGED, RAGGED]), "[[[1,2],[3]],[[4,5,6]]]",
+  raggedEntry("nested-two-ragged").hex);
+addRaggedJsonNested("nested-tokens-by-2", raggedDescriptor("Float32", false, 3, [null, RAGGED, 2]), "[[[0.5,0.25],[1,2]],[[3,4]]]",
+  raggedEntry("doc-example-float32-tokens").hex);
+addRaggedJsonRead("object-members-any-order",
+  '{"data":"AQAAAAIAAAADAAAABAAAAA==","offsets":[[0,3,4]],"unknown":true,"shape":[2,null],"dtype":"int32"}',
+  raggedEntry("doc-example-int32").hex);
+const withMembers = (members) => JSON.stringify({ ...JSON.parse(docInt32Json), ...members });
+addRaggedJsonReject("object-offsets-missing", INT32_ROWS, '{"dtype":"int32","shape":[2,null],"data":"AQAAAAIAAAADAAAABAAAAA=="}',
+  "An object without offsets is a tensor; a declared ragged member refuses it.");
+addRaggedJsonReject("object-offsets-wrong-count", INT32_ROWS, withMembers({ offsets: [[0, 4]] }), "Dimension 1 of [2,~] needs 3 offsets; 2 are given.");
+addRaggedJsonReject("object-offsets-not-from-zero", INT32_ROWS, withMembers({ offsets: [[1, 3, 4]] }), "The offsets do not start at 0.");
+addRaggedJsonReject("object-offsets-decrease", INT32_ROWS, withMembers({ shape: [3, null], offsets: [[0, 3, 2, 4]] }), "The offsets decrease.");
+addRaggedJsonReject("object-offset-not-an-integer", INT32_ROWS, withMembers({ offsets: [[0, 1.5, 4]] }), "An offset is an integer.");
+addRaggedJsonReject("object-offset-out-of-range", INT32_ROWS, withMembers({ shape: [1, null], offsets: [[0, 4294967295]], data: "" }),
+  "An offset is at most 4294967294.");
+addRaggedJsonReject("object-rank-9", INT32_ROWS, withMembers({ shape: [1, null, 1, 1, 1, 1, 1, 1, 1], offsets: [[0, 4]] }),
+  "A ragged tensor has 2 to 8 dimensions.");
+addRaggedJsonReject("object-no-ragged-dimension", INT32_ROWS, withMembers({ shape: [2, 2], offsets: [] }),
+  "A ragged tensor has at least one ragged dimension.");
+addRaggedJsonReject("object-shape-ragged-dimension-0", INT32_ROWS, withMembers({ shape: [null, 2], offsets: [[0]] }),
+  "Dimension 0 of a ragged tensor cannot be ragged.");
+addRaggedJsonReject("nested-free-rank", raggedDescriptor("Int32", false, null, []), "[[1,2,3],[4]]",
+  "Nested arrays do not say which dimensions are ragged; a declaration with a free rank refuses them.");
+addRaggedJsonReject("nested-uniform-dimension-differs", raggedDescriptor("Int32", false, 3, [null, RAGGED, 2]), "[[[1,2],[3,4]],[[5,6,7]]]",
+  "item [1,0] has 3 entries where dimension 2 is 2");
+addRaggedJsonReject("object-dtype-differs", raggedDescriptor("Int64", false, 2, [null, RAGGED]), docInt32Json,
+  "The dtype is int32 where Int64 is declared; element types are never converted.");
+addRaggedJsonReject("object-data-length", INT32_ROWS, withMembers({ data: "AQAAAAIAAAADAAAA" }),
+  "The data holds 3 elements where the offsets give 4.");
+addRaggedJsonReject("nested-free-uniform-without-items", raggedDescriptor("Float32", false, 3, [null, RAGGED, null]), "[[],[]]",
+  "dimension 2 has no item to take its size from");
+
+// ---- raggedCasting (docs/tensor-ragged.md, "Casting") -----------------------------
+//
+// A value given where `declared` (the bytes of a declared type) is declared, on the sender and on
+// the receiver: `hex` is the ragged value an accepted one becomes, `message` the part of a refusal
+// every library writes alike: the reason of rule 2r or of the refusal of a ragged value for a
+// list, or the tail of the shape-check message. `value` is plain JSON for lists and numbers,
+// `{"tensor": {dtype, shape, data}}` for a tensor and `{"ragged": {dtype, shape, offsets, data}}`
+// for a ragged value.
+
+const raggedCasting = [];
+function castingValue(value) {
+  if (Array.isArray(value)) return value.map(castingValue);
+  if (value !== null && typeof value === "object") {
+    if ("tensor" in value) return tensorOfV(value.tensor);
+    const { dtype, shape, offsets, data } = value.ragged;
+    return libRagged(ELEMENT_OF_DTYPE[dtype], shape, offsets, bytesOf(data));
+  }
+  return value;
+}
+function addRaggedCast(name, declaredBytes, value, valueHex, message) {
+  const declared = Tru.parseSync(Uint8Array.from(declaredBytes), 0).value;
+  const start = "Argument `ids` of `Embed`";
+  for (const receive of [false, true]) {
+    let result;
+    let said = null;
+    try {
+      result = castToDeclared(declared, castingValue(value), () => start, receive);
+    } catch (error) {
+      said = error.message;
+    }
+    if (message === null) {
+      if (said !== null || !(result instanceof RaggedTensor) || hex(Codec.compose(result)) !== valueHex)
+        throw new Error(`raggedCasting/${name}: the library gives ${said ?? String(result)}.`);
+    } else {
+      const expected = message.startsWith("is declared ") ? `${start} ${message}` : null;
+      if (said === null || (expected !== null ? said !== expected : !said.startsWith(`${start} is declared `) || !said.endsWith(`: ${message}.`)))
+        throw new Error(`raggedCasting/${name}: the library says ${said}.`);
+    }
+  }
+  checked++;
+  raggedCasting.push({ name, declared: hex(declaredBytes), value, hex: valueHex, message });
+}
+
+const raggedTag = (element, shape, offsets, data) => ({ ragged: { dtype: DTYPES[element], shape, offsets, data: hex(data) } });
+addRaggedCast("list-of-lists", INT32_ROWS, [[101, 7592, 102], [101, 102]],
+  hex(raggedValue("Int32", [2, RAGGED], [[0, 3, 5]], int32s(101, 7592, 102, 101, 102))), null);
+addRaggedCast("list-of-tensors", raggedDescriptor("Int32", false, 3, [null, RAGGED, 2]),
+  [{ tensor: qTensor("Int32", [2, 2], [1, 2, 3, 4]) }, { tensor: qTensor("Int32", [1, 2], [5, 6]) }],
+  hex(raggedValue("Int32", [2, RAGGED, 2], [[0, 2, 3]], int32s(1, 2, 3, 4, 5, 6))), null);
+addRaggedCast("nested-lists-two-ragged", raggedDescriptor("Int32", false, 3, [null, RAGGED, RAGGED]), [[[1, 2], [3]], [[4, 5, 6]]],
+  raggedEntry("nested-two-ragged").hex, null);
+addRaggedCast("free-uniform-from-the-first-item", raggedDescriptor("Int32", false, 3, [null, RAGGED, null]), [[], [[1, 2, 3]]],
+  hex(raggedValue("Int32", [2, RAGGED, 3], [[0, 0, 1]], int32s(1, 2, 3))), null);
+addRaggedCast("list-of-lists-wrong-uniform", raggedDescriptor("Int32", false, 3, [null, RAGGED, 2]), [[[1, 2], [3, 4]], [[5, 6, 7]]], null,
+  "item [1,0] has 3 entries where dimension 2 is 2");
+addRaggedCast("row-not-a-list", INT32_ROWS, [[1, 2], 3], null, "item [1] is not a list");
+addRaggedCast("null-item", INT32_ROWS, [[1, 2], null], null, "item [1] is null");
+addRaggedCast("free-uniform-without-items", raggedDescriptor("Float32", false, 3, [null, RAGGED, null]), [[], []], null,
+  "dimension 2 has no item to take its size from");
+addRaggedCast("tensor-not-converted", INT32_ROWS, { tensor: qTensor("Int32", [2, 3], [1, 2, 3, 4, 5, 6]) }, null,
+  "is declared Ragged<Int32>[*,~] and cannot hold Tensor<Int32>[2,3].");
+addRaggedCast("ragged-for-list-of-lists", [LIST_DESCRIPTOR, LIST_DESCRIPTOR, 0x09], raggedTag("Int32", [2, RAGGED], [[0, 3, 4]], int32s(1, 2, 3, 4)), null,
+  "a ragged value converts to no list");
+
+// ---- ragged values in the existing sections (docs/tensor-ragged.md, "Conformance") ----------
+//
+// An entry whose value is ragged has its section's form with `shape` writing a ragged dimension
+// as "~" and `offsets` holding the offsets; where the section addresses a region, the region
+// members address the values tensor, which a reader derives from `shape` and `offsets`.
+
+const { planLeases, raggedRowsRegion, raggedLengthMismatch, raggedRegionValueMessage } = lib;
+
+const TOKENS = { element: "Int32", shape: [2, RAGGED], offsets: [[0, 3, 4]] };
+const TOKENS_DATA = int32s(101, 7592, 102, 103);
+const CALL_HEAD = { element: "Float32", shape: [2, RAGGED, 1024], offsets: [[0, 1500, 4000]] };
+/** The describing start of a region message of a ragged value: `Ragged<Int32>[2,~] with values Tensor<Int32>[4]`. */
+const withValues = ({ element, shape, offsets }) =>
+  `${raggedText(element, false, shape.length, shape.map((size) => (size === RAGGED ? RAGGED : size)))} with values ` +
+  `Tensor<${element}>[${raggedValuesShape(shape, offsets).join(",")}]`;
+
+// heads: a ragged head alone (position value) and as the value of a PropertyModified.
+{
+  const { element, shape, offsets } = CALL_HEAD;
+  const reference = referenceRaggedHead(element, shape, offsets);
+  const head = libHead(headV(element, shape, offsets).head);
+  const encoded = agree("heads/ragged-float32-head", reference, Codec.compose(head));
+  if (encoded !== "881b4a0a0302000000feffffff0004000000000000dc050000a00f0000")
+    throw new Error(`heads/ragged-float32-head: the document's head is not ${encoded}.`);
+  const valuesShape = raggedValuesShape(shape, offsets);
+  const byteLength = product(valuesShape) * ELEMENTS[element][1];
+  const data = Uint8Array.from(reference);
+  const state = (await Codec.parseStateAsync(data, 0, null, undefined, null)).value;
+  if (!(state instanceof TensorHead) || !same(taggedState(state), headV(element, shape, offsets)) || state.byteLength !== byteLength)
+    throw new Error("heads/ragged-float32-head: does not read back.");
+  if (state.toString() !== "Ragged<Float32>[2,~,1024]" || state.descriptor.toString() !== "Tensor<Float32>[4000,1024]")
+    throw new Error(`heads/ragged-float32-head: the library names it ${state} with values ${state.descriptor}.`);
+  // Where a value is expected the same bytes are refused, by rule 4.
+  if (!(await refuses(() => Codec.parse(data))) || !(await refuses(() => Codec.parseAsync(data, 0, null, undefined, null))))
+    throw new Error("heads/ragged-float32-head: the library read a head as a value.");
+  checked++;
+  heads.push({ name: "ragged-float32-head", position: "value", dtype: DTYPES[element], shape, offsets, byteLength, hex: encoded });
+}
+{
+  const name = "ragged-head-property-modified";
+  const { element, shape, offsets } = CALL_HEAD;
+  const entry = whole(7, "9", 3);
+  const { action, resourceId, generation, revision, recordedAt, index } = entry;
+  const reference = concat(
+    [0x20 | action],
+    tdu(
+      LIST,
+      concat(
+        unsigned(BigInt(resourceId)),
+        tdu(RAW_DATA, bytesOf(generation)),
+        unsigned(BigInt(revision)),
+        referenceDate(recordedAt),
+        unsigned(BigInt(index)),
+        referenceRaggedHead(element, shape, offsets),
+      ),
+    ),
+  );
+  const head = libHead(headV(element, shape, offsets).head);
+  const body = Codec.compose([uint32(resourceId), Uint8Array.from(bytesOf(generation)), u64(BigInt(revision)), new Date(recordedAt), u16(index), head]);
+  const composed = new Uint8Array(1 + body.length);
+  composed[0] = 0x20 | action;
+  composed.set(body, 1);
+  const packet = agree(`heads/${name}`, reference, composed);
+  const parsed = await Codec.parseNotificationAsync(Uint8Array.from(reference), 1, 5, null, undefined, null, true);
+  if (parsed.length !== 6 || !(parsed[5] instanceof TensorHead) || !same(taggedState(parsed[5]), headV(element, shape, offsets)))
+    throw new Error(`heads/${name}: does not parse back.`);
+  if (!(await refuses(() => Codec.parse(Uint8Array.from(reference), 1)))) throw new Error(`heads/${name}: a value parser read the packet.`);
+  checked++;
+  heads.push({ name, position: "propertyModified", ...entry, dtype: DTYPES[element], shape, offsets, packet });
+}
+
+// headRejects: a ragged head in a list, and as the Value of a region notification (allowRagged false).
+{
+  const head = referenceRaggedHead(TOKENS.element, TOKENS.shape, TOKENS.offsets);
+  const reason = "Ragged<Int32>[2,~] has 4 elements; only its offsets follow the descriptor.";
+  const said = await thrown(() => Codec.parse(Uint8Array.from(head)));
+  if (said !== reason) throw new Error(`headRejects: the library refuses a ragged head with ${JSON.stringify(said)}.`);
+  await addHeadReject("ragged-head-in-list", tdu(LIST, concat(unsigned(1n), head)), reason);
+  const bytes = tdu(LIST, concat(notificationStart, unsigned(0n), unsigned(1n), referenceUInt32List([0]), head));
+  // The same bytes with a ragged head allowed there would read; the reader of a region notification does not allow it.
+  if (await refuses(() => Codec.parseNotificationAsync(Uint8Array.from(bytes), 0, 7, null, undefined, null, true)))
+    throw new Error("headRejects/ragged-head-as-the-value-of-a-region-notification: not a head where one is allowed.");
+  await addHeadReject("ragged-head-as-the-value-of-a-region-notification", bytes, reason, 7);
+}
+
+// regions: a region of the values tensor, by RaggedTensor's copyRegion and assignRegion.
+{
+  const name = "ragged-values-region";
+  const element = "Int32";
+  const shape = [3, RAGGED, 2];
+  const offsets = [[0, 2, 3, 5]];
+  const valuesShape = raggedValuesShape(shape, offsets);
+  const [offset, size] = [[1, 0], [3, 2]];
+  const width = ELEMENTS[element][1];
+  const wholeData = filled(element, valuesShape);
+  const positions = referencePositions(valuesShape, offset, size);
+  const patch = filled(element, size, 100);
+  const region = new Uint8Array(positions.length * width);
+  const after = Uint8Array.from(wholeData);
+  positions.forEach((position, at) => {
+    region.set(wholeData.subarray(position * width, (position + 1) * width), at * width);
+    after.set(patch.subarray(at * width, (at + 1) * width), position * width);
+  });
+  const value = libRagged(element, shape, offsets, wholeData);
+  const copied = value.copyRegion(offset, size);
+  agree(`regions/${name} (copy)`, region, copied.toBytes());
+  value.assignRegion(new TensorRegion(offset, libTensor(element, size, patch)));
+  agree(`regions/${name} (assign)`, after, value.values.toBytes());
+  if (!same(describeRagged(value).offsets, offsets)) throw new Error(`regions/${name}: a region changed the offsets.`);
+  agree(`regions/${name} (copy after assign)`, region, copied.toBytes());
+  regions.push({
+    name,
+    dtype: DTYPES[element],
+    shape,
+    offsets,
+    offset,
+    size,
+    whole: hex(wholeData),
+    region: hex(region),
+    patch: hex(patch),
+    after: hex(after),
+  });
+}
+
+// regionRejects: one past the edge of the values tensor.
+{
+  const name = "ragged-one-past-the-edge";
+  const { element, shape, offsets } = TOKENS;
+  const [offset, size] = [[3], [2]];
+  const message = `${withValues(TOKENS)} has no region of size [2] at offset [3].`;
+  if (message !== "Ragged<Int32>[2,~] with values Tensor<Int32>[4] has no region of size [2] at offset [3].")
+    throw new Error(`regionRejects/${name}: the message is not the document's.`);
+  const value = libRagged(element, shape, offsets, TOKENS_DATA);
+  for (const attempt of [
+    () => value.copyRegion(offset, size),
+    () => value.assignRegion(new TensorRegion(offset, libTensor(element, size, int32s(1, 2)))),
+  ]) {
+    const said = await thrown(attempt);
+    if (said !== message) throw new Error(`regionRejects/${name}: the library says ${JSON.stringify(said)}.`);
+  }
+  checked++;
+  regionRejects.push({ name, dtype: DTYPES[element], shape, offsets, offset, size, message });
+}
+
+// regionReads: rows read as one run of the values tensor, and a ragged value as the reply's region.
+{
+  const name = "ragged-rows-read";
+  const { resourceId, index, age } = readOf(7, 4, 21);
+  const element = "Int32";
+  const shape = [3, RAGGED];
+  const offsets = [[0, 2, 5, 6]];
+  const rows = { first: 1, count: 2 };
+  const valuesShape = raggedValuesShape(shape, offsets);
+  // The reference run: rows [1, 3) are entries offsets[1] to offsets[3] of the values tensor.
+  const offset = [offsets[0][rows.first]];
+  const size = [offsets[0][rows.first + rows.count] - offsets[0][rows.first]];
+  const run = raggedRowsRegion(shape, offsets.map((list) => Uint32Array.from(list)), rows.first, rows.count);
+  if (!same(run.offset, offset) || !same(run.size, size) || !same(run.offsets.map((list) => Array.from(list)), [[0, 3, 4]]))
+    throw new Error(`regionReads/${name}: the library's run is ${JSON.stringify(run)}.`);
+  const wholeData = filled(element, valuesShape);
+  const width = ELEMENTS[element][1];
+  const region = wholeData.slice(offset[0] * width, (offset[0] + size[0]) * width);
+  const request = agree(
+    `regionReads/${name} (request)`,
+    tdu(LIST, concat(unsigned(BigInt(resourceId)), unsigned(BigInt(index)), referenceUInt32List(offset), referenceUInt32List(size, true))),
+    Codec.compose([uint32(resourceId), u16(index), typedList(t.u32, offset), typedList(t.u32, size)]),
+  );
+  const reply = agree(
+    `regionReads/${name} (reply)`,
+    tdu(LIST, concat(unsigned(BigInt(age)), tensorValue(element, size, region))),
+    Codec.compose([u64(BigInt(age)), libRagged(element, shape, offsets, wholeData).copyRegion(offset, size)]),
+  );
+  // The rows the reply makes, with their offsets rebased.
+  const answered = Codec.parse(Uint8Array.from(bytesOf(reply)));
+  const rowsRead = new RaggedTensor(TruIdentifier[element], [rows.count, RAGGED], run.offsets, answered[1]);
+  if (!same(describeRagged(rowsRead), describeRagged(libRagged(element, shape, offsets, wholeData).rows(rows.first, rows.count))))
+    throw new Error(`regionReads/${name}: the rows read are not those of the value.`);
+  checked++;
+  regionReads.push({
+    name,
+    resourceId,
+    index,
+    dtype: DTYPES[element],
+    shape,
+    offsets,
+    rows,
+    whole: hex(wholeData),
+    offset,
+    size,
+    age: String(age),
+    request,
+    region: hex(region),
+    reply,
+  });
+}
+{
+  const name = "ragged-value-as-a-region-that-was-read";
+  const { resourceId, index, age } = readOf(7, 4, 22);
+  const { element, shape, offsets } = TOKENS;
+  const [offset, size] = [[0], [4]];
+  const request = agree(
+    `regionReads/${name} (request)`,
+    tdu(LIST, concat(unsigned(BigInt(resourceId)), unsigned(BigInt(index)), referenceUInt32List(offset), referenceUInt32List(size, true))),
+    Codec.compose([uint32(resourceId), u16(index), typedList(t.u32, offset), typedList(t.u32, size)]),
+  );
+  const reply = agree(
+    `regionReads/${name} (reply)`,
+    tdu(LIST, concat(unsigned(BigInt(age)), raggedValue(element, shape, offsets, TOKENS_DATA))),
+    Codec.compose([u64(BigInt(age)), libRagged(element, shape, offsets, TOKENS_DATA)]),
+  );
+  const answered = Codec.parse(Uint8Array.from(bytesOf(reply)));
+  const message = raggedRegionValueMessage(answered[1]);
+  if (message !== "The value of a region is a tensor, not Ragged<Int32>[2,~].") throw new Error(`regionReads/${name}: ${message}`);
+  if ((await thrown(() => readRegionReply(answered))) !== message) throw new Error(`regionReads/${name}: the region reader takes it.`);
+  checked++;
+  regionReads.push({
+    name,
+    resourceId,
+    index,
+    dtype: DTYPES[element],
+    shape,
+    offsets,
+    whole: hex(TOKENS_DATA),
+    offset,
+    size,
+    age: String(age),
+    request,
+    reply,
+    message,
+  });
+}
+
+// regionWrites: rows written through SetRows, and two writes the node refuses.
+{
+  const name = "ragged-rows-write";
+  const { resourceId, index, base, age, revision, generation, recordedAt } = writeOf(7, 4, 21, 21, 22);
+  const element = "Int32";
+  const shape = [3, RAGGED];
+  const offsets = [[0, 2, 5, 6]];
+  const rows = { first: 1, count: 2 };
+  const valuesShape = raggedValuesShape(shape, offsets);
+  const held = offsets.map((list) => Uint32Array.from(list));
+  const run = raggedRowsRegion(shape, held, rows.first, rows.count);
+  const offset = [offsets[0][rows.first]];
+  const size = [offsets[0][rows.first + rows.count] - offsets[0][rows.first]];
+  if (!same(run.offset, offset) || !same(run.size, size)) throw new Error(`regionWrites/${name}: the library's run is ${JSON.stringify(run)}.`);
+  const width = ELEMENTS[element][1];
+  const wholeData = filled(element, valuesShape);
+  const patch = filled(element, size, 100);
+  const after = Uint8Array.from(wholeData);
+  after.set(patch, offset[0] * width);
+  // The rows given keep the lengths: SetRows sends them as the region.
+  const given = libRagged(element, [rows.count, RAGGED], [[0, 3, 4]], patch);
+  if (raggedLengthMismatch([rows.count, RAGGED], run.offsets, given.offsets) !== null)
+    throw new Error(`regionWrites/${name}: the library finds the lengths differ.`);
+  const request = agree(
+    `regionWrites/${name} (request)`,
+    tdu(LIST, concat(unsigned(BigInt(resourceId)), unsigned(BigInt(index)), unsigned(BigInt(base)), referenceUInt32List(offset), tensorValue(element, size, patch))),
+    Codec.compose([uint32(resourceId), u16(index), u64(BigInt(base)), typedList(t.u32, run.offset), given.values]),
+  );
+  const reply = agree(`regionWrites/${name} (reply)`, unsigned(BigInt(revision)), Codec.compose(u64(BigInt(revision))));
+  const asked = Codec.parse(Uint8Array.from(bytesOf(request)));
+  const value = libRagged(element, shape, offsets, wholeData);
+  value.assignRegion(new TensorRegion(asked[3].map(Number), asked[4]));
+  agree(`regionWrites/${name} (after)`, after, value.values.toBytes());
+  const body = Codec.compose([
+    uint32(resourceId),
+    Uint8Array.from(bytesOf(generation)),
+    u64(BigInt(revision)),
+    new Date(recordedAt),
+    u16(index),
+    u64(BigInt(age)),
+    typedList(t.u32, offset),
+    asked[4],
+  ]);
+  const composed = new Uint8Array(1 + body.length);
+  composed[0] = 0x22;
+  composed.set(body, 1);
+  const notification = agree(
+    `regionWrites/${name} (notification)`,
+    concat(
+      [0x22],
+      tdu(
+        LIST,
+        concat(
+          unsigned(BigInt(resourceId)),
+          tdu(RAW_DATA, bytesOf(generation)),
+          unsigned(BigInt(revision)),
+          referenceDate(recordedAt),
+          unsigned(BigInt(index)),
+          unsigned(BigInt(age)),
+          referenceUInt32List(offset),
+          tensorValue(element, size, patch),
+        ),
+      ),
+    ),
+    composed,
+  );
+  regionWrites.push({
+    name,
+    resourceId,
+    index,
+    dtype: DTYPES[element],
+    shape,
+    offsets,
+    rows,
+    whole: hex(wholeData),
+    offset,
+    size,
+    patch: hex(patch),
+    base,
+    age,
+    generation,
+    revision,
+    recordedAt,
+    request,
+    reply,
+    after: hex(after),
+    notification,
+  });
+}
+{
+  const name = "ragged-wrong-element-write";
+  const { resourceId, index, age } = writeOf(7, 4, null, 21, 22);
+  const { element, shape, offsets } = TOKENS;
+  const [offset, size] = [[0], [2]];
+  const patch = filled("Float32", size, 100);
+  const request = agree(
+    `regionWrites/${name} (request)`,
+    tdu(LIST, concat(unsigned(BigInt(resourceId)), unsigned(BigInt(index)), [0x00], referenceUInt32List(offset), tensorValue("Float32", size, patch))),
+    Codec.compose([uint32(resourceId), u16(index), null, typedList(t.u32, offset), libTensor("Float32", size, patch)]),
+  );
+  const message = `Property \`Tokens\` is ${withValues(TOKENS)} and cannot take a region of Tensor<Float32>.`;
+  if (message !== "Property `Tokens` is Ragged<Int32>[2,~] with values Tensor<Int32>[4] and cannot take a region of Tensor<Float32>.")
+    throw new Error(`regionWrites/${name}: the message is not the document's.`);
+  if (libRagged(element, shape, offsets, TOKENS_DATA).describeWithValues() !== withValues(TOKENS))
+    throw new Error(`regionWrites/${name}: the library names the value otherwise.`);
+  checked++;
+  regionWrites.push({
+    name,
+    resourceId,
+    index,
+    dtype: DTYPES[element],
+    shape,
+    offsets,
+    whole: hex(TOKENS_DATA),
+    offset,
+    size,
+    patchDtype: DTYPES.Float32,
+    patch: hex(patch),
+    base: null,
+    age,
+    request,
+    message,
+  });
+}
+{
+  const name = "ragged-value-as-a-written-region";
+  const { resourceId, index, age } = writeOf(7, 4, null, 21, 22);
+  const { element, shape, offsets } = TOKENS;
+  const offset = [0];
+  const request = agree(
+    `regionWrites/${name} (request)`,
+    tdu(LIST, concat(unsigned(BigInt(resourceId)), unsigned(BigInt(index)), [0x00], referenceUInt32List(offset), raggedValue(element, shape, offsets, TOKENS_DATA))),
+    Codec.compose([uint32(resourceId), u16(index), null, typedList(t.u32, offset), libRagged(element, shape, offsets, TOKENS_DATA)]),
+  );
+  const asked = Codec.parse(Uint8Array.from(bytesOf(request)));
+  if (!(asked[4] instanceof RaggedTensor)) throw new Error(`regionWrites/${name}: the request does not parse.`);
+  const message = raggedRegionValueMessage(asked[4]);
+  if (message !== "The value of a region is a tensor, not Ragged<Int32>[2,~].") throw new Error(`regionWrites/${name}: ${message}`);
+  checked++;
+  regionWrites.push({
+    name,
+    resourceId,
+    index,
+    dtype: DTYPES[element],
+    shape,
+    offsets,
+    whole: hex(TOKENS_DATA),
+    offset,
+    base: null,
+    age,
+    request,
+    message,
+  });
+}
+
+// notifications: whole ragged values; one with no element, which a head position reads as a value.
+async function addRaggedNotification(name, entry, element, shape, offsets, data) {
+  const { action, resourceId, generation, revision, recordedAt, index } = entry;
+  const reference = concat(
+    [0x20 | action],
+    tdu(
+      LIST,
+      concat(
+        unsigned(BigInt(resourceId)),
+        tdu(RAW_DATA, bytesOf(generation)),
+        unsigned(BigInt(revision)),
+        referenceDate(recordedAt),
+        unsigned(BigInt(index)),
+        raggedValue(element, shape, offsets, data),
+      ),
+    ),
+  );
+  const body = Codec.compose([uint32(resourceId), Uint8Array.from(bytesOf(generation)), u64(BigInt(revision)), new Date(recordedAt), u16(index), libRagged(element, shape, offsets, data)]);
+  const composed = new Uint8Array(1 + body.length);
+  composed[0] = 0x20 | action;
+  composed.set(body, 1);
+  const packet = agree(`notifications/${name}`, reference, composed);
+  // Read where the value may be a head, as a proxy reads it.
+  const parsed = await Codec.parseNotificationAsync(Uint8Array.from(reference), 1, 5, null, undefined, null, true);
+  if (parsed.length !== 6 || !same(taggedValue(parsed[5]), raggedTagRaw(element, shape, offsets, data)))
+    throw new Error(`notifications/${name}: does not parse back.`);
+  checked++;
+  notifications.push({ name, ...entry, dtype: DTYPES[element], shape, offsets, data: hex(data), packet });
+}
+await addRaggedNotification("whole-ragged-int32", whole(7, "10", 4), TOKENS.element, TOKENS.shape, TOKENS.offsets, TOKENS_DATA);
+await addRaggedNotification("whole-ragged-all-rows-empty", whole(7, "11", 4), "Int32", [3, RAGGED], [[0, 0, 0, 0]], []);
+
+// reattach: a property as a ragged value and one as a ragged head, and a delta of a values tensor.
+await addReattachReply(
+  "ragged-delta",
+  reattachReply(
+    30,
+    false,
+    [
+      indexedState(0, 30, headV(CALL_HEAD.element, CALL_HEAD.shape, CALL_HEAD.offsets)),
+      indexedState(1, 29, raggedTagRaw(TOKENS.element, TOKENS.shape, TOKENS.offsets, TOKENS_DATA)),
+    ],
+    // Property 4 is Ragged<Int32>[3,~] with offsets 0 2 5 6: a box of its values tensor, [6].
+    { regions: [deltaOf(4, 28, 21, [boxOf("Int32", [2], [3])])] },
+  ),
+);
+
+// leasedCalls and leasedReplies: the call of docs/tensor-ragged.md, "Heads", and a result leased as 1.
+{
+  const RAGGED_CALL = "6005000000" + "4a28" + "0807" + "0800" + "4a1d" + "881b4a0a0302000000feffffff00040000" + "00000000dc050000a00f0000" + "8803480802";
+  const packet = await addLeasedCall("ragged-leased", {
+    target: INVOKE_7_0,
+    args: at0(leaseV(2, CALL_HEAD.element, CALL_HEAD.shape, CALL_HEAD.offsets)),
+  });
+  if (packet !== RAGGED_CALL) throw new Error(`leasedCalls/ragged-leased: the document has ${RAGGED_CALL}, the rules give ${packet}.`);
+  await addLeasedReply("ragged-leased", { value: leaseV(1, CALL_HEAD.element, CALL_HEAD.shape, CALL_HEAD.offsets) });
+}
+
+// leaseReads: a read of the values tensor of a ragged lease.
+await addLeaseRead("ragged-values-read", { leaseId: 3, callbackId: 12 }, "Float32", [2, RAGGED, 2], [1, 0], [2, 2], true, [[0, 1, 3]]);
+
+// leaseScripts: a read outside the values tensor of a ragged lease.
+{
+  const head = libHead(headV(CALL_HEAD.element, CALL_HEAD.shape, CALL_HEAD.offsets).head);
+  addLeaseScript("ragged-region-outside-the-values", {
+    side: "owner",
+    opened: false,
+    leases: [{ leaseId: 1, ...CALL_HEAD }],
+    steps: [{ from: "peer", packet: readPacket(1, [0, 0], [1, 2048]) }],
+    expect: {
+      kind: "error",
+      on: "reply",
+      errorType: "Exception",
+      code: CODES.exception.RuntimeException,
+      message: LeaseErrors.leaseRegion(1, head, [0, 0], [1, 2048]),
+    },
+  });
+  if (
+    leaseScripts.at(-1).expect.message !==
+    "Lease 1 is Ragged<Float32>[2,~,1024] with values Tensor<Float32>[4000,1024] and has no region of size [1,2048] at offset [0,0]."
+  )
+    throw new Error("leaseScripts/ragged-region-outside-the-values: the message is not the document's.");
+}
+
+// leaseChoices: ragged items, sized by their content length; sender rule 6.
+/** Reference choice with offsets, by the rules of docs/tensor-ragged.md, "Leases". */
+function referenceRaggedChoice(byteLengths, offsetBytes, limits) {
+  const half = Math.floor(limits.maximumPacketSize / 2);
+  const leased = byteLengths.map(() => false);
+  const tooLarge = (bytes) =>
+    (limits.maximumAllocationSize > 0 && bytes > limits.maximumAllocationSize) ||
+    (limits.maximumPacketSize > 0 && bytes > half);
+  if (offsetBytes.some(tooLarge)) return { leased, refused: true };
+  const content = byteLengths.map((bytes, at) => bytes + offsetBytes[at]);
+  byteLengths.forEach((bytes, at) => {
+    leased[at] =
+      bytes > 0 &&
+      ((limits.maximumAllocationSize > 0 && content[at] > limits.maximumAllocationSize) ||
+        (limits.inlineTensorLimit > 0 && content[at] > limits.inlineTensorLimit));
+  });
+  // Inline: the content of what is not leased, and the offsets of what is.
+  const inlineTotal = () =>
+    byteLengths.reduce((sum, bytes, at) => sum + (leased[at] ? offsetBytes[at] : content[at]), limits.alreadyInline);
+  if (limits.maximumPacketSize > 0)
+    while (inlineTotal() > half) {
+      let largest = -1;
+      byteLengths.forEach((bytes, at) => {
+        if (!leased[at] && bytes > 0 && (largest < 0 || content[at] > content[largest])) largest = at;
+      });
+      if (largest < 0) return { leased, refused: offsetBytes.reduce((a, b) => a + b, 0) > half };
+      leased[largest] = true;
+    }
+  return { leased, refused: false };
+}
+function addRaggedLeaseChoice(name, [maximumAllocationSize, maximumPacketSize, inlineTensorLimit, alreadyInline = 0], byteLengths, offsetBytes) {
+  const limits = { maximumAllocationSize, maximumPacketSize, inlineTensorLimit, alreadyInline };
+  const reference = referenceRaggedChoice(byteLengths, offsetBytes, limits);
+  const plan = planLeases(byteLengths, offsetBytes, limits);
+  if (!same(plan, reference)) throw new Error(`leaseChoices/${name}: the library gives ${JSON.stringify(plan)}.`);
+  checked++;
+  leaseChoices.push({ name, limits, byteLengths, offsetBytes, leased: reference.leased, ...(reference.refused ? { refused: true } : {}) });
+  return reference;
+}
+// Leased first, its 220 bytes of offsets still inline: the tensor after it is leased too.
+if (!same(addRaggedLeaseChoice("ragged-offsets-count", [0, 1000, 0], [600, 300], [220, 0]).leased, [true, true]))
+  throw new Error("leaseChoices/ragged-offsets-count: the offsets do not count.");
+addRaggedLeaseChoice("ragged-offsets-alone-too-large", [0, 1000, 0], [4000], [600]);
+addRaggedLeaseChoice("ragged-all-leased-offsets-pass-half", [0, 1000, 0], [1000, 1000], [300, 300]);
+addRaggedLeaseChoice("ragged-no-elements-stays-inline", [0, 1000, 100], [0], [200]);
+
+// journalScripts: a whole ragged value, two regions of its values tensor, a discard that folds a
+// region into the base, and a whole value with new offsets.
+addJournalScript("ragged-history", 2, ROOMY, GENERATION, (s) => {
+  s.ragged(0, "Int32", [2, RAGGED], [[0, 3, 5]]);
+  s.region(0, [1], [2], 10);
+  s.region(0, [3], [2], 20);
+  s.ragged(0, "Int32", [3, RAGGED], [[0, 1, 3, 5]], 30);
+});
+
 const sections = {
   descriptors,
   tensors,
@@ -6464,6 +7623,12 @@ const sections = {
   quantizedAccepts,
   quantizedRejects,
   quantizedFields,
+  raggedDescriptors,
+  ragged,
+  raggedRejects,
+  raggedAccepts,
+  raggedJson,
+  raggedCasting,
 };
 for (const [section, entries] of Object.entries(sections))
   if (new Set(entries.map((entry) => entry.name)).size !== entries.length)

@@ -6,6 +6,7 @@ import {
   fromBFloat16Bits,
 } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
+import { RaggedTensor } from "../data/RaggedTensor.js";
 import { TensorDeclarationError } from "../data/TensorCast.js";
 import { TruTensor } from "../data/Tru.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
@@ -85,6 +86,9 @@ function headOf(field: unknown): TensorHead | null {
  */
 function shapeOf(field: unknown): FieldShape | null | string {
   if (field === null || field === undefined) return null;
+  // A ragged value arrives from the wire in a `Dynamic` field, and is named by its descriptor,
+  // the same in every library (docs/tensor-ragged.md, "Inside other values").
+  if (field instanceof RaggedTensor) return field.toString();
   let element: TruIdentifier;
   let shape: readonly number[];
   if (field instanceof Tensor) {
@@ -92,6 +96,8 @@ function shapeOf(field: unknown): FieldShape | null | string {
     shape = field.shape;
   } else {
     const head = headOf(field);
+    // A ragged head is named as the ragged value it stands for, not by its values tensor.
+    if (head?.ragged) return head.toString();
     if (!head) {
       if (typeof field !== "object") return typeof field;
       const name = (field as { constructor?: { name?: string } }).constructor?.name;

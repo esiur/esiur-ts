@@ -21,6 +21,10 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
     var largeTensors = Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "large";
     if (largeTensors)
         clientWarehouse.Configuration.Parser.MaximumAllocationSize = LargeTensorClient.AllocationLimit;
+    // interop/server.test.ts: ragged tensors, with a client that takes 16 KiB in one value.
+    var raggedTensors = Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "ragged";
+    if (raggedTensors)
+        clientWarehouse.Configuration.Parser.MaximumAllocationSize = RaggedClient.AllocationLimit;
     var context = new EpConnectionContext
     {
         AutoReconnect = false,
@@ -34,6 +38,15 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
     if (largeTensors)
     {
         await LargeTensorClient.RunAsync(connection);
+        connection.Destroy();
+        await clientWarehouse.Close();
+        return;
+    }
+
+    // Ragged tensors only (docs/tensor-ragged.md).
+    if (raggedTensors)
+    {
+        await RaggedClient.RunAsync(connection);
         connection.Destroy();
         await clientWarehouse.Close();
         return;
@@ -164,6 +177,9 @@ var large = await wh.Put("sys/large", new LargeTensorProbe());
 var allowPropertySet = new AllowPropertySetPermissions();
 wh.RegisterManager(allowPropertySet);
 large.Instance.Managers.Add(allowPropertySet);
+// Ragged tensors: interop/tensor-ragged.test.ts, which also writes rows of them.
+var ragged = await wh.Put("sys/ragged", new RaggedProbe());
+ragged.Instance.Managers.Add(allowPropertySet);
 // A second store, which keeps four journal entries of a resource: interop/tensor-journal.test.ts
 // reads the state of a tensor before and after the oldest of them.
 await wh.Put("hist", new MemoryStore(new ResourceJournalBuffer(4)));

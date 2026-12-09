@@ -19,6 +19,7 @@ import type { Uuid } from "../data/Uuid.js";
 import { AsyncException } from "../core/AsyncException.js";
 import { ErrorType } from "../core/ErrorType.js";
 import { ExceptionCode } from "../core/ExceptionCode.js";
+import { RaggedTensor } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
 import type { TensorHead } from "../data/TensorHead.js";
 import { TensorRegion, describeMissingRegion, regionFits } from "../data/TensorRegion.js";
@@ -125,6 +126,20 @@ export interface EventOccurredInfo {
  * owning store, TypeDef, per-property age/modification date, and the
  * property-change / event notification channels.
  */
+/** The tensor a region of a value addresses: the value, or the values tensor of a ragged value. */
+function valuesOf(value: Tensor | RaggedTensor): Tensor {
+  return value instanceof RaggedTensor ? value.values : value;
+}
+
+/**
+ * How a region message names a value: `Tensor<Int32>[4]`, or
+ * `Ragged<Int32>[2,~] with values Tensor<Int32>[4]` (docs/tensor-ragged.md, "Region requests and
+ * notifications").
+ */
+function describeRegionSubject(value: Tensor | RaggedTensor): string {
+  return value instanceof RaggedTensor ? value.describeWithValues() : value.toString();
+}
+
 export class Instance {
   readonly warehouse: Warehouse;
   readonly id: number;
@@ -380,16 +395,18 @@ export class Instance {
     if (!res) return;
     // As for a whole value: a tensor the declaration does not accept is refused.
     castPropertyValue(property, value);
-    if (!(value instanceof Tensor))
+    if (!(value instanceof Tensor) && !(value instanceof RaggedTensor))
       throw new TypeError(`Property \`${property.name}\` holds no tensor to take a region of.`);
-    if (!regionFits(value.shape, offset, size))
+    // A region of a ragged value is one of its values tensor (docs/tensor-ragged.md).
+    const values = valuesOf(value);
+    if (!regionFits(values.shape, offset, size))
       throw new RangeError(
-        `Property \`${property.name}\` is ${value.toString()} and ${describeMissingRegion(offset, size)}.`,
+        `Property \`${property.name}\` is ${describeRegionSubject(value)} and ${describeMissingRegion(offset, size)}.`,
       );
 
     // Everything from here to the end of the emit is synchronous, which is what
     // orders two region updates of the same elements for every receiver.
-    this.commitRegion(res, property, value, new TensorRegion(offset, value.copyRegion(offset, size)));
+    this.commitRegion(res, property, value, new TensorRegion(offset, values.copyRegion(offset, size)));
   }
 
   /**
@@ -401,7 +418,7 @@ export class Instance {
   private commitRegion(
     res: IResource,
     property: PropertyTemplate,
-    value: Tensor,
+    value: Tensor | RaggedTensor,
     region: TensorRegion,
   ): number {
     // The revision this region builds on, read before the new one replaces it.
@@ -443,12 +460,12 @@ export class Instance {
     return age;
   }
 
-  /** The tensor a property holds, or the error of a property that holds none. */
-  private tensorOf(res: IResource, property: PropertyTemplate): Tensor {
+  /** The tensor or ragged value a property holds, or the error of a property that holds none. */
+  private tensorOf(res: IResource, property: PropertyTemplate): Tensor | RaggedTensor {
     const value = isDynamicResource(res)
       ? res.getResourceProperty(property.index)
       : (res as unknown as Record<string, unknown>)[property.name];
-    if (!(value instanceof Tensor))
+    if (!(value instanceof Tensor) && !(value instanceof RaggedTensor))
       throw new TypeError(`Property \`${property.name}\` holds no tensor to take a region of.`);
     return value;
   }
@@ -479,16 +496,17 @@ export class Instance {
       throw new Error(`Property \`${property.name}\` does not accept region writes.`);
 
     const tensor = this.tensorOf(res, property);
+    const values = valuesOf(tensor);
 
     if (tensor.element !== elements.element)
       throw new TypeError(
-        `Property \`${property.name}\` is ${tensor.toString()} and cannot take a region of ` +
+        `Property \`${property.name}\` is ${describeRegionSubject(tensor)} and cannot take a region of ` +
           `Tensor<${TruIdentifier[elements.element]}>.`,
       );
 
-    if (!regionFits(tensor.shape, offset, elements.shape))
+    if (!regionFits(values.shape, offset, elements.shape))
       throw new RangeError(
-        `Property \`${property.name}\` is ${tensor.toString()} and ` +
+        `Property \`${property.name}\` is ${describeRegionSubject(tensor)} and ` +
           `${describeMissingRegion(offset, elements.shape)}.`,
       );
 
@@ -507,7 +525,7 @@ export class Instance {
     if (typeof handler.onRegionWriting === "function")
       handler.onRegionWriting(property.name, region, sender);
 
-    tensor.assignRegion(region);
+    values.assignRegion(region);
     return this.commitRegion(res, property, tensor, region);
   }
 
@@ -524,14 +542,15 @@ export class Instance {
     if (!res) throw new Error("Resource no longer available.");
 
     const tensor = this.tensorOf(res, property);
-    if (!regionFits(tensor.shape, offset, size))
+    const values = valuesOf(tensor);
+    if (!regionFits(values.shape, offset, size))
       throw new RangeError(
-        `Property \`${property.name}\` is ${tensor.toString()} and ${describeMissingRegion(offset, size)}.`,
+        `Property \`${property.name}\` is ${describeRegionSubject(tensor)} and ${describeMissingRegion(offset, size)}.`,
       );
 
     return {
       age: this.ages[property.index] ?? 0,
-      value: tensor.copyRegion(offset as number[], size as number[]),
+      value: values.copyRegion(offset as number[], size as number[]),
     };
   }
 
@@ -591,8 +610,13 @@ export class Instance {
       const whole = state();
       const log = this.regionLogs.get(index);
 
-      if (log && proxyAge < BigInt(Math.trunc(current)) && whole.value instanceof Tensor) {
-        const tensor = whole.value;
+      if (
+        log &&
+        proxyAge < BigInt(Math.trunc(current)) &&
+        (whole.value instanceof Tensor || whole.value instanceof RaggedTensor)
+      ) {
+        // The boxes of a ragged value are regions of its values tensor (docs/tensor-ragged.md, "Reattach").
+        const tensor = valuesOf(whole.value);
         const boxes = log.since(Number(proxyAge), tensor.shape, maximumBoxes);
 
         if (boxes) {

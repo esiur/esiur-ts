@@ -87,6 +87,35 @@
 - The journal's byte bound counts the tensors inside a `QuantizedTensor`.
 - **Breaking for 4.0 previews.** An earlier 4.0 preview rejects a tensor of `0x1A` or `0x1B` and
   fails to resolve TypeDef `0xFFFFFFFFFFFFFF01`.
+- **Ragged tensors** (`docs/tensor-ragged.md`). A batch whose rows have different lengths is one
+  value: a new TRU `0x4A`, `TruRagged`, written `Ragged<Int32>[*,~,768]`, whose ragged dimensions
+  (`~`, any but dimension 0) have no size. `RaggedTensor` holds the `shape` (`"~"`, `RAGGED`, for
+  a ragged dimension), one `Uint32Array` of `offsets` per ragged dimension and the `values` tensor
+  of all elements, in the layout of Arrow, TensorFlow and `torch.nested`; `rows(first, count)`,
+  `copyRegion`, `assignRegion`, `compose` and `RaggedTensor.parse`. `t.ragged(t.i32, [null, "~",
+  768])` declares one. Offsets are checked when a value is read (start at 0, never decrease, at
+  most `0xFFFFFFFE`), with messages that every library gives alike. The parser copies the content
+  once, aligning the elements to 8 bytes, so a `Float64Array` can view them.
+- **Ragged values everywhere a tensor goes.** A ragged property or argument above the limits
+  travels as a head that carries its offsets (not as the value of `PropertyRegionModified`), and
+  regions, chunks, leases, reattach deltas and journal regions address its values tensor.
+  `resource.loadTensor(name)` loads one; `resource.getRows(name, first, count)` reads rows as one
+  region and `resource.setRows(name, first, rows)` writes rows of the same lengths, conditional on
+  the age the proxy holds. A leased ragged argument's handle is a `TensorLease` whose `load()`
+  gives the ragged value. A ragged head whose offsets pass the peer's limits makes the property
+  unfit on that connection, and fails an attach or reattach reply with `ParserLimitExceeded`; a
+  call whose offsets alone do not fit is refused by the new sender rule 6. A ragged value as the
+  `Value` of a region is refused with `ParseError`.
+- **Casting.** A list of lists of numbers, typed arrays of the element type or a list of tensors is
+  accepted where a ragged tensor is declared and becomes the ragged value (rule 2r,
+  `RaggedTensor.fromList`); a dense tensor for a ragged declaration, a ragged value for a tensor
+  declaration and a ragged value for a list are refused.
+- **JSON and the journal.** `raggedTensor.toJSON()` writes
+  `{"dtype":"int32","shape":[2,null],"offsets":[[0,3,4]],"data":"..."}`, and
+  `RaggedTensor.fromJSON(value, declared)` reads it and nested arrays against a declaration. The
+  journal copies ragged values and counts their content bytes. The fixture has 1146 entries.
+- **Breaking for 4.0 previews.** An earlier 4.0 preview misreads TRU `0x4A` as a composite and
+  fails to parse a type definition or a value that holds a ragged tensor.
 
 ## 4.0.0-preview.1
 

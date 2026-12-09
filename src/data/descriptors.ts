@@ -1,4 +1,13 @@
-import { Tru, TruPrimitive, TruComposite, TruTensor, type TensorSize, type TruTypeDef } from "./Tru.js";
+import {
+  Tru,
+  TruPrimitive,
+  TruComposite,
+  TruRagged,
+  TruTensor,
+  type RaggedSize,
+  type TensorSize,
+  type TruTypeDef,
+} from "./Tru.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import { QUANTIZED_TENSOR_TYPEDEF_ID, wellKnownTru } from "./wellKnown.js";
 
@@ -73,6 +82,14 @@ export const t = {
    */
   tensor: (element: Tru, shape?: readonly TensorSize[]): TruTensor =>
     new TruTensor(element, false, shape ?? null),
+  /**
+   * A ragged tensor of `element` (docs/tensor-ragged.md). `shape` lists the sizes, with `"~"`
+   * (`RAGGED`) for a ragged dimension and `null` for a free size:
+   * `t.ragged(t.i32, [null, "~", 768])` is `Ragged<Int32>[*,~,768]`. Leave `shape` out to accept
+   * any rank.
+   */
+  ragged: (element: Tru, shape?: readonly RaggedSize[]): TruRagged =>
+    new TruRagged(element, false, shape ?? null),
   nullable: (type: Tru): Tru => type.toNullable(),
 } as const;
 

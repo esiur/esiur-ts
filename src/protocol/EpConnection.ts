@@ -26,7 +26,7 @@ import { ParsedTdu } from "../data/ParsedTdu.js";
 import { ParserLimitException, RemoteParserLimitException } from "../data/ParserGuard.js";
 import { TypeDefKind, type ITypeDef } from "../data/types/ITypeDef.js";
 import { StreamMode } from "../data/types/StreamMode.js";
-import { Tru, TruComposite, TruTensor, TruTypeDef, type RemoteTypeDefResolver } from "../data/Tru.js";
+import { Tru, TruComposite, TruRagged, TruTensor, TruTypeDef, type RemoteTypeDefResolver } from "../data/Tru.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
 import { getUint32, getUint64, merge, uint32ToBytes } from "../data/DC.js";
 import { Endian } from "../data/Endian.js";
@@ -90,12 +90,13 @@ import {
 import { TensorDeclarationError, castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
+import { RaggedTensor, raggedOfHead, raggedRegionValueMessage } from "../data/RaggedTensor.js";
 import { TensorChunks } from "../data/TensorChunks.js";
 import {
   CallValueError,
   LeaseErrors,
   callTargetCount,
-  chooseLeases,
+  planLeases,
   composeCallRequest,
   composeLeasedReply,
   isLeasedAnswerable,
@@ -2001,14 +2002,17 @@ export class EpConnection extends NetworkConnection {
     countAgainst?: EpConnection,
   ): { values: unknown[]; registered: number[]; returned: TensorLease[] } {
     const positions = values.map((value) => leasePositions(value, this.recordFields));
-    const tensors: Array<{ slot: LeaseSlot; tensor: Tensor }> = [];
+    const tensors: Array<{ slot: LeaseSlot; tensor: Tensor | RaggedTensor }> = [];
     const forwarded: LeaseSlot[] = [];
     const returned: TensorLease[] = [];
+    // The offsets of the heads of returned and forwarded handles: their `LeaseRef` carries them
+    // inline, so they count in rules 2 and 6 as items with no elements.
+    const handleOffsets: number[] = [];
 
     for (const { slots } of positions)
       for (const slot of slots) {
         const value = slot.value;
-        if (value instanceof Tensor) {
+        if (value instanceof Tensor || value instanceof RaggedTensor) {
           tensors.push({ slot, tensor: value });
           continue;
         }
@@ -2018,30 +2022,44 @@ export class EpConnection extends NetworkConnection {
           // A return to owner: the owner's own id, and no element moves.
           slot.replacement = new LeaseRef(value.leaseId, value.head);
           returned.push(value);
+          handleOffsets.push(value.head.ragged?.contentLength ?? 0);
           continue;
         }
         if (forward && !this.leases.isSessionHandle(value)) {
           forwarded.push(slot);
+          handleOffsets.push(value.head.ragged?.contentLength ?? 0);
           continue;
         }
         // A handle released or ended here, or one of another connection: its loaded copy.
-        const copy = value.isLoaded ? value.load().result : undefined;
-        if (!(copy instanceof Tensor))
+        const copy = value.isLoaded ? value.load<Tensor | RaggedTensor>().result : undefined;
+        if (!(copy instanceof Tensor) && !(copy instanceof RaggedTensor))
           throw leaseTransferFailed(
             `Lease ${value.leaseId} is ${value.isReleased ? "released" : "ended"} and was not loaded; it cannot be sent.`,
           );
         tensors.push({ slot, tensor: copy });
       }
 
-    const leased = chooseLeases(
-      tensors.map(({ tensor }) => tensor.data.byteLength),
+    // A ragged value is sized by its content length; its offsets stay inline when it is leased
+    // (docs/tensor-ragged.md, "Leases").
+    const plan = planLeases(
+      [
+        ...tensors.map(({ tensor }) => (tensor instanceof RaggedTensor ? tensor.values : tensor).data.byteLength),
+        ...handleOffsets.map(() => 0),
+      ],
+      [...tensors.map(({ tensor }) => (tensor instanceof RaggedTensor ? tensor.offsetBytes : 0)), ...handleOffsets],
       {
         maximumAllocationSize: this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize),
         maximumPacketSize: this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize),
         inlineTensorLimit: this.inlineTensorLimit,
       },
     );
-    const sources: Array<Tensor | TensorLease> = [];
+    // Sender rule 6: the offsets do not fit, leased or not.
+    if (plan.refused)
+      throw new RemoteParserLimitException(
+        "The offsets of the ragged values of the message pass the peer's limits, whatever is leased.",
+      );
+    const leased = plan.leased;
+    const sources: Array<Tensor | RaggedTensor | TensorLease> = [];
     const targets: LeaseSlot[] = [];
     tensors.forEach(({ slot, tensor }, i) => {
       if (leased[i]) {
@@ -2057,7 +2075,10 @@ export class EpConnection extends NetworkConnection {
     const ids = sources.length > 0 ? this.leases.registerOwnedLeases(sources, ownership, { countAgainst }) : [];
     targets.forEach((slot, i) => {
       const source = sources[i];
-      slot.replacement = new LeaseRef(ids[i], source instanceof Tensor ? TensorHead.of(source) : source.head);
+      slot.replacement = new LeaseRef(
+        ids[i],
+        source instanceof Tensor || source instanceof RaggedTensor ? TensorHead.of(source) : source.head,
+      );
     });
     return { values: positions.map((position) => position.rebuild()), registered: ids, returned };
   }
@@ -2178,6 +2199,10 @@ export class EpConnection extends NetworkConnection {
     return request.then((reply) => {
       const args = Array.isArray(reply) ? (reply as unknown[]) : [];
       const region = args[1];
+      // A ragged value decodes, and is refused before the region is looked at
+      // (docs/tensor-ragged.md, "Heads").
+      if (region instanceof RaggedTensor)
+        throw new AsyncException(ErrorType.Management, ExceptionCode.ParseError, raggedRegionValueMessage(region));
       if (!(region instanceof Tensor))
         throw new AsyncException(
           ErrorType.Management,
@@ -3467,12 +3492,28 @@ export class EpConnection extends NetworkConnection {
    * limit or this node's inline limit, and then the largest ones until the tensors left inline
    * are at most half of the peer's packet limit.
    *
+   * A ragged value is sized by its content length and keeps its offsets inline as a head; a
+   * reply whose offsets do not fit, whatever is a head, fails to compose (docs/tensor-ragged.md,
+   * "Properties, heads and loading").
+   *
    * @param alreadyInline bytes of tensor elements the reply holds besides these values
+   * @throws RemoteParserLimitException when the offsets of the ragged values do not fit
    */
   private applyHeads(values: Array<{ value: unknown }>, alreadyInline = 0): void {
     // The rule a call or a result leases by (docs/tensor-arguments.md, "Sender: head or inline").
-    const heads = chooseLeases(
-      values.map(({ value }) => (value instanceof Tensor ? value.data.byteLength : 0)),
+    const plan = planLeases(
+      values.map(({ value }) =>
+        value instanceof Tensor ? value.data.byteLength : value instanceof RaggedTensor ? value.values.data.byteLength : 0,
+      ),
+      // A head already (a relay's of a value it does not hold) has no elements here, and its
+      // offsets travel with it.
+      values.map(({ value }) =>
+        value instanceof RaggedTensor
+          ? value.offsetBytes
+          : value instanceof TensorHead
+            ? (value.ragged?.contentLength ?? 0)
+            : 0,
+      ),
       {
         maximumAllocationSize: this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize),
         maximumPacketSize: this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize),
@@ -3480,8 +3521,12 @@ export class EpConnection extends NetworkConnection {
         alreadyInline,
       },
     );
-    heads.forEach((head, i) => {
-      if (head) values[i].value = TensorHead.of(values[i].value as Tensor);
+    if (plan.refused)
+      throw new RemoteParserLimitException(
+        "The offsets of the ragged property values pass the peer's limits, whatever travels as a head.",
+      );
+    plan.leased.forEach((head, i) => {
+      if (head) values[i].value = TensorHead.of(values[i].value as Tensor | RaggedTensor);
     });
   }
 
@@ -4071,12 +4116,17 @@ export class EpConnection extends NetworkConnection {
         propertyValues,
       );
     } catch (error) {
-      this.sendError(
-        ErrorType.Management,
-        callbackId,
-        ExceptionCode.GeneralFailure,
-        String(error),
-      );
+      // A reply whose ragged offsets do not fit fails to compose, as a too-large reply value
+      // does (docs/tensor-ragged.md, "Properties, heads and loading").
+      if (error instanceof RemoteParserLimitException)
+        this.sendError(ErrorType.Exception, callbackId, ExceptionCode.ParserLimitExceeded, error.message);
+      else
+        this.sendError(
+          ErrorType.Management,
+          callbackId,
+          ExceptionCode.GeneralFailure,
+          String(error),
+        );
     } finally {
       this.peerAttachmentRequests.delete(instanceId);
     }
@@ -4235,12 +4285,17 @@ export class EpConnection extends NetworkConnection {
       }
       this.sendReply(EpPacketReply.Completed, callbackId, ...reply);
     } catch (error) {
-      this.sendError(
-        ErrorType.Management,
-        callbackId,
-        ExceptionCode.GeneralFailure,
-        String(error),
-      );
+      // A reply whose ragged offsets do not fit fails to compose, as a too-large reply value
+      // does (docs/tensor-ragged.md, "Properties, heads and loading").
+      if (error instanceof RemoteParserLimitException)
+        this.sendError(ErrorType.Exception, callbackId, ExceptionCode.ParserLimitExceeded, error.message);
+      else
+        this.sendError(
+          ErrorType.Management,
+          callbackId,
+          ExceptionCode.GeneralFailure,
+          String(error),
+        );
     } finally {
       this.peerAttachmentRequests.delete(resolvedId);
     }
@@ -4995,7 +5050,12 @@ export class EpConnection extends NetworkConnection {
     };
     return (
       within(EpAuthPacketHeader.MaximumCollectionItems, shared.argumentCount) &&
-      within(EpAuthPacketHeader.MaximumTypeMetadataDepth, shared.typeMetadataDepth)
+      within(EpAuthPacketHeader.MaximumTypeMetadataDepth, shared.typeMetadataDepth) &&
+      // The offsets of a ragged value travel with its head too (docs/tensor-ragged.md).
+      shared.offsetsFit(
+        this.remoteLimit(EpAuthPacketHeader.MaximumAllocationSize),
+        this.remoteLimit(EpAuthPacketHeader.MaximumPacketSize),
+      )
     );
   }
 
@@ -5182,7 +5242,7 @@ export class EpConnection extends NetworkConnection {
     let packet: Uint8Array;
     try {
       const wire = declaredWireValue(property.valueType, value);
-      if (wire instanceof Tensor || wire instanceof TensorHead) {
+      if (wire instanceof Tensor || wire instanceof RaggedTensor || wire instanceof TensorHead) {
         const whole = new SharedPropertyPacket(
           instanceId,
           index,
@@ -5464,7 +5524,7 @@ export class EpConnection extends NetworkConnection {
     for (const { ref, source } of forwardedLoads) {
       if (ended || !this.leases.isSession(session)) break;
       try {
-        bound.set(ref, await source.getRegion(new Array<number>(source.head.rank).fill(0), source.head.shape));
+        bound.set(ref, await readWholeOnce(source));
       } catch (error) {
         call.end();
         const failure = AsyncException.from(error);
@@ -6054,6 +6114,13 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
+    // A ragged value decodes, and is refused before the region is looked at; nothing changes
+    // (docs/tensor-ragged.md, "Heads").
+    if (parsed[4] instanceof RaggedTensor) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError, raggedRegionValueMessage(parsed[4]));
+      return;
+    }
+
     const resourceId = Number(parsed[0]);
     const index = memberIndexFromWire(parsed[1]);
     const baseAge = parsed[2] == null ? undefined : readProxyAge(parsed[2]);
@@ -6602,6 +6669,8 @@ export class EpConnection extends NetworkConnection {
           a = (await this.decodeNotificationAsync(
             tdu,
             action === EpPacketNotification.PropertyRegionModified ? 7 : 5,
+            // A region is a region of a values tensor: never a ragged head (docs/tensor-ragged.md).
+            action !== EpPacketNotification.PropertyRegionModified,
           ) as unknown[]) ?? [];
         } catch (error) {
           if (error instanceof ParserLimitException) throw error;
@@ -6897,7 +6966,7 @@ export class EpConnection extends NetworkConnection {
   }
 
   /** Decodes the arguments of a property notification, whose item `stateIndex` may be a head. */
-  private async decodeNotificationAsync(tdu: PlainTdu | null, stateIndex: number): Promise<unknown> {
+  private async decodeNotificationAsync(tdu: PlainTdu | null, stateIndex: number, allowRagged: boolean): Promise<unknown> {
     if (!tdu) return undefined;
     return await parseNotificationAsync(
       tdu.data,
@@ -6906,6 +6975,7 @@ export class EpConnection extends NetworkConnection {
       this.warehouse,
       this.valueResolver,
       null,
+      allowRagged,
     );
   }
 
@@ -7120,7 +7190,7 @@ export class EpConnection extends NetworkConnection {
       held.forEach(({ ref }, i) => values.set(ref, tensors[i]));
       // Read for this result, and not kept in the handle.
       for (const { ref, source } of forwarded)
-        values.set(ref, await source.getRegion(new Array<number>(source.head.rank).fill(0), source.head.shape));
+        values.set(ref, await readWholeOnce(source));
     } catch (error) {
       req.triggerError(AsyncException.from(error));
       return;
@@ -7599,8 +7669,20 @@ function placeOfHead(start: string, declared: Tru | undefined, member: number | 
  * `DescribeHeadMismatch`): the sentence of a `TensorDeclarationError`, or `null` when the
  * declaration accepts it or is no tensor.
  */
+/**
+ * The whole value of a handle, read once and not kept in it: the tensor, or for a ragged head
+ * the ragged value over its values tensor (docs/tensor-ragged.md, "Leases").
+ */
+async function readWholeOnce(source: TensorLease): Promise<Tensor | RaggedTensor> {
+  const head = source.head;
+  const values = await source.getRegion(new Array<number>(head.rank).fill(0), head.shape);
+  return head.ragged ? raggedOfHead(head.ragged.descriptor, head.ragged.offsets, values) : values;
+}
+
 function describeHeadMismatch(place: string, declared: Tru | undefined, head: TensorHead): string | null {
-  if (!(declared instanceof TruTensor) || declared.accepts(head.descriptor)) return null;
+  // A ragged head is checked as the ragged value it stands for (docs/tensor-ragged.md, "Heads").
+  if (!(declared instanceof TruTensor || declared instanceof TruRagged) || declared.accepts(head.valueDescriptor))
+    return null;
   const text = declared.toString();
   return `${place} is declared ${declared.nullable ? text.slice(0, -1) : text} and cannot hold ${head.toString()}.`;
 }

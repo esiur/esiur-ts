@@ -4,6 +4,7 @@ import type { AsyncException } from "../../src/core/AsyncException.js";
 import { AsyncReply } from "../../src/core/AsyncReply.js";
 import { ErrorType } from "../../src/core/ErrorType.js";
 import { t } from "../../src/data/descriptors.js";
+import { RaggedTensor, type RaggedDimension } from "../../src/data/RaggedTensor.js";
 import { Tensor } from "../../src/data/Tensor.js";
 import { EpPacket } from "../../src/net/packets/EpPacket.js";
 import { EpPacketMethod } from "../../src/net/packets/EpPacketMethod.js";
@@ -31,7 +32,7 @@ interface Script {
   name: string;
   side: "owner" | "caller" | "node";
   opened: boolean;
-  leases: Array<{ leaseId: number; dtype: string; shape: number[] }>;
+  leases: Array<{ leaseId: number; dtype: string; shape: number[]; offsets?: number[][] }>;
   limits: { maximumAllocationSize: number; maximumPacketSize: number };
   steps: Array<{ from: "peer" | "self"; packet: string }>;
   expect:
@@ -136,6 +137,14 @@ function ownerTensor(shape: number[]): Tensor {
   return new Tensor(t.f32, shape, Float32Array.from({ length }, (_, i) => i + 0.5));
 }
 
+/** The owner's value of a lease: a tensor, or with `offsets` a ragged value over such a values tensor. */
+function ownerValue(shape: number[], offsets?: number[][]): Tensor | RaggedTensor {
+  if (!offsets) return ownerTensor(shape);
+  const ragged = shape as unknown as RaggedDimension[];
+  const values = [offsets[offsets.length - 1].at(-1)!, ...(ragged.slice(ragged.lastIndexOf("~") + 1) as number[])];
+  return new RaggedTensor(t.f32, ragged, offsets.map((list) => Uint32Array.from(list)), ownerTensor(values));
+}
+
 async function startPair(): Promise<{ warehouse: Warehouse; probe: Probe; client: EpConnection; server: EpConnection }> {
   const warehouse = new Warehouse();
   warehouse.registerManager(new AllowAll(), true);
@@ -171,7 +180,7 @@ describe("leaseScripts", () => {
     for (const lease of script.leases) {
       expect(lease.dtype).toBe("float32");
       (self.leases as unknown as { nextId: number }).nextId = lease.leaseId;
-      expect(self.leases.registerOwnedLease(ownerTensor(lease.shape), { idle: true })).toBe(lease.leaseId);
+      expect(self.leases.registerOwnedLease(ownerValue(lease.shape, lease.offsets), { idle: true })).toBe(lease.leaseId);
     }
 
     const sent = capture(self);

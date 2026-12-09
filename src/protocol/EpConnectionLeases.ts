@@ -7,6 +7,7 @@ import { EpPacketRequest } from "../net/packets/EpPacketRequest.js";
 import { EpPacketReply } from "../net/packets/EpPacketReply.js";
 import { EpPacketNotification } from "../net/packets/EpPacketNotification.js";
 import type { PlainTdu } from "../data/PlainTdu.js";
+import { RaggedTensor, raggedOfHead } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
 import { TensorChunks, type TensorBox } from "../data/TensorChunks.js";
@@ -168,8 +169,13 @@ class LeaseSession {
 interface OwnedLease {
   readonly id: number;
   readonly head: TensorHead;
-  /** The leased tensor, or `null` for a forwarding lease. */
+  /**
+   * The leased tensor, or `null` for a forwarding lease; for a ragged value its values tensor,
+   * which the reads are served from (docs/tensor-ragged.md, "Leases").
+   */
   readonly tensor: Tensor | null;
+  /** The leased ragged value, given back by a return to owner; `null` for a tensor. */
+  readonly ragged: RaggedTensor | null;
   /** The handle a forwarding lease reads from. */
   readonly forward: TensorLease | null;
   /** The call an argument lease belongs to; `null` for a lease with an idle deadline. */
@@ -212,7 +218,8 @@ interface HeldRecord {
   readonly owner: ConnectionLeases;
   state: "live" | "released" | "ended";
   endCode: number | null;
-  loaded: Tensor | null;
+  /** The whole value once loaded: a ragged value for a ragged head. */
+  loaded: Tensor | RaggedTensor | null;
   loading: LeaseTransfer | null;
   pins: number;
   releasePending: boolean;
@@ -253,6 +260,31 @@ class LeaseTransfer {
 }
 
 const records = new WeakMap<TensorLease, HeldRecord>();
+
+/**
+ * Bytes a result lease counts against `maximumLeasedBytes` and the process bound: the element
+ * bytes, and for a ragged value its offsets too, its content length (docs/tensor-ragged.md, "Leases").
+ */
+function leasedBytesOf(head: TensorHead): number {
+  return head.byteLength + (head.ragged?.contentLength ?? 0);
+}
+
+/**
+ * What a load gives: the loaded tensor, or for a ragged lease the ragged value the load made of
+ * it, which every caller of the same load shares.
+ */
+function wholeOf(record: HeldRecord, values: AsyncReply<Tensor>): AsyncReply<Tensor | RaggedTensor> {
+  if (!record.head.ragged) return values as unknown as AsyncReply<Tensor | RaggedTensor>;
+  const whole = new AsyncReply<Tensor | RaggedTensor>();
+  values.then(
+    (tensor) => {
+      const ragged = record.head.ragged!;
+      whole.trigger(record.loaded ?? raggedOfHead(ragged.descriptor, ragged.offsets, tensor));
+    },
+    (error: AsyncException) => whole.triggerError(error),
+  );
+  return whole;
+}
 
 const finalizer: FinalizationRegistry<HeldRecord> | null =
   typeof FinalizationRegistry === "function"
@@ -328,6 +360,7 @@ export class TensorLease {
    * loaded, the region is copied from the loaded tensor. The result is the caller's own.
    */
   getRegion(offset: readonly number[], size: readonly number[]): AsyncReply<Tensor> {
+    // For a ragged lease the region is one of its values tensor (docs/tensor-ragged.md, "Leases").
     const record = recordOf(this);
     return record.owner.readRegion(record, this, offset, size);
   }
@@ -335,11 +368,13 @@ export class TensorLease {
   /**
    * Loads the whole tensor, in chunks of the connection's `chunkBytes`, in row-major order,
    * within the connection's read window. A second call while loading shares the load; a call
-   * after it gives the loaded tensor.
+   * after it gives the loaded tensor. A ragged lease loads its values tensor and gives the
+   * ragged value, with the offsets of its head (docs/tensor-ragged.md, "Leases"); the type
+   * parameter names what the caller expects.
    */
-  load(options: LeaseLoadOptions = {}): AsyncReply<Tensor> {
+  load<T extends Tensor | RaggedTensor = Tensor>(options: LeaseLoadOptions = {}): AsyncReply<T> {
     const record = recordOf(this);
-    return record.owner.loadWhole(record, this, options);
+    return record.owner.loadWhole(record, this, options) as unknown as AsyncReply<T>;
   }
 
   /**
@@ -472,7 +507,7 @@ export class ConnectionLeases {
    *   is not open: a lease registered then would outlive the session it was made for
    */
   registerOwnedLeases(
-    sources: ReadonlyArray<Tensor | TensorLease>,
+    sources: ReadonlyArray<Tensor | RaggedTensor | TensorLease>,
     ownership: LeaseOwnership,
     options: OwnedLeaseOptions = {},
   ): number[] {
@@ -492,11 +527,12 @@ export class ConnectionLeases {
           throw transferFailed(`${source.toString()} is no longer live; it cannot be forwarded.`);
         heads.push(record.head);
         counted++;
-      } else if (source instanceof Tensor) {
+      } else if (source instanceof Tensor || source instanceof RaggedTensor) {
         const head = TensorHead.of(source);
         heads.push(head);
         if (idle) {
-          bytes += head.byteLength;
+          // A ragged value counts its content length: the owner holds its offsets too.
+          bytes += leasedBytesOf(head);
           counted++;
         }
       } else {
@@ -527,24 +563,30 @@ export class ConnectionLeases {
 
     // A copy is made once, when the lease is created (docs/tensor-arguments.md, "LeaseCopies"),
     // and every copy before any table changes: one that fails leaves nothing registered.
-    const tensors = sources.map((source) =>
-      source instanceof Tensor && connection.leaseCopies
-        ? source.copyRegion(new Array<number>(source.rank).fill(0), source.shape)
-        : source instanceof Tensor
+    // A ragged value is copied whole, offsets and elements.
+    const copies = sources.map((source) =>
+      source instanceof TensorLease
+        ? null
+        : !connection.leaseCopies
           ? source
-          : null,
+          : source instanceof RaggedTensor
+            ? source.copy()
+            : source.copyRegion(new Array<number>(source.rank).fill(0), source.shape),
     );
+    const tensors = copies.map((copy) => (copy instanceof RaggedTensor ? copy.values : copy));
 
     const registered: OwnedLease[] = [];
     try {
       sources.forEach((source, i) => {
         const forward = source instanceof TensorLease ? source : null;
         const tensor = tensors[i];
-        const leaseBytes = tensor && idle ? heads[i].byteLength : 0;
+        const leaseBytes = tensor && idle ? leasedBytesOf(heads[i]) : 0;
+        const copy = copies[i];
         const lease: OwnedLease = {
           id: this.allocateId(),
           head: heads[i],
           tensor,
+          ragged: copy instanceof RaggedTensor ? copy : null,
           forward,
           call,
           bytes: leaseBytes,
@@ -596,7 +638,7 @@ export class ConnectionLeases {
   }
 
   /** {@link registerOwnedLeases} for one source. */
-  registerOwnedLease(source: Tensor | TensorLease, ownership: LeaseOwnership, options: OwnedLeaseOptions = {}): number {
+  registerOwnedLease(source: Tensor | RaggedTensor | TensorLease, ownership: LeaseOwnership, options: OwnedLeaseOptions = {}): number {
     return this.registerOwnedLeases([source], ownership, options)[0];
   }
 
@@ -612,11 +654,12 @@ export class ConnectionLeases {
    * tensor, or the handle a forwarding lease reads. Its idle deadline starts again. `null` when
    * the lease is not live, which fails the message with `TransferFailed`.
    */
-  resolveReturned(leaseId: number): Tensor | TensorLease | null {
+  resolveReturned(leaseId: number): Tensor | RaggedTensor | TensorLease | null {
     const lease = this.owned.get(leaseId >>> 0);
     if (!lease) return null;
     this.touch(lease);
-    return lease.tensor ?? lease.forward;
+    // A ragged lease gives back the ragged value, not its values tensor.
+    return lease.ragged ?? lease.tensor ?? lease.forward;
   }
 
   /**
@@ -1128,7 +1171,7 @@ export class ConnectionLeases {
   // ---- holder: reading ----
 
   /** @internal {@link TensorLease.load}. */
-  loadWhole(record: HeldRecord, handle: TensorLease, options: LeaseLoadOptions): AsyncReply<Tensor> {
+  loadWhole(record: HeldRecord, handle: TensorLease, options: LeaseLoadOptions): AsyncReply<Tensor | RaggedTensor> {
     // A dead handle fails, loaded or not (docs/tensor-arguments.md, "Sender: head or inline", rule 4).
     if (record.session.ended) return failed(this.refusal(record)!);
     if (record.loaded) return AsyncReply.fromResult(record.loaded);
@@ -1144,7 +1187,9 @@ export class ConnectionLeases {
       const loading = transfer;
       transfer.reply.then(
         (tensor) => {
-          record.loaded = tensor;
+          // A ragged lease loads its values tensor; the offsets came with the head.
+          const ragged = record.head.ragged;
+          record.loaded = ragged ? raggedOfHead(ragged.descriptor, ragged.offsets, tensor) : tensor;
           if (record.loading === loading) record.loading = null;
         },
         () => {
@@ -1153,11 +1198,11 @@ export class ConnectionLeases {
       );
       if (options.onProgress) transfer.progress.push(options.onProgress);
       this.start(transfer);
-      return transfer.reply;
+      return wholeOf(record, transfer.reply);
     }
 
     if (options.onProgress) transfer.progress.push(options.onProgress);
-    return transfer.reply;
+    return wholeOf(record, transfer.reply);
   }
 
   /** @internal {@link TensorLease.getRegion}. */
@@ -1170,7 +1215,10 @@ export class ConnectionLeases {
     if (record.session.ended) return failed(this.refusal(record)!);
     if (!regionFits(record.head.shape, offset, size))
       return failed(new RangeError(LeaseErrors.leaseRegion(record.id, record.head, offset, size)));
-    if (record.loaded) return AsyncReply.fromResult(record.loaded.copyRegion(offset, size));
+    if (record.loaded) {
+      const loaded = record.loaded instanceof RaggedTensor ? record.loaded.values : record.loaded;
+      return AsyncReply.fromResult(loaded.copyRegion(offset, size));
+    }
     const refused = this.refusal(record);
     if (refused) return failed(refused);
     if (elementsOf(size) === 0) return AsyncReply.fromResult(Tensor.zeros(record.head.element, size));
@@ -1470,17 +1518,17 @@ export class ConnectionLeases {
    * @param extraBytes bytes the call loads besides `handles`, admitted with them: a forwarding
    *   lease of this side returned to it, which is read from the connection it forwards
    */
-  loadArguments(
+  loadArguments<T extends Tensor | RaggedTensor = Tensor>(
     handles: readonly TensorLease[],
     extraBytes = 0,
-  ): AsyncReply<{ tensors: Tensor[]; admission: LeaseAdmission }> {
+  ): AsyncReply<{ tensors: T[]; admission: LeaseAdmission }> {
     let bytes = extraBytes;
     for (const handle of handles) bytes += recordOf(handle).head.byteLength;
-    const reply = new AsyncReply<{ tensors: Tensor[]; admission: LeaseAdmission }>();
+    const reply = new AsyncReply<{ tensors: T[]; admission: LeaseAdmission }>();
     this.admitArguments(bytes).then(
       (admission) => {
         this.loadEach(handles, false).then(
-          (tensors) => reply.trigger({ tensors, admission }),
+          (tensors) => reply.trigger({ tensors: tensors as T[], admission }),
           (error: AsyncException) => {
             admission.release();
             reply.triggerError(error);
@@ -1501,7 +1549,10 @@ export class ConnectionLeases {
    * @param extraBytes bytes the result loads besides `handles`, counted with them: a forwarding
    *   lease of this side returned to it, which is read from the connection it forwards
    */
-  loadResult(handles: readonly TensorLease[], extraBytes = 0): AsyncReply<Tensor[]> {
+  loadResult<T extends Tensor | RaggedTensor = Tensor>(
+    handles: readonly TensorLease[],
+    extraBytes = 0,
+  ): AsyncReply<T[]> {
     let bytes = extraBytes;
     for (const handle of handles) bytes += recordOf(handle).head.byteLength;
     const maximum = this.host.connection.maximumResultLoad;
@@ -1515,19 +1566,19 @@ export class ConnectionLeases {
         ),
       );
     }
-    return this.loadEach(handles, true);
+    return this.loadEach(handles, true) as unknown as AsyncReply<T[]>;
   }
 
-  private loadEach(handles: readonly TensorLease[], release: boolean): AsyncReply<Tensor[]> {
-    const reply = new AsyncReply<Tensor[]>();
-    const tensors = new Array<Tensor>(handles.length);
+  private loadEach(handles: readonly TensorLease[], release: boolean): AsyncReply<Array<Tensor | RaggedTensor>> {
+    const reply = new AsyncReply<Array<Tensor | RaggedTensor>>();
+    const tensors = new Array<Tensor | RaggedTensor>(handles.length);
     let remaining = handles.length;
     if (remaining === 0) {
       reply.trigger(tensors);
       return reply;
     }
     handles.forEach((handle, i) => {
-      handle.load().then(
+      handle.load<Tensor | RaggedTensor>().then(
         (tensor) => {
           tensors[i] = tensor;
           if (release) this.releaseHandles([handle]);

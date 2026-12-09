@@ -8,6 +8,7 @@ import { Uuid } from "./Uuid.js";
 import { merge } from "./DC.js";
 import { Tru, TruComposite, TruTypeDef, canUseTypeOfTarget, type RemoteTypeDefResolver } from "./Tru.js";
 import { Tensor } from "./Tensor.js";
+import { RaggedTensor } from "./RaggedTensor.js";
 import { TensorHead } from "./TensorHead.js";
 import { LeaseRef } from "./LeaseRef.js";
 import { castContained, isCastDeclaration } from "./TensorCast.js";
@@ -186,6 +187,7 @@ function composeValue(value: unknown, warehouse: unknown, connection: unknown): 
   if (value instanceof Decimal128) return S.decimal128Composer(value);
   if (value instanceof Uint8Array) return S.rawDataComposer(value, connection);
   if (value instanceof Tensor) return S.tensorComposer(value, connection);
+  if (value instanceof RaggedTensor) return S.raggedComposer(value, connection);
   if (value instanceof TensorHead) return S.tensorHeadComposer(value, connection);
   if (value instanceof TypedList) return typedListComposer(value, warehouse, connection);
   if (value instanceof TypedMap) return typedMapComposer(value, warehouse, connection);
@@ -740,7 +742,7 @@ export async function parseStateAsync(
     requestSequence,
   );
   if (tdu.tduClass === TduClass.Invalid) throw new Error("DataType can't be parsed.");
-  const head = TensorHead.tryRead(tdu);
+  const head = TensorHead.tryRead(tdu, true, warehouse);
   return {
     value: head ?? (await parseAsyncTdu(tdu, warehouse, remoteResolver, requestSequence)),
     length: tdu.totalLength,
@@ -750,7 +752,9 @@ export async function parseStateAsync(
 /**
  * Decode the arguments of a property notification: a list whose item `stateIndex` is the value
  * of the property, which may be a {@link TensorHead} (docs/tensor-large.md, "Head"). No other
- * item may be one, and nothing inside the value.
+ * item may be one, and nothing inside the value. The value of a `PropertyModified` may be a
+ * ragged head; the `Value` of a `PropertyRegionModified` is a region of a values tensor, and
+ * `allowRagged` is false for it (docs/tensor-ragged.md, "Heads").
  *
  * @internal
  */
@@ -761,6 +765,7 @@ export async function parseNotificationAsync(
   warehouse: unknown,
   remoteResolver: RemoteTypeDefResolver | undefined,
   requestSequence: readonly bigint[] | null,
+  allowRagged = true,
 ): Promise<unknown> {
   const tdu = await ParsedTdu.parseAsync(
     data,
@@ -773,5 +778,5 @@ export async function parseNotificationAsync(
   if (tdu.tduClass === TduClass.Invalid) throw new Error("DataType can't be parsed.");
   if (tdu.identifier !== TduIdentifier.List)
     return parseAsyncTdu(tdu, warehouse, remoteResolver, requestSequence);
-  return D.stateListParserAsync(tdu, stateIndex, warehouse, remoteResolver, requestSequence);
+  return D.stateListParserAsync(tdu, stateIndex, warehouse, remoteResolver, requestSequence, allowRagged);
 }

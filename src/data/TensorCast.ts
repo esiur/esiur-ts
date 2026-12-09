@@ -1,5 +1,6 @@
 import { Tensor, type TensorData } from "./Tensor.js";
-import { TruComposite, TruPrimitive, TruTensor, isTensorOnly, type Tru } from "./Tru.js";
+import { RaggedTensor } from "./RaggedTensor.js";
+import { TruComposite, TruPrimitive, TruRagged, TruTensor, isTensorOnly, type Tru } from "./Tru.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import { TypedList, type TypedListValues } from "./descriptors.js";
 
@@ -30,7 +31,7 @@ export const declaredMember = {
 } as const;
 
 /** The declaration as an error names it: its `toString()` without the `?` of a nullable one. */
-function declaredText(declared: TruTensor): string {
+function declaredText(declared: TruTensor | TruRagged): string {
   const text = declared.toString();
   return declared.nullable ? text.slice(0, -1) : text;
 }
@@ -43,7 +44,10 @@ function declaredText(declared: TruTensor): string {
  * rule's to judge.
  */
 export function describeTensorMismatch(declared: Tru | null | undefined, value: unknown): string | null {
-  if (!(declared instanceof TruTensor) || !(value instanceof Tensor)) return null;
+  // A ragged declaration accepts no tensor and a tensor declaration no ragged value
+  // (docs/tensor-ragged.md, "Type descriptor").
+  if (!(declared instanceof TruTensor || declared instanceof TruRagged)) return null;
+  if (!(value instanceof Tensor || value instanceof RaggedTensor)) return null;
   if (declared.accepts(value.descriptor)) return null;
   return `is declared ${declaredText(declared)} and cannot hold ${value.toString()}.`;
 }
@@ -72,6 +76,8 @@ function cast(
 ): unknown {
   if (declared == null || value == null) return value;
 
+  if (declared instanceof TruRagged) return castRagged(declared, value, member, checkShape);
+
   if (declared instanceof TruTensor) {
     let tensor: Tensor;
     let given = false;
@@ -88,6 +94,11 @@ function cast(
             `${Array.isArray(value) ? "array" : value.constructor.name}: ${(error as Error).message}.`,
         );
       }
+    } else if (value instanceof RaggedTensor) {
+      // Rule 4: a ragged value is not a tensor (docs/tensor-ragged.md, "Casting").
+      throw new TensorDeclarationError(
+        `${member()} is declared ${declaredText(declared)} and cannot hold ${value.toString()}.`,
+      );
     } else {
       // Rule 4: nothing else converts. What is not a tensor is not judged here.
       return value;
@@ -136,7 +147,55 @@ function cast(
     return receive ? values : new TypedList(element, values);
   }
 
+  // A ragged value converts to no list (docs/tensor-ragged.md, "Casting", decision 8).
+  if (
+    value instanceof RaggedTensor &&
+    declared instanceof TruComposite &&
+    declared.identifier === TruIdentifier.TypedList
+  ) {
+    const text = declared.toString();
+    throw new TensorDeclarationError(
+      `${member()} is declared ${declared.nullable ? text.slice(0, -1) : text} and cannot hold ` +
+        `${value.toString()}: a ragged value converts to no list.`,
+    );
+  }
+
   return value;
+}
+
+/**
+ * The casting rules where a ragged tensor is declared (docs/tensor-ragged.md, "Casting"): a
+ * ragged value is checked; a list becomes the ragged value of the declared element (rule 2r); a
+ * dense tensor is refused (rule 4). Anything else is not judged here.
+ */
+function castRagged(declared: TruRagged, value: unknown, member: () => string, checkShape: boolean): unknown {
+  let ragged: RaggedTensor;
+  if (value instanceof RaggedTensor) ragged = value;
+  else if (value instanceof Tensor)
+    throw new TensorDeclarationError(
+      `${member()} is declared ${declaredText(declared)} and cannot hold ${value.toString()}.`,
+    );
+  else if (Array.isArray(value) || isTypedArray(value)) {
+    try {
+      ragged = RaggedTensor.fromList(declared, value);
+    } catch (error) {
+      throw new TensorDeclarationError(
+        `${member()} is declared ${declaredText(declared)} and cannot hold this ` +
+          `${Array.isArray(value) ? "array" : value.constructor.name}: ${(error as Error).message}.`,
+      );
+    }
+  } else return value;
+
+  // The shape check treats a list as the value it becomes. Inside another value only the element
+  // type is checked, as for a tensor.
+  const accepted = checkShape
+    ? declared.accepts(ragged.descriptor)
+    : ragged.element === declared.element.identifier;
+  if (!accepted)
+    throw new TensorDeclarationError(
+      `${member()} is declared ${declaredText(declared)} and cannot hold ${ragged.toString()}.`,
+    );
+  return ragged;
 }
 
 /**
@@ -186,6 +245,7 @@ export function castContained(declared: Tru | null | undefined, value: unknown, 
 export function isCastDeclaration(declared: Tru | null | undefined): boolean {
   return (
     declared instanceof TruTensor ||
+    declared instanceof TruRagged ||
     (declared instanceof TruComposite && declared.identifier === TruIdentifier.TypedList)
   );
 }

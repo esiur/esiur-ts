@@ -4,7 +4,8 @@
  * Values < 0x40 are primitives. Values ≥ 0x40 set bit 6 (the "composite/ref"
  * flag); their bits 3-5 encode the sub-type count, so `TypedList` (0x48) implies
  * one sub-type and `TypedMap`/`Tuple2` (0x50/0x51) imply two. `Tensor` (0x49) has
- * one sub-type as well, and is the only composite with bytes after its sub-types.
+ * one sub-type as well, and so does `Ragged` (0x4A); they are the only composites with bytes
+ * after their sub-types.
  */
 export enum TruIdentifier {
   Void = 0x0,
@@ -58,6 +59,11 @@ export enum TruIdentifier {
   TypedList = 0x48,
   /** One sub-type (the element), followed by a rank byte and the sizes (see `TruTensor`). */
   Tensor = 0x49,
+  /**
+   * A ragged tensor (docs/tensor-ragged.md): one sub-type (the element), followed by a rank byte
+   * and the sizes, with `0xFFFFFFFE` for a ragged dimension (see `TruRagged`).
+   */
+  Ragged = 0x4a,
 
   Tuple2 = 0x50,
   TypedMap = 0x51,

@@ -15,6 +15,7 @@ import {
   composeLeasedReply,
   composeRegionReply,
   isLeasedAnswerable,
+  planLeases,
   readCallRequest,
   readLeaseEnded,
   readLeaseRegionRequest,
@@ -31,10 +32,17 @@ import {
   type TensorData,
 } from "../../src/data/Tensor.js";
 import { castToDeclared } from "../../src/data/TensorCast.js";
+import {
+  RaggedTensor,
+  raggedLengthMismatch,
+  raggedRegionValueMessage,
+  raggedRowsRegion,
+  type RaggedDimension,
+} from "../../src/data/RaggedTensor.js";
 import { TensorChunks, type TensorBox } from "../../src/data/TensorChunks.js";
-import { TensorHead } from "../../src/data/TensorHead.js";
+import { RaggedHead, TensorHead } from "../../src/data/TensorHead.js";
 import { TensorRegion } from "../../src/data/TensorRegion.js";
-import { Tru, TruTensor, TruTypeDef, tensorElementSize } from "../../src/data/Tru.js";
+import { Tru, TruRagged, TruTensor, TruTypeDef, tensorElementSize } from "../../src/data/Tru.js";
 import { TruIdentifier } from "../../src/data/TruIdentifier.js";
 import { Uuid } from "../../src/data/Uuid.js";
 import { u8, u16, u32, u64 } from "../../src/data/widths.js";
@@ -172,10 +180,11 @@ interface TensorFixture {
     valuesHex: string;
     hex: string;
   }>;
+  /** An item with `offsets` is a ragged value, in a list declared `TypedList<Ragged<element>>`. */
   tensorLists: Array<{
     name: string;
     element: ElementName;
-    items: Array<{ element: ElementName; shape: number[]; dataHex: string }>;
+    items: Array<{ element: ElementName; shape: number[]; offsets?: number[][]; dataHex: string }>;
     hex: string;
   }>;
   rejects: Array<{ name: string; hex: string; reason: string }>;
@@ -204,6 +213,8 @@ interface TensorFixture {
     name: string;
     dtype: DtypeName;
     shape: number[];
+    /** A ragged value: its offsets; `shape` writes "~" and the region addresses its values tensor. */
+    offsets?: number[][];
     offset: number[];
     size: number[];
     whole: string;
@@ -216,6 +227,7 @@ interface TensorFixture {
     name: string;
     dtype: DtypeName;
     shape: number[];
+    offsets?: number[][];
     offset: number[];
     size: number[];
     message: string;
@@ -239,6 +251,7 @@ interface TensorFixture {
     offset: number[] | null;
     dtype: DtypeName;
     shape: number[];
+    offsets?: number[][];
     data: string;
     packet: string;
   }>;
@@ -280,7 +293,7 @@ interface TensorFixture {
       memberIndex: number;
       retain: boolean;
       value: JournalValue;
-      whole: JournalTensor | null;
+      whole: (JournalTensor & { offsets?: number[][] }) | null;
     }>;
     head: string;
     discardedThrough: string;
@@ -312,6 +325,7 @@ interface TensorFixture {
     position: "value" | "propertyModified" | "propertyRegionModified" | "attach" | "reattach";
     dtype?: DtypeName;
     shape?: number[];
+    offsets?: number[][];
     byteLength?: number;
     hex?: string;
     action?: 0 | 2;
@@ -374,6 +388,11 @@ interface TensorFixture {
     index: number;
     dtype: DtypeName;
     shape: number[];
+    offsets?: number[][];
+    /** The rows `GetRows` reads; its run is `offset` and `size`. */
+    rows?: { first: number; count: number };
+    /** A reply whose region is refused, with this text; the entry then has no `region`. */
+    message?: string;
     whole: string;
     offset: number[];
     size: number[];
@@ -389,6 +408,11 @@ interface TensorFixture {
     index: number;
     dtype: DtypeName;
     shape: number[];
+    offsets?: number[][];
+    rows?: { first: number; count: number };
+    /** A write the node refuses, with this text; the entry then has no `reply`, `after` or `notification`. */
+    message?: string;
+    patchDtype?: DtypeName;
     whole: string;
     offset: number[];
     size: number[];
@@ -455,6 +479,7 @@ interface TensorFixture {
         callbackId: number;
         dtype: DtypeName;
         shape: number[];
+        offsets?: number[][];
         whole: string | null;
         offset: number[];
         size: number[];
@@ -469,7 +494,11 @@ interface TensorFixture {
     name: string;
     limits: { maximumAllocationSize: number; maximumPacketSize: number; inlineTensorLimit: number; alreadyInline: number };
     byteLengths: number[];
+    /** The offset bytes of each item, 0 for a tensor (docs/tensor-ragged.md, "Leases"). */
+    offsetBytes?: number[];
     leased: boolean[];
+    /** Whether sender rule 6 refuses the message. */
+    refused?: boolean;
   }>;
   /** Messages a receiver refuses. */
   leaseRejects: Array<{
@@ -486,7 +515,7 @@ interface TensorFixture {
     name: string;
     side: "owner" | "caller" | "node";
     opened: boolean;
-    leases: Array<{ leaseId: number; dtype: DtypeName; shape: number[] }>;
+    leases: Array<{ leaseId: number; dtype: DtypeName; shape: number[]; offsets?: number[][] }>;
     limits: { maximumAllocationSize: number; maximumPacketSize: number };
     steps: Array<{ from: "peer" | "self"; packet: string }>;
     expect:
@@ -536,13 +565,21 @@ interface TensorFixture {
   }>;
 }
 
+/** A ragged value in a field: a tensor's form with `"~"` in `shape` and its `offsets` (docs/tensor-ragged.md). */
+interface RaggedField {
+  dtype: DtypeName;
+  shape: RaggedDimension[];
+  offsets: number[][];
+  data: string;
+}
+
 /** The fields of a QuantizedTensor as the quantized sections write them; a tensor is `{ dtype, shape, data }`. */
 interface QuantizedFields {
   Axis: number | null;
   BlockSize: number;
   Packing: number;
   Scale: JournalTensor | null;
-  Values: JournalTensor | null;
+  Values: JournalTensor | RaggedField | null;
   Width: number;
   ZeroPoint: JournalTensor | null;
 }
@@ -561,7 +598,7 @@ interface QuantizedOutcomes {
 /** A value of the lease sections. */
 type LeaseValue =
   | JournalValue
-  | { lease: number; head: { dtype: DtypeName; shape: number[] } }
+  | { lease: number; head: FixtureHead }
   | { record: { typeDefId: string; fields: LeaseValue[] } }
   | { tuple: { types: string[]; elements: LeaseValue[] } }
   | { int32List: number[] };
@@ -573,6 +610,7 @@ interface LeaseHead {
   returned: boolean;
   dtype: DtypeName;
   shape: number[];
+  offsets?: number[][];
 }
 
 interface LeaseRecordType {
@@ -588,7 +626,22 @@ interface FixtureBox {
 }
 
 /** A value where a head may be: a value of the journal sections, or a head. */
-type StateValue = JournalValue | { head: { dtype: DtypeName; shape: number[] } };
+type StateValue = JournalValue | { head: FixtureHead };
+
+/** A head as the fixture writes it: a ragged one has `offsets`, and its `shape` writes "~". */
+interface FixtureHead {
+  dtype: DtypeName;
+  shape: number[];
+  offsets?: number[][];
+}
+
+/** A ragged value as the fixture writes it (docs/tensor-ragged.md, "Conformance"). */
+interface RaggedJson {
+  dtype: DtypeName;
+  shape: RaggedDimension[];
+  offsets: number[][];
+  data: string;
+}
 
 /** The state of a property in an attach or reattach reply. `index` is there in a reattach reply. */
 interface FixtureState {
@@ -628,6 +681,7 @@ interface JournalTensor {
  */
 type JournalValue =
   | { tensor: JournalTensor }
+  | { ragged: RaggedJson }
   | { region: JournalTensor & { offset: number[] } }
   | { text: string }
   | { null: true }
@@ -775,10 +829,55 @@ function readJson(text: string, declared: ElementName | null): Tensor {
 
 const journalTensor = (value: JournalTensor): Tensor => tensorOf(ELEMENT_OF[value.dtype], value.shape, value.data);
 
+/** A ragged value of the fixture: its element type, its shape with "~", its offsets and its values. */
+const raggedOf = (value: { dtype: DtypeName; shape: readonly unknown[]; offsets: number[][]; data: string }): RaggedTensor =>
+  RaggedTensor.fromBytes(
+    TruIdentifier[ELEMENT_OF[value.dtype]],
+    value.shape as RaggedDimension[],
+    value.offsets,
+    bytes(value.data),
+  );
+
+/** The shape of the values tensor: the last offset, then the sizes after the last ragged dimension. */
+function valuesShapeOf(shape: readonly unknown[], offsets: number[][]): number[] {
+  const last = shape.lastIndexOf("~");
+  return [offsets[offsets.length - 1].at(-1)!, ...(shape.slice(last + 1) as number[])];
+}
+
+/** A head of the fixture; a ragged one is the head of its values tensor with its offsets. */
+function headOf(head: FixtureHead): TensorHead {
+  const element = TruIdentifier[ELEMENT_OF[head.dtype]];
+  if (!head.offsets) return new TensorHead(element, head.shape);
+  const shape = head.shape as unknown as RaggedDimension[];
+  return new TensorHead(
+    element,
+    valuesShapeOf(shape, head.offsets),
+    new RaggedHead(new TruRagged(element, false, shape), head.offsets.map((list) => Uint32Array.from(list))),
+  );
+}
+
+/** A head as the fixture writes it. */
+function describeHead(head: TensorHead): FixtureHead {
+  if (!head.ragged) return { dtype: dtypeOf(head.element), shape: [...head.shape] };
+  return {
+    dtype: dtypeOf(head.element),
+    shape: [...head.ragged.descriptor.sizes] as number[],
+    offsets: head.ragged.offsets.map((list) => Array.from(list)),
+  };
+}
+
+const describeRagged = (value: RaggedTensor): RaggedJson => ({
+  dtype: dtypeOf(value.element),
+  shape: [...value.shape],
+  offsets: value.offsets.map((list) => Array.from(list)),
+  data: hex(value.values.toBytes()),
+});
+
 /** A value of the journal sections as a journal entry holds it. */
 function journalValue(value: JournalValue): unknown {
   if ("text" in value) return value.text;
   if ("tensor" in value) return journalTensor(value.tensor);
+  if ("ragged" in value) return raggedOf(value.ragged);
   if ("null" in value) return null;
   if ("uint8" in value) return u8(value.uint8);
   if ("uint32" in value) return u32(value.uint32);
@@ -795,6 +894,7 @@ function describeJournalValue(value: unknown): JournalValue {
   if (typeof value === "string") return { text: value };
   if (value === null) return { null: true };
   if (value instanceof Tensor) return { tensor: describe(value) };
+  if (value instanceof RaggedTensor) return { ragged: describeRagged(value) };
   if (value instanceof TensorRegion) {
     const { dtype, shape, data } = describe(value.value);
     return { region: { offset: [...value.offset], dtype, shape, data } };
@@ -829,14 +929,13 @@ const describeTensor = (tensor: Tensor): JournalTensor => ({
 
 /** A value where a head may be, as the composer takes it. */
 function stateValue(value: StateValue): unknown {
-  if ("head" in value) return new TensorHead(TruIdentifier[ELEMENT_OF[value.head.dtype]], value.head.shape);
+  if ("head" in value) return headOf(value.head);
   return journalValue(value);
 }
 
 /** A value read from where a head may be, as the fixture writes it. */
 function describeState(value: unknown): StateValue {
-  if (value instanceof TensorHead)
-    return { head: { dtype: dtypeOf(value.element), shape: [...value.shape] } };
+  if (value instanceof TensorHead) return { head: describeHead(value) };
   return describeJournalValue(value);
 }
 
@@ -945,8 +1044,7 @@ const leaseRecordFields = (typeDefId: string): string[] =>
 
 /** A value of the lease sections as a sender passes it. */
 function leaseArgument(value: LeaseValue): unknown {
-  if ("lease" in value)
-    return new LeaseRef(value.lease, new TensorHead(TruIdentifier[ELEMENT_OF[value.head.dtype]], value.head.shape));
+  if ("lease" in value) return new LeaseRef(value.lease, headOf(value.head));
   if ("record" in value) {
     const Class = leaseRecordClass(value.record.typeDefId);
     const record = new Class() as unknown as RecordFields;
@@ -964,11 +1062,7 @@ function leaseArgument(value: LeaseValue): unknown {
 
 /** A value a receiver read, as the lease sections write it; a tuple by its elements alone. */
 function describeLease(value: unknown): unknown {
-  if (value instanceof LeaseRef)
-    return {
-      lease: value.leaseId,
-      head: { dtype: dtypeOf(value.head.element), shape: [...value.head.shape] },
-    };
+  if (value instanceof LeaseRef) return { lease: value.leaseId, head: describeHead(value.head) };
   if (value instanceof EsiurRecord) {
     const builtIn = wellKnownTypeDefByType(value.constructor);
     const typeDefId = builtIn
@@ -1014,8 +1108,7 @@ const describeLeaseRef = (lease: LeaseRef): LeaseHead => ({
   argument: lease.position.argument,
   member: lease.position.member,
   returned: lease.returned,
-  dtype: dtypeOf(lease.head.element),
-  shape: [...lease.head.shape],
+  ...describeHead(lease.head),
 });
 
 function callTarget(entry: TensorFixture["leasedCalls"][number]): unknown[] {
@@ -1036,7 +1129,13 @@ function expectPacket(data: Uint8Array, method: EpPacketMethod, action: number, 
 
 /** A QuantizedTensor with the fields the quantized sections give. */
 function quantizedRecord(fields: QuantizedFields): QuantizedTensor {
-  const tensor = (value: JournalTensor | null): Tensor | null => (value === null ? null : journalTensor(value));
+  const tensor = (value: JournalTensor | RaggedField | null): Tensor | null => {
+    if (value === null) return null;
+    // A ragged Values, which only rule 1 refuses: the field holds whatever the wire gave.
+    if ("offsets" in value)
+      return RaggedTensor.fromBytes(TruIdentifier[ELEMENT_OF[value.dtype]], value.shape, value.offsets, bytes(value.data)) as unknown as Tensor;
+    return journalTensor(value);
+  };
   return new QuantizedTensor({
     Axis: fields.Axis,
     BlockSize: fields.BlockSize,
@@ -1052,8 +1151,15 @@ function quantizedRecord(fields: QuantizedFields): QuantizedTensor {
 function describeQuantized(value: unknown): QuantizedFields {
   expect(value).toBeInstanceOf(QuantizedTensor);
   const record = value as QuantizedTensor;
-  const tensor = (field: unknown): JournalTensor | null => {
+  const tensor = (field: unknown): JournalTensor | RaggedField | null => {
     if (field === null) return null;
+    if (field instanceof RaggedTensor)
+      return {
+        dtype: dtypeOf(field.element),
+        shape: [...field.shape],
+        offsets: field.offsets.map((list) => Array.from(list)),
+        data: hex(field.values.toBytes()),
+      };
     expect(field).toBeInstanceOf(Tensor);
     return describeTensor(field as Tensor);
   };
@@ -1061,10 +1167,10 @@ function describeQuantized(value: unknown): QuantizedFields {
     Axis: record.Axis,
     BlockSize: record.BlockSize,
     Packing: record.Packing,
-    Scale: tensor(record.Scale),
+    Scale: tensor(record.Scale) as JournalTensor | null,
     Values: tensor(record.Values),
     Width: record.Width,
-    ZeroPoint: tensor(record.ZeroPoint),
+    ZeroPoint: tensor(record.ZeroPoint) as JournalTensor | null,
   };
 }
 
@@ -1335,11 +1441,20 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
 
   describe("lists of tensors", () => {
     it.each(fixture.tensorLists)("$name", async (entry) => {
-      // TypedList<Tensor<element>> with any rank.
-      const list = typedList(
-        new TruTensor(TruIdentifier[entry.element]),
-        entry.items.map((item) => tensorOf(item.element, item.shape, item.dataHex)),
-      );
+      // TypedList<Tensor<element>> with any rank, or TypedList<Ragged<element>> with any rank
+      // when the items are ragged (docs/tensor-ragged.md, "Inside other values").
+      const ragged = entry.items.some((item) => item.offsets !== undefined);
+      const list = ragged
+        ? typedList(
+            new TruRagged(TruIdentifier[entry.element]),
+            entry.items.map((item) =>
+              RaggedTensor.fromBytes(TruIdentifier[item.element], item.shape, item.offsets!, bytes(item.dataHex)),
+            ),
+          )
+        : typedList(
+            new TruTensor(TruIdentifier[entry.element]),
+            entry.items.map((item) => tensorOf(item.element, item.shape, item.dataHex)),
+          );
       expect(hex(compose(list))).toBe(entry.hex);
 
       for (const parsed of [
@@ -1349,7 +1464,17 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         expect(Array.isArray(parsed)).toBe(true);
         const decoded = parsed as unknown[];
         expect(decoded.length).toBe(entry.items.length);
-        entry.items.forEach((item, index) => expectTensor(decoded[index], item));
+        entry.items.forEach((item, index) => {
+          if (item.offsets === undefined) return expectTensor(decoded[index], item);
+          const value = decoded[index] as RaggedTensor;
+          expect(value).toBeInstanceOf(RaggedTensor);
+          expect({
+            element: TruIdentifier[value.element],
+            shape: [...value.shape],
+            offsets: value.offsets.map((offsets) => Array.from(offsets)),
+            dataHex: hex(value.values.toBytes()),
+          }).toEqual(item);
+        });
       }
     });
   });
@@ -1486,6 +1611,18 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
   describe("regions", () => {
     it.each(fixture.regions)("$name", (entry) => {
       const element = ELEMENT_OF[entry.dtype];
+      if (entry.offsets) {
+        // A region of a ragged value is one of its values tensor; the offsets do not change.
+        const value = raggedOf({ ...entry, offsets: entry.offsets, data: entry.whole });
+        const copied = value.copyRegion(entry.offset, entry.size);
+        expect(copied.shape).toEqual(entry.size);
+        expect(hex(copied.toBytes())).toBe(entry.region);
+        value.assignRegion(new TensorRegion(entry.offset, tensorOf(element, entry.size, entry.patch)));
+        expect(hex(value.values.toBytes())).toBe(entry.after);
+        expect(describeRagged(value).offsets).toEqual(entry.offsets);
+        expect(hex(copied.toBytes())).toBe(entry.region);
+        return;
+      }
       const whole = tensorOf(element, entry.shape, entry.whole);
 
       const copied = whole.copyRegion(entry.offset, entry.size);
@@ -1511,6 +1648,16 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
     it.each(fixture.regionRejects)("$name", (entry) => {
       const element = ELEMENT_OF[entry.dtype];
       const width = elementWidth(element);
+      if (entry.offsets) {
+        const values = valuesShapeOf(entry.shape, entry.offsets);
+        const before = "01".repeat(values.reduce((a, b) => a * b, 1) * width);
+        const value = raggedOf({ ...entry, offsets: entry.offsets, data: before });
+        expect(() => value.copyRegion(entry.offset, entry.size)).toThrow(entry.message);
+        const region = new TensorRegion(entry.offset, tensorOf(element, entry.size, "00".repeat(entry.size[0] * width)));
+        expect(() => value.assignRegion(region)).toThrow(entry.message);
+        expect(hex(value.values.toBytes())).toBe(before);
+        return;
+      }
       const count = entry.shape.reduce((a, b) => a * b, 1);
       const before = "01".repeat(count * width);
       const whole = tensorOf(element, entry.shape, before);
@@ -1541,7 +1688,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
   });
 
   describe("notifications", () => {
-    it.each(fixture.notifications)("$name", (entry) => {
+    it.each(fixture.notifications)("$name", async (entry) => {
       const element = ELEMENT_OF[entry.dtype];
       const action =
         entry.action === 2 ? EpPacketNotification.PropertyRegionModified : EpPacketNotification.PropertyModified;
@@ -1550,6 +1697,26 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       const cursor = new ResourceCursor(new Uuid(generation), BigInt(entry.revision));
       const recordedAt = new Date(entry.recordedAt);
       expect(recordedAt.toISOString()).toBe(entry.recordedAt);
+      if (entry.offsets) {
+        // A whole ragged value: the shared packet, the general composer, and the reader of a
+        // notification, which takes a ragged value with no element as the value it is.
+        const value = raggedOf({ ...entry, offsets: entry.offsets });
+        const shared = new SharedPropertyPacket(entry.resourceId, entry.index, value, undefined, cursor, recordedAt, 0n);
+        expect(shared.needsHead(0, 0, 0)).toBe(false);
+        expect(hex(shared.get())).toBe(entry.packet);
+        const args: unknown[] = [u32(entry.resourceId), generation, u64(cursor.revision), recordedAt, u16(entry.index), value];
+        expect(hex(compose(args))).toBe(entry.packet.slice(2));
+        const parsed = (await parseNotificationAsync(bytes(entry.packet), 1, 5, null, undefined, null, true)) as unknown[];
+        expect(parsed).toHaveLength(6);
+        expect(parsed[5]).toBeInstanceOf(RaggedTensor);
+        expect(describeRagged(parsed[5] as RaggedTensor)).toEqual({
+          dtype: entry.dtype,
+          shape: entry.shape,
+          offsets: entry.offsets,
+          data: entry.data,
+        });
+        return;
+      }
       const tensor = tensorOf(element, entry.shape, entry.data);
       const offset = entry.offset ?? undefined;
       const base = BigInt(entry.base ?? "0");
@@ -1739,11 +1906,15 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
           memberIndex: step.memberIndex,
           value: journalValue(step.value),
         };
-        if (step.whole) entry.wholeValue = journalTensor(step.whole);
+        if (step.whole)
+          entry.wholeValue = step.whole.offsets ? raggedOf({ ...step.whole, offsets: step.whole.offsets }) : journalTensor(step.whole);
         expect(journal.appendJournalEntry(resource, entry, step.retain)).toBe(true);
         if (step.op === "whole" && entry.value instanceof Tensor) live.push(entry.value);
         if (entry.wholeValue instanceof Tensor) live.push(entry.wholeValue);
-        for (const tensor of live) new Uint8Array(tensor.data.buffer).fill(0xee);
+        // A ragged value's elements change in place as a tensor's do; its offsets never.
+        for (const value of [step.op === "whole" ? entry.value : undefined, entry.wholeValue])
+          if (value instanceof RaggedTensor) live.push(value.values);
+        for (const tensor of live) new Uint8Array(tensor.data.buffer, tensor.data.byteOffset, tensor.data.byteLength).fill(0xee);
       }
 
       const page = journal.queryJournal(resource, { limit: 10000 });
@@ -1915,8 +2086,11 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
   describe("heads", () => {
     it.each(fixture.heads.filter((d) => d.position === "value"))("$name", async (entry) => {
       const element = ELEMENT_OF[entry.dtype!];
-      const head = new TensorHead(TruIdentifier[element], entry.shape!);
+      const fixtureHead: FixtureHead = { dtype: entry.dtype!, shape: entry.shape! };
+      if (entry.offsets) fixtureHead.offsets = entry.offsets;
+      const head = headOf(fixtureHead);
       expect(hex(compose(head))).toBe(entry.hex);
+      // A ragged head's byte length is its values tensor's elements.
       expect(head.byteLength).toBe(entry.byteLength);
       expect(head.byteLength).toBe(head.length * elementWidth(element));
 
@@ -1925,7 +2099,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       const read = await parseStateAsync(data, 0, null, undefined, null);
       expect(read.length).toBe(data.length);
       expect(read.value).toBeInstanceOf(TensorHead);
-      expect(describeState(read.value)).toEqual({ head: { dtype: entry.dtype, shape: entry.shape } });
+      expect(describeState(read.value)).toEqual({ head: fixtureHead });
 
       // Anywhere else they are a tensor whose content is missing.
       expect(() => parse(data)).toThrow();
@@ -1940,6 +2114,27 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         const generation = bytes(entry.generation!);
         const cursor = new ResourceCursor(new Uuid(generation), BigInt(entry.revision!));
         const recordedAt = new Date(entry.recordedAt!);
+        if (entry.offsets) {
+          // A ragged head: sent for a ragged value whose elements pass the peer's limits, and
+          // by a relay that holds the head; read where a head may be.
+          const fixtureHead: FixtureHead = { dtype: entry.dtype!, shape, offsets: entry.offsets };
+          const head = headOf(fixtureHead);
+          const values = valuesShapeOf(shape, entry.offsets);
+          const width = elementWidth(ELEMENT_OF[entry.dtype!]);
+          const value = raggedOf({ ...fixtureHead, offsets: entry.offsets, data: "00".repeat(values.reduce((a, b) => a * b, 1) * width) });
+          const shared = new SharedPropertyPacket(entry.resourceId!, entry.index!, value, undefined, cursor, recordedAt, 0n);
+          expect(shared.elementBytes).toBe(head.byteLength);
+          expect(shared.needsHead(0, shared.elementBytes - 1, 0)).toBe(true);
+          expect(hex(shared.getHead())).toBe(entry.packet);
+          const relayed = new SharedPropertyPacket(entry.resourceId!, entry.index!, head, undefined, cursor, recordedAt, 0n);
+          expect(hex(relayed.get())).toBe(entry.packet);
+          const args: unknown[] = [u32(entry.resourceId!), generation, u64(cursor.revision), recordedAt, u16(entry.index!), head];
+          expect(hex(compose(args))).toBe(entry.packet!.slice(2));
+          const parsed = (await parseNotificationAsync(bytes(entry.packet!), 1, 5, null, undefined, null, true)) as unknown[];
+          expect(describeState(parsed[5])).toEqual({ head: fixtureHead });
+          expect(() => parse(bytes(entry.packet!), 1)).toThrow();
+          return;
+        }
         const offset = entry.offset ?? undefined;
         const base = BigInt(entry.base ?? "0");
         const region = entry.position === "propertyRegionModified";
@@ -2056,7 +2251,9 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         expect(alone === undefined || alone instanceof TensorHead).toBe(true);
         expect(alone instanceof TensorHead).toBe(entry.name === "as-a-value");
       } else {
-        await expect(parseNotificationAsync(data, 0, entry.stateIndex, null, undefined, null)).rejects.toThrow();
+        await expect(
+          parseNotificationAsync(data, 0, entry.stateIndex, null, undefined, null, entry.stateIndex !== 7),
+        ).rejects.toThrow(entry.reason.startsWith("Ragged<") ? entry.reason : undefined);
         expect(() => parse(data)).toThrow();
       }
     });
@@ -2185,6 +2382,49 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
   describe("region reads", () => {
     it.each(fixture.regionReads)("$name", async (entry) => {
       const element = ELEMENT_OF[entry.dtype];
+      if (entry.offsets) {
+        const offsets = entry.offsets;
+        const value = raggedOf({ ...entry, offsets, data: entry.whole });
+        // GetRows computes the run of the values tensor from the offsets.
+        if (entry.rows) {
+          const run = raggedRowsRegion(value.shape, value.offsets, entry.rows.first, entry.rows.count);
+          expect(run.offset).toEqual(entry.offset);
+          expect(run.size).toEqual(entry.size);
+        }
+        const connection = new EpConnection();
+        const sent: unknown[][] = [];
+        connection.sendRequest = (...request: unknown[]) => {
+          sent.push(request);
+          return AsyncReply.fromResult(parse(bytes(entry.reply)));
+        };
+        const reading = connection.sendGetPropertyRegion(entry.resourceId, entry.index, entry.offset, entry.size);
+        expect(hex(compose(sent[0].slice(1)))).toBe(entry.request);
+        if (entry.message !== undefined) {
+          // A ragged value as the region of the reply fails the request with ParseError.
+          const failure = await reading.then(
+            () => null,
+            (error: unknown) => error,
+          );
+          expect((failure as { code?: number }).code).toBe(ExceptionCode.ParseError);
+          expect((failure as Error).message).toBe(entry.message);
+          const answered = parse(bytes(entry.reply)) as unknown[];
+          expect(raggedRegionValueMessage(answered[1] as RaggedTensor)).toBe(entry.message);
+          return;
+        }
+        const read = await reading;
+        expectTensor(read.value, { element, shape: entry.size, dataHex: entry.region });
+        expect(hex(compose([u64(BigInt(entry.age)), value.copyRegion(entry.offset, entry.size)]))).toBe(entry.reply);
+        if (entry.rows) {
+          const rows = new RaggedTensor(
+            value.element,
+            [entry.rows.count, ...value.shape.slice(1)],
+            raggedRowsRegion(value.shape, value.offsets, entry.rows.first, entry.rows.count).offsets,
+            read.value,
+          );
+          expect(describeRagged(rows)).toEqual(describeRagged(value.rows(entry.rows.first, entry.rows.count)));
+        }
+        return;
+      }
       const whole = tensorOf(element, entry.shape, entry.whole);
 
       // The request as a proxy sends it, answered with the reply of the fixture.
@@ -2217,6 +2457,31 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
   describe("region writes", () => {
     it.each(fixture.regionWrites)("$name", async (entry) => {
       const element = ELEMENT_OF[entry.dtype];
+      if (entry.offsets && entry.message !== undefined) {
+        // A write the node refuses: it reads the request, and the message names the value.
+        const asked = parse(bytes(entry.request)) as unknown[];
+        expect(asked).toHaveLength(5);
+        expect(asked[3]).toEqual(entry.offset);
+        const value = raggedOf({ ...entry, offsets: entry.offsets, data: entry.whole });
+        if (asked[4] instanceof RaggedTensor) expect(raggedRegionValueMessage(asked[4])).toBe(entry.message);
+        else {
+          expect(asked[4]).toBeInstanceOf(Tensor);
+          expect(entry.patchDtype).toBe(dtypeOf((asked[4] as Tensor).element));
+          expect(entry.message).toBe(
+            `Property \`Tokens\` is ${value.describeWithValues()} and cannot take a region of Tensor<${TruIdentifier[(asked[4] as Tensor).element]}>.`,
+          );
+        }
+        return;
+      }
+      if (entry.offsets && entry.rows) {
+        // SetRows: the run of the rows, whose lengths are those held.
+        const value = raggedOf({ ...entry, offsets: entry.offsets, data: entry.whole });
+        const run = raggedRowsRegion(value.shape, value.offsets, entry.rows.first, entry.rows.count);
+        expect(run.offset).toEqual(entry.offset);
+        expect(run.size).toEqual(entry.size);
+        expect(raggedLengthMismatch([entry.rows.count, ...value.shape.slice(1)], run.offsets, run.offsets)).toBeNull();
+        expect(entry.base).toBe(entry.age);
+      }
       const patch = tensorOf(element, entry.size, entry.patch);
 
       // The request as a proxy sends it, answered with the reply of the fixture.
@@ -2250,9 +2515,15 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       expectTensor(asked[4], { element, shape: entry.size, dataHex: entry.patch });
       // A conditional write is applied because the property is at the revision it names.
       if (entry.base !== null) expect(entry.base).toBe(entry.age);
-      const tensor = tensorOf(element, entry.shape, entry.whole);
-      tensor.assignRegion(new TensorRegion(asked[3] as number[], asked[4] as Tensor));
-      expect(hex(tensor.toBytes())).toBe(entry.after);
+      if (entry.offsets) {
+        const value = raggedOf({ ...entry, offsets: entry.offsets, data: entry.whole });
+        value.assignRegion(new TensorRegion(asked[3] as number[], asked[4] as Tensor));
+        expect(hex(value.values.toBytes())).toBe(entry.after);
+      } else {
+        const tensor = tensorOf(element, entry.shape, entry.whole);
+        tensor.assignRegion(new TensorRegion(asked[3] as number[], asked[4] as Tensor));
+        expect(hex(tensor.toBytes())).toBe(entry.after);
+      }
 
       // Every subscriber is told with the notification of any region; its base is the age before the write.
       const cursor = new ResourceCursor(new Uuid(bytes(entry.generation)), BigInt(entry.revision));
@@ -2594,7 +2865,10 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       if (entry.reply === null) return;
 
       const element = ELEMENT_OF[entry.dtype];
-      const region = tensorOf(element, entry.shape, entry.whole!).copyRegion(entry.offset, entry.size);
+      // A lease of a ragged value serves regions of its values tensor.
+      const region = (
+        entry.offsets ? raggedOf({ ...entry, offsets: entry.offsets, data: entry.whole! }) : tensorOf(element, entry.shape, entry.whole!)
+      ).copyRegion(entry.offset, entry.size);
       expect(hex(EpPacket.composeReply(EpPacketReply.Completed, entry.callbackId, composeRegionReply(0, region)))).toBe(
         entry.reply,
       );
@@ -2606,7 +2880,16 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
 
   describe("lease choices", () => {
     it.each(fixture.leaseChoices)("$name", (entry) => {
+      if (entry.offsetBytes) {
+        // Ragged items: sized by their content length; sender rule 6 (docs/tensor-ragged.md, "Leases").
+        expect(planLeases(entry.byteLengths, entry.offsetBytes, entry.limits)).toEqual({
+          leased: entry.leased,
+          refused: entry.refused ?? false,
+        });
+        return;
+      }
       expect(chooseLeases(entry.byteLengths, entry.limits)).toEqual(entry.leased);
+      expect(planLeases(entry.byteLengths, null, entry.limits)).toEqual({ leased: entry.leased, refused: false });
     });
   });
 
@@ -2777,6 +3060,8 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       for (const pattern of [
         /^QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32\.$/,
         /^QuantizedTensor `Values` must be a tensor of a quantized element type, not Null\.$/,
+        // docs/tensor-ragged.md, "Inside other values": a ragged Values is named by its descriptor.
+        /^QuantizedTensor `Values` must be a tensor of a quantized element type, not Ragged<Int8>\[2,~\]\.$/,
         /^QuantizedTensor `Values` with packing Int4 must be a tensor of UInt8 of rank 1 or more, not /,
         /^QuantizedTensor `Values` with packing Int4 and width \d+ must have \d+ in its last dimension, not \d+\.$/,
         /^QuantizedTensor `Width` must be 0 without a packing, not \d+\.$/,

@@ -14,6 +14,10 @@ import { StreamMode } from "../src/data/types/StreamMode.js";
 import { Tensor, fromBFloat16Bits, toBFloat16Bits } from "../src/data/Tensor.js";
 import { TruIdentifier } from "../src/data/TruIdentifier.js";
 import { QuantizedTensor } from "../src/resource/QuantizedTensor.js";
+import { RaggedTensor } from "../src/data/RaggedTensor.js";
+import { RegionWritable } from "../src/resource/decorators.js";
+import type { IPermissionsManager } from "../src/security/permissions/IPermissionsManager.js";
+import { Ruling } from "../src/security/permissions/Ruling.js";
 
 class MetadataResource extends Resource {
   @Export(t.i32) accessor value = 7;
@@ -96,6 +100,47 @@ class QuantizedResource extends Resource {
   }
   @Export(t.quantizedTensor, []) broken(): QuantizedTensor {
     return new QuantizedTensor({ Values: new Tensor(t.i8, [2], new Int8Array([1, 2])) });
+  }
+}
+
+// Ragged tensors hosted by TypeScript for the C# client (docs/tensor-ragged.md; interop/RaggedClient.cs):
+// a small ragged property, a 40 KiB one above the client's limit, the sum of a ragged argument
+// and a ragged result. The node leases results above the client's allocation limit.
+const RaggedWidth = 256;
+
+function counting(lengths: number[], width?: number): RaggedTensor {
+  const offsets = [0];
+  for (const length of lengths) offsets.push(offsets[offsets.length - 1] + length);
+  const last = offsets[offsets.length - 1];
+  const tail = width === undefined ? [] : [width];
+  const values = new Tensor(t.f32, [last, ...tail], Float32Array.from({ length: last * (width ?? 1) }, (_, i) => i));
+  return new RaggedTensor(t.f32, [lengths.length, "~", ...tail], [Uint32Array.from(offsets)], values);
+}
+
+class RaggedResource extends Resource {
+  @Export(t.ragged(t.f32, [null, "~"])) @RegionWritable() accessor tokens: RaggedTensor | null = counting([2, 3, 1]);
+  @Export(t.ragged(t.f32, [null, "~", RaggedWidth])) @RegionWritable() accessor large: RaggedTensor | null = counting(
+    [10, 0, 20, 10],
+    RaggedWidth,
+  );
+  @Export(t.f64, [t.ragged(t.f32)]) total(x: RaggedTensor): number {
+    let total = 0;
+    for (const value of x.values.data as Float32Array) total += value;
+    return total;
+  }
+  @Export(t.ragged(t.f32), [t.i32]) make(rows: number): RaggedTensor {
+    return counting(Array.from({ length: rows }, (_, i) => (i % 3) * 10), RaggedWidth);
+  }
+}
+
+class AllowAll implements IPermissionsManager {
+  readonly managerCategory = "permissions" as const;
+  readonly settings = undefined;
+  applicable(): Ruling {
+    return Ruling.Allowed;
+  }
+  initialize(): boolean {
+    return true;
   }
 }
 
@@ -197,6 +242,40 @@ describe("cross-language: C# Esiur client ↔ TS server", () => {
       expect(stdout).toContain("ESIUR-DOTNET-QUANTIZED-LEASED-OK");
       expect(stdout).toContain("ESIUR-DOTNET-QUANTIZED-OK");
       expect(stdout).toContain("ESIUR-DOTNET-LEASE-OK");
+    } finally {
+      await server.close();
+      await warehouse.close();
+    }
+  }, 20_000);
+
+  it("exchanges ragged tensors with a C# client", async () => {
+    const warehouse = new Warehouse();
+    warehouse.registerManager(new AllowAll(), true);
+    await warehouse.put("sys", new MemoryStore());
+    await warehouse.put("sys/ragged", new RaggedResource());
+    await warehouse.open();
+    const server = await EpServer.listen({ port: 0, warehouse });
+
+    try {
+      const assembly = fileURLToPath(new URL("./bin/Release/net10.0/InteropServer.dll", import.meta.url));
+      let stdout: string;
+      try {
+        ({ stdout } = await execFileAsync("dotnet", [assembly], {
+          env: {
+            ...process.env,
+            ESIUR_INTEROP_CLIENT_ENDPOINT: `ws://127.0.0.1:${server.port}`,
+            ESIUR_INTEROP_CLIENT_MODE: "ragged",
+          },
+          timeout: 15_000,
+        }));
+      } catch (error) {
+        const details = error as Error & { stdout?: string; stderr?: string };
+        throw new Error(`${details.message}\nstdout:\n${details.stdout ?? ""}\nstderr:\n${details.stderr ?? ""}`);
+      }
+      expect(stdout).toContain("ESIUR-DOTNET-RAGGED-PROPERTIES-OK");
+      expect(stdout).toContain("ESIUR-DOTNET-RAGGED-ROWS-OK");
+      expect(stdout).toContain("ESIUR-DOTNET-RAGGED-CALLS-OK");
+      expect(stdout).toContain("ESIUR-DOTNET-RAGGED-OK");
     } finally {
       await server.close();
       await warehouse.close();

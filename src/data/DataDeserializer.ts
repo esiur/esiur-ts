@@ -10,8 +10,9 @@ import { ResourceId } from "./ResourceId.js";
 import { ResourceLink } from "./ResourceLink.js";
 import * as DC from "./DC.js";
 import { parseAsyncTdu, parseAsync, parseSync, parseSyncTdu } from "./Codec.js";
-import { Tru, TruComposite, TruTensor, TruTypeDef, type RemoteTypeDefResolver } from "./Tru.js";
+import { Tru, TruComposite, TruRagged, TruTensor, TruTypeDef, type RemoteTypeDefResolver } from "./Tru.js";
 import { Tensor } from "./Tensor.js";
+import { RaggedTensor, parseRaggedContent } from "./RaggedTensor.js";
 import { TensorHead } from "./TensorHead.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import { TypeDefKind, type ITypeDef } from "./types/ITypeDef.js";
@@ -223,6 +224,7 @@ export const typedParser: Parser = (tdu, warehouse) => {
     }
   }
   if (tru instanceof TruTensor) return tensorParser(tdu, tru, warehouse);
+  if (tru instanceof TruRagged) return raggedParser(tdu, tru, warehouse);
   if (tru instanceof TruTypeDef) return typedObjectParser(tdu, tru.typeDef, warehouse);
   throw new Error("Unknown TRU.");
 };
@@ -259,6 +261,20 @@ function tensorParser(tdu: ParsedTdu, tru: TruTensor, warehouse: unknown): Tenso
     tru.element.identifier,
     tru.sizes as number[],
     tdu.data.subarray(tdu.payloadOffset, tdu.payloadOffset + length),
+  );
+}
+
+/**
+ * Decode a ragged tensor (docs/tensor-ragged.md, "Validation of a value"): the descriptor, the
+ * value's own or the declared one of a `TypeOfTarget`, must have a fixed rank and every size fixed
+ * or ragged; the content length is checked against the allocation limit before anything is read;
+ * then the offsets of each ragged dimension, outermost first, and the elements, exactly. A ragged
+ * value is one object and is not counted against the collection-items limit; its offsets are not
+ * items.
+ */
+function raggedParser(tdu: ParsedTdu, tru: TruRagged, warehouse: unknown): RaggedTensor {
+  return parseRaggedContent(tru, tdu.data, tdu.payloadOffset, tdu.payloadLength, (size) =>
+    ensureAllocation(warehouse, size, "ragged tensor"),
   );
 }
 
@@ -554,6 +570,7 @@ async function parseDynamicArrayAsync(
   remoteResolver: RemoteTypeDefResolver | undefined,
   requestSequence: readonly bigint[] | null,
   stateIndex = -1,
+  allowRagged = false,
 ): Promise<unknown[]> {
   const list: unknown[] = [];
   let offset = tdu.payloadOffset;
@@ -579,7 +596,7 @@ async function parseDynamicArrayAsync(
     }
 
     // The value of a property notification may be a tensor without its elements.
-    const head = list.length === stateIndex ? TensorHead.tryRead(current) : null;
+    const head = list.length === stateIndex ? TensorHead.tryRead(current, allowRagged, warehouse) : null;
     list.push(head ?? (await parseAsyncTdu(current, warehouse, remoteResolver, requestSequence)));
     ensureCollectionCount(warehouse, list.length, pointerSize);
 
@@ -597,7 +614,8 @@ export const listParserAsync: AsyncParser = (t, w, r, s) => parseDynamicArrayAsy
 
 /**
  * The arguments of a property notification: a list whose item `stateIndex` is the value of the
- * property, the one item that may be a {@link TensorHead}.
+ * property, the one item that may be a {@link TensorHead}; a ragged head only where
+ * `allowRagged` is true.
  *
  * @internal
  */
@@ -607,8 +625,9 @@ export function stateListParserAsync(
   warehouse: unknown,
   remoteResolver: RemoteTypeDefResolver | undefined,
   requestSequence: readonly bigint[] | null,
+  allowRagged = false,
 ): Promise<unknown[]> {
-  return parseDynamicArrayAsync(tdu, warehouse, remoteResolver, requestSequence, stateIndex);
+  return parseDynamicArrayAsync(tdu, warehouse, remoteResolver, requestSequence, stateIndex, allowRagged);
 }
 export const resourceListParserAsync: AsyncParser = (t, w, r, s) => parseDynamicArrayAsync(t, w, r, s);
 export const recordListParserAsync: AsyncParser = (t, w, r, s) => parseDynamicArrayAsync(t, w, r, s);
@@ -653,6 +672,7 @@ export const typedParserAsync: AsyncParser = async (tdu, warehouse, remoteResolv
     }
   }
   if (tru instanceof TruTensor) return tensorParser(tdu, tru, warehouse);
+  if (tru instanceof TruRagged) return raggedParser(tdu, tru, warehouse);
   if (tru instanceof TruTypeDef)
     return typedObjectParserAsync(tdu, tru.typeDef, warehouse, remoteResolver, requestSequence);
   throw new Error("Unknown TRU.");
@@ -699,7 +719,7 @@ async function recordParserAsync(
 
     // A field of a record in a position that leases (docs/tensor-arguments.md) may be a head,
     // in its complete typed form only: it is read before a short form takes another's type.
-    const head = onHead ? TensorHead.tryRead(current) : null;
+    const head = onHead ? TensorHead.tryRead(current, true, warehouse) : null;
     if (head) values.push(onHead!(head, i));
     else {
       if (current.identifier === TduIdentifier.TypeContinuation && previous) {
@@ -870,7 +890,7 @@ async function tupleParserAsync(
 
     // As for the fields of a record: a head in its complete typed form only, looked at
     // before a continuation takes the type of the element before it.
-    const head = onHead ? TensorHead.tryRead(current) : null;
+    const head = onHead ? TensorHead.tryRead(current, true, warehouse) : null;
     if (head) results.push(onHead!(head, i));
     else {
       tupleElementType(current, subTrus[i], previous);
@@ -923,7 +943,7 @@ export async function leasedItemParserAsync(
   requestSequence: readonly bigint[] | null,
   onHead: HeadReader,
 ): Promise<unknown> {
-  const head = TensorHead.tryRead(current);
+  const head = TensorHead.tryRead(current, true, warehouse);
   if (head) return onHead(head, null);
 
   if (current.identifier === TduIdentifier.TypeContinuation && previous) {

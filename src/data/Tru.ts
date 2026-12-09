@@ -88,6 +88,8 @@ export abstract class Tru implements ComposableTru {
 
       if (identifier === TruIdentifier.Tensor)
         return parseTensor(data, start, nullable, warehouse, depth);
+      if (identifier === TruIdentifier.Ragged)
+        return parseRagged(data, start, nullable, warehouse, depth);
 
       const subTypes: Tru[] = [];
       for (let i = 0; i < subsCount; i++) {
@@ -132,6 +134,8 @@ export abstract class Tru implements ComposableTru {
 
       if (identifier === TruIdentifier.Tensor)
         return parseTensor(data, start, nullable, warehouse, depth);
+      if (identifier === TruIdentifier.Ragged)
+        return parseRagged(data, start, nullable, warehouse, depth);
 
       const subTypes: Tru[] = [];
       for (let i = 0; i < subsCount; i++) {
@@ -438,19 +442,241 @@ function parseTensor(
   return { value: new TruTensor(element as TruIdentifier, nullable, sizes), size: 3 + rank * 4 };
 }
 
+/** The marker of a ragged dimension, `~`, in a declaration and in a value alike (docs/tensor-ragged.md). */
+export const RAGGED = "~" as const;
+
+/**
+ * A size of a ragged descriptor: a fixed number of items, {@link RAGGED} for a ragged dimension,
+ * or `null` for a free (`*`) size, which belongs to a declaration only.
+ */
+export type RaggedSize = number | null | typeof RAGGED;
+
+/**
+ * The Tru of a ragged tensor: an element type and a shape whose ragged dimensions have no size
+ * (docs/tensor-ragged.md, "Type descriptor").
+ *
+ * Wire encoding: `header | element | rank | size[rank]`. The header is `0x4A` (`0xCA` when
+ * nullable), the element is one byte and never nullable, the rank is 2 to 8 or `0xFF` for "any
+ * rank" with no sizes after it, and each size is a little-endian UInt32: `0` to `0xFFFFFFFD` a
+ * size, `0xFFFFFFFE` ragged (`~`), `0xFFFFFFFF` free (`*`). Dimension 0 is never ragged, and at
+ * least one dimension is.
+ *
+ * A free size and a free rank belong to a declaration. The descriptor of a value has a known rank
+ * and every size fixed or ragged ({@link isFixed}).
+ */
+export class TruRagged extends Tru {
+  /** Lowest rank a ragged tensor can have: the rows and one ragged dimension. */
+  static readonly minimumRank = 2;
+  /** Highest rank a ragged tensor can have. */
+  static readonly maximumRank = 8;
+  /** Rank byte of a declaration that accepts any rank. */
+  static readonly anyRank = 0xff;
+  /** Wire value of a ragged dimension. */
+  static readonly raggedSize = 0xffff_fffe;
+  /** Wire value of a free size. Fixed sizes therefore go up to `0xFFFFFFFD`. */
+  static readonly freeSize = 0xffff_ffff;
+
+  readonly element: TruPrimitive;
+  /** Number of dimensions, or `null` when the declaration accepts any rank. */
+  readonly rank: number | null;
+  /** One entry per dimension: a size, {@link RAGGED}, or `null` for a free size. Empty for any rank. */
+  readonly sizes: readonly RaggedSize[];
+
+  /**
+   * @param element one of the tensor element types, not nullable
+   * @param sizes the shape with {@link RAGGED} for a ragged dimension and `null` for a free size,
+   *   or `null` for any rank: `t.ragged(t.i32, [null, RAGGED, 768])` is `Ragged<Int32>[*,~,768]`
+   */
+  constructor(
+    element: Tru | TruIdentifier,
+    nullable = false,
+    sizes: readonly RaggedSize[] | null = null,
+  ) {
+    super(TruIdentifier.Ragged, nullable);
+
+    if (typeof element !== "number" && !(element instanceof TruPrimitive))
+      throw new RangeError(`${element.toString()} is not a tensor element type.`);
+    const identifier = typeof element === "number" ? element : element.identifier;
+    if (tensorElementSize(identifier) === 0)
+      throw new RangeError(
+        `${TruIdentifier[identifier] ?? "0x" + identifier.toString(16)} is not a tensor element type.`,
+      );
+    if (typeof element !== "number" && element.nullable)
+      throw new RangeError("A tensor element type cannot be nullable.");
+
+    if (sizes !== null) {
+      if (sizes.length < TruRagged.minimumRank || sizes.length > TruRagged.maximumRank)
+        throw new RangeError(`Ragged tensor rank ${sizes.length} is outside 2 to 8.`);
+      for (const size of sizes)
+        if (
+          size !== null &&
+          size !== RAGGED &&
+          !(Number.isInteger(size) && size >= 0 && size < TruRagged.raggedSize)
+        )
+          throw new RangeError(`Invalid ragged tensor size ${String(size)}.`);
+      if (sizes[0] === RAGGED) throw new RangeError("Dimension 0 of a ragged tensor cannot be ragged.");
+      if (!sizes.includes(RAGGED)) throw new RangeError("A ragged tensor has at least one ragged dimension.");
+    }
+
+    this.element = new TruPrimitive(identifier);
+    this.rank = sizes === null ? null : sizes.length;
+    this.sizes = sizes === null ? [] : [...sizes];
+  }
+
+  /** The element type as the single sub-type, as the identifier's bits 3-5 state. */
+  get subTypes(): Tru[] {
+    return [this.element];
+  }
+
+  /** Bytes per element. */
+  get elementSize(): number {
+    return tensorElementSize(this.element.identifier);
+  }
+
+  /** True when the rank is known and no size is free, as in the descriptor of a value. */
+  get isFixed(): boolean {
+    return this.rank !== null && this.sizes.every((size) => size !== null);
+  }
+
+  /** The ragged dimensions, in order. */
+  get raggedDimensions(): number[] {
+    const dimensions: number[] = [];
+    this.sizes.forEach((size, dimension) => {
+      if (size === RAGGED) dimensions.push(dimension);
+    });
+    return dimensions;
+  }
+
+  override compose(): Uint8Array {
+    const out = new Uint8Array(3 + this.sizes.length * 4);
+    out[0] = this.headerByte;
+    out[1] = this.element.identifier;
+    out[2] = this.rank === null ? TruRagged.anyRank : this.rank;
+    const view = new DataView(out.buffer);
+    for (let i = 0; i < this.sizes.length; i++) {
+      const size = this.sizes[i];
+      view.setUint32(
+        3 + i * 4,
+        size === null ? TruRagged.freeSize : size === RAGGED ? TruRagged.raggedSize : size,
+        true,
+      );
+    }
+    return out;
+  }
+
+  /**
+   * Exact structural comparison: same element, same rank, same sizes, a ragged dimension equal
+   * only to a ragged one and a free size only to a free one. It ignores nullability. Whether a
+   * declaration admits a value is {@link accepts}.
+   */
+  override match(other: Tru): boolean {
+    if (!(other instanceof TruRagged)) return false;
+    if (other.element.identifier !== this.element.identifier) return false;
+    if (other.rank !== this.rank) return false;
+    for (let i = 0; i < this.sizes.length; i++) if (other.sizes[i] !== this.sizes[i]) return false;
+    return true;
+  }
+
+  /**
+   * Whether this declaration accepts a value with the descriptor `value`: the element types are
+   * equal, this rank is free or equal to the value's, every dimension is ragged in both or in
+   * neither, and every size of this declaration is free or equal to the value's. A ragged
+   * declaration accepts no tensor.
+   */
+  accepts(value: Tru): boolean {
+    if (!(value instanceof TruRagged)) return false;
+    if (value.element.identifier !== this.element.identifier) return false;
+    if (this.rank === null) return true;
+    if (value.rank !== this.rank) return false;
+    for (let i = 0; i < this.sizes.length; i++) {
+      const declared = this.sizes[i];
+      const given = value.sizes[i];
+      if ((declared === RAGGED) !== (given === RAGGED)) return false;
+      if (declared !== null && declared !== given) return false;
+    }
+    return true;
+  }
+
+  override toNullable(): TruRagged {
+    return new TruRagged(this.element, true, this.rank === null ? null : this.sizes);
+  }
+
+  /** `Ragged<Int32>[*,~,768]`; no brackets for any rank; `?` when nullable. */
+  override toString(): string {
+    const shape =
+      this.rank === null
+        ? ""
+        : `[${this.sizes.map((size) => (size === null ? "*" : String(size))).join(",")}]`;
+    return `Ragged<${TruIdentifier[this.element.identifier]}>${shape}${this.nullable ? "?" : ""}`;
+  }
+}
+
+/**
+ * Parse a ragged tensor Tru whose header byte is at `start`, with the checks of
+ * docs/tensor-ragged.md ("Type descriptor") in their order.
+ */
+function parseRagged(
+  data: Uint8Array,
+  start: number,
+  nullable: boolean,
+  warehouse: unknown,
+  depth: number,
+): { value: TruRagged; size: number } {
+  // The element is a sub-type, one level below the ragged tensor.
+  ensureTypeMetadataDepth(warehouse, depth + 1);
+  // 1. The header, the element and the rank.
+  if (data.length - start < 3) throw new Error("Truncated ragged tensor type descriptor.");
+
+  // 2 and 3: the checks of the tensor parser, with its messages.
+  const element = data[start + 1];
+  if ((element & 0x80) > 0) throw new Error("A tensor element type cannot be nullable.");
+  if (tensorElementSize(element as TruIdentifier) === 0)
+    throw new Error(`TRU 0x${element.toString(16)} is not a tensor element type.`);
+
+  // 4. Any rank: complete, no size follows.
+  const rank = data[start + 2];
+  if (rank === TruRagged.anyRank)
+    return { value: new TruRagged(element as TruIdentifier, nullable, null), size: 3 };
+  // 5. A rank outside 2 to 8.
+  if (rank < TruRagged.minimumRank || rank > TruRagged.maximumRank)
+    throw new Error(`Ragged tensor rank ${rank} is outside 2 to 8.`);
+  // 6. The sizes.
+  if (data.length - (start + 3) < rank * 4) throw new Error("Truncated ragged tensor type descriptor.");
+
+  const sizes: RaggedSize[] = [];
+  for (let i = 0; i < rank; i++) {
+    const size = DC.getUint32(data, start + 3 + i * 4);
+    sizes.push(size === TruRagged.freeSize ? null : size === TruRagged.raggedSize ? RAGGED : size);
+  }
+  // 7 and 8: the structure.
+  if (sizes[0] === RAGGED) throw new Error("Dimension 0 of a ragged tensor cannot be ragged.");
+  if (!sizes.includes(RAGGED)) throw new Error("A ragged tensor has at least one ragged dimension.");
+  return { value: new TruRagged(element as TruIdentifier, nullable, sizes), size: 3 + rank * 4 };
+}
+
 /**
  * Whether a container may leave out a value's descriptor and write the value
  * as `TypeOfTarget`, given the descriptor the container declares for it.
  *
  * For every type but a tensor the declared descriptor is the whole type. A
  * tensor's shape lives in the value's descriptor, so the declaration can stand
- * in for it only when it has every size fixed and equals the value's.
+ * in for it only when it has every size fixed and equals the value's. The same
+ * holds for a ragged tensor, whose ragged dimensions are ragged in both.
  */
 export function canUseTypeOfTarget(declared: Tru, value: Tru): boolean {
   if (declared instanceof TruTensor || value instanceof TruTensor)
     return (
       declared instanceof TruTensor &&
       value instanceof TruTensor &&
+      declared.isFixed &&
+      declared.match(value)
+    );
+  // A ragged value likewise, when the declaration fixes every size that is not ragged: its
+  // offsets are in its content, so nothing is lost (docs/tensor-ragged.md, "Inside other values").
+  if (declared instanceof TruRagged || value instanceof TruRagged)
+    return (
+      declared instanceof TruRagged &&
+      value instanceof TruRagged &&
       declared.isFixed &&
       declared.match(value)
     );

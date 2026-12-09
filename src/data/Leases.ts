@@ -5,6 +5,7 @@ import { TduIdentifier } from "./TduIdentifier.js";
 import { TruComposite, type RemoteTypeDefResolver, type Tru } from "./Tru.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import { Tensor } from "./Tensor.js";
+import { RaggedTensor, raggedRegionValueMessage } from "./RaggedTensor.js";
 import { TensorHead } from "./TensorHead.js";
 import { LeaseRef, type LeasePosition } from "./LeaseRef.js";
 import { describeMissingRegion, readRegionOffset } from "./TensorRegion.js";
@@ -84,7 +85,7 @@ export const LeaseErrors = {
   leaseNotFound: (leaseId: number): string => `Lease ${leaseId} is not held on this connection.`,
   /** `GetLeaseRegion` with a region the leased tensor does not have. */
   leaseRegion: (leaseId: number, head: TensorHead, offset: unknown, size: unknown): string =>
-    `Lease ${leaseId} is ${head.toString()} and ${describeMissingRegion(offset, size)}.`,
+    `Lease ${leaseId} is ${head.describeWithValues()} and ${describeMissingRegion(offset, size)}.`,
 } as const;
 
 /** How a reader is told who sent the value and how it decodes what is not a head. */
@@ -556,34 +557,82 @@ export interface LeaseChoiceLimits {
  * @returns for each tensor, whether it is leased
  */
 export function chooseLeases(byteLengths: readonly number[], limits: LeaseChoiceLimits): boolean[] {
+  return planLeases(byteLengths, null, limits).leased;
+}
+
+/** What {@link planLeases} decides: which items are leased, and whether rule 6 refuses the message. */
+export interface LeasePlan {
+  /** For each item, whether it is leased. */
+  leased: boolean[];
+  /** Whether sender rule 6 refuses the message (docs/tensor-ragged.md, "Leases"). */
+  refused: boolean;
+}
+
+/**
+ * {@link chooseLeases} with ragged values (docs/tensor-ragged.md, "Leases"). An item is a tensor
+ * (`offsetBytes` 0) or a ragged value: `byteLengths` its element bytes, what a lease moves, and
+ * `offsetBytes` the bytes of its offsets, which stay inline when it is leased. Rules 1 to 3, and
+ * the largest-first order of rule 2, use the content length, the sum of the two; an item without
+ * elements is passed over by them and its offsets count as inline.
+ *
+ * Rule 6 refuses the message when one item's offsets are above the smaller of the peer's
+ * `MaximumAllocationSize` and half its `MaximumPacketSize`, or when rule 2 has leased every item
+ * with elements and the offsets left inline (of the leased ragged values and of those without
+ * elements) still pass half the packet limit. `alreadyInline` takes part in rule 2 as in
+ * {@link chooseLeases}, and not in rule 6, which counts the offsets alone.
+ *
+ * @param offsetBytes the offset bytes of each item, or `null` when every item is a tensor
+ */
+export function planLeases(
+  byteLengths: readonly number[],
+  offsetBytes: readonly number[] | null,
+  limits: LeaseChoiceLimits,
+): LeasePlan {
   const allocation = limits.maximumAllocationSize;
   const packet = limits.maximumPacketSize;
   const inlineLimit = limits.inlineTensorLimit;
+  const half = Math.floor(packet / 2);
   const leased = byteLengths.map(() => false);
+  const offsetsOf = (index: number): number => offsetBytes?.[index] ?? 0;
+
+  // Rule 6, its first half: offsets that no packet carries.
+  let offsetsTotal = 0;
+  for (let index = 0; index < byteLengths.length; index++) {
+    const offsets = offsetsOf(index);
+    offsetsTotal += offsets;
+    if ((allocation > 0 && offsets > allocation) || (packet > 0 && offsets > half))
+      return { leased, refused: true };
+  }
 
   const inline: Array<{ index: number; bytes: number }> = [];
   let total = limits.alreadyInline ?? 0;
-  byteLengths.forEach((bytes, index) => {
-    if (!(bytes > 0)) return;
+  byteLengths.forEach((elements, index) => {
+    const offsets = offsetsOf(index);
+    if (!(elements > 0)) {
+      total += offsets;
+      return;
+    }
+    const bytes = elements + offsets;
     if ((allocation > 0 && bytes > allocation) || (inlineLimit > 0 && bytes > inlineLimit)) {
       leased[index] = true;
+      total += offsets;
       return;
     }
     inline.push({ index, bytes });
     total += bytes;
   });
 
-  const half = Math.floor(packet / 2);
-  if (inline.length === 0 || packet <= 0 || total <= half) return leased;
+  if (packet <= 0 || total <= half) return { leased, refused: false };
 
   // Largest first; among equals the earlier, as a stable sort leaves them.
   inline.sort((a, b) => b.bytes - a.bytes);
   for (const { index, bytes } of inline) {
     leased[index] = true;
-    total -= bytes;
-    if (total <= half) break;
+    total -= bytes - offsetsOf(index);
+    if (total <= half) return { leased, refused: false };
   }
-  return leased;
+  // Rule 6, its second half: everything with elements is leased and the offsets still pass half.
+  return { leased, refused: offsetsTotal > half };
 }
 
 // ---- region reads: GetPropertyRegion and GetLeaseRegion ----------------------------
@@ -662,9 +711,12 @@ export function composeRegionReply(age: number | bigint, region: Tensor, connect
  * Reads the decoded reply of a region read. A head as the `Value` never gets here: the general
  * parser refuses it (docs/tensor-arguments.md, "Room for F, Q2 and I").
  *
- * @throws CallValueError when it is not `[Age, Tensor]`
+ * @throws CallValueError when it is not `[Age, Tensor]`; a ragged `Value` with the message of
+ *   docs/tensor-ragged.md ("Heads")
  */
 export function readRegionReply(value: unknown): { age: bigint; value: Tensor } {
+  // A ragged value decodes, and is refused before the region is looked at (docs/tensor-ragged.md, "Heads").
+  if (Array.isArray(value) && value[1] instanceof RaggedTensor) throw new CallValueError(raggedRegionValueMessage(value[1]));
   if (!Array.isArray(value) || value.length < 2 || !(value[1] instanceof Tensor))
     throw new CallValueError("The reply to a region read carried no tensor.");
   const age = value[0];

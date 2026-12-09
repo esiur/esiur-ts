@@ -76,7 +76,13 @@ function dataConstructor(element: TruIdentifier): TypedArrayConstructor {
   }
 }
 
-function holdsElement(data: unknown, element: TruIdentifier): boolean {
+/**
+ * Whether `data` is the typed array a tensor of `element` holds its elements in: what rule 2 of
+ * docs/tensor-type.md takes as it is, and rule 2r of docs/tensor-ragged.md takes as a row.
+ *
+ * @internal
+ */
+export function holdsElement(data: unknown, element: TruIdentifier): boolean {
   if (element === TruIdentifier.Float16) {
     const float16 = float16ArrayConstructor();
     return data instanceof Uint16Array || (float16 !== undefined && data instanceof float16);
@@ -405,8 +411,12 @@ function describeJson(value: unknown): string {
   }
 }
 
-/** The elements of a tensor being built from JSON numbers, one {@link set} per element. */
-interface ElementWriter {
+/**
+ * The elements of a tensor being built from JSON numbers, one {@link set} per element.
+ *
+ * @internal
+ */
+export interface ElementWriter {
   readonly data: TensorData;
   /** Store `value` as element `index`, or throw saying why it is not one. */
   set(index: number, value: unknown): void;
@@ -428,8 +438,10 @@ interface ElementWriter {
  *
  * A NaN, which JSON cannot write but a caller's array can hold, is stored as
  * the one quiet NaN of the type, as in a packed float list.
+ *
+ * @internal
  */
-function elementWriter(element: TruIdentifier, count: number): ElementWriter {
+export function elementWriter(element: TruIdentifier, count: number): ElementWriter {
   const name = TruIdentifier[element];
   const width = tensorElementSize(element);
   if (width === 0) throw new RangeError(`${name ?? element} is not a tensor element type.`);
@@ -664,6 +676,32 @@ function tensorFromNested(value: unknown, element: TruIdentifier): Tensor {
   read(value, 0);
 
   return new Tensor(element, shape, writer.data);
+}
+
+/**
+ * A tensor over `count` elements of `buffer` starting at `byteOffset`, a multiple of the element
+ * width, that hold elements as they travel. They are made the host's in place: a `Bool` byte
+ * other than 0 becomes 1 and, on a big-endian host, every element is swapped. Nothing is copied;
+ * the caller owns the buffer.
+ *
+ * @internal
+ */
+export function tensorOverWireElements(
+  element: TruIdentifier,
+  shape: readonly number[],
+  buffer: ArrayBuffer,
+  byteOffset: number,
+  count: number,
+): Tensor {
+  const width = tensorElementSize(element);
+  const bytes = new Uint8Array(buffer, byteOffset, count * width);
+  if (element === TruIdentifier.Bool) {
+    for (let i = 0; i < bytes.length; i++) if (bytes[i] !== 0) bytes[i] = 1;
+  } else if (!littleEndianHost) {
+    swapElementBytes(bytes, width);
+  }
+  const Type = dataConstructor(element) as unknown as new (buffer: ArrayBuffer, byteOffset: number, length: number) => TensorData;
+  return new Tensor(element, shape, new Type(buffer, byteOffset, count));
 }
 
 const NOT_A_STORED_TENSOR = "The bytes are not a stored tensor.";

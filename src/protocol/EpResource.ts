@@ -17,11 +17,19 @@ import { validateQuantizedArguments, validateQuantizedValue } from "../resource/
 import type { ResourceJournalPage, ResourceJournalQuery } from "../resource/ResourceJournal.js";
 import type { EpCallOptions, EpConnection } from "./EpConnection.js";
 import { Tensor } from "../data/Tensor.js";
+import {
+  RaggedListError,
+  RaggedTensor,
+  raggedOfHead,
+  raggedLengthMismatch,
+  raggedRowsRegion,
+  type RaggedDimension,
+} from "../data/RaggedTensor.js";
 import { describeTensorMismatch } from "../data/TensorCast.js";
 import { TensorRegion, describeMissingRegion, readRegionOffset, regionFits } from "../data/TensorRegion.js";
-import { TensorHead } from "../data/TensorHead.js";
+import { TensorHead, type RaggedHead } from "../data/TensorHead.js";
 import { TensorChunks, type TensorBox } from "../data/TensorChunks.js";
-import { TruTensor } from "../data/Tru.js";
+import { TruRagged, TruTensor } from "../data/Tru.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
 
 /** Notification payload for a remote property change. */
@@ -78,6 +86,12 @@ interface TensorLoad {
    * fetched, after a region that was too large to send.
    */
   whole: boolean;
+  /**
+   * For a whole load of a ragged head, its descriptor and offsets: the buffer is its values
+   * tensor, and the completed load is the ragged value (docs/tensor-ragged.md, "Properties,
+   * heads and loading").
+   */
+  ragged?: RaggedHead | null;
   pending: TensorBox[];
   outstanding: number;
   totalBytes: number;
@@ -85,8 +99,27 @@ interface TensorLoad {
 }
 
 interface LoadWaiter {
-  reply: AsyncReply<Tensor>;
+  reply: AsyncReply<Tensor | RaggedTensor>;
   onProgress?: (doneBytes: number, totalBytes: number) => void;
+}
+
+/**
+ * How many reads {@link EpResource.getRows} makes at most: it fails when the offsets change under
+ * the third, as under the first two.
+ */
+const RowsRetries = 3;
+
+/** The tensor a region of a held value addresses: a tensor, or the values tensor of a ragged value. */
+function valuesOfHeld(value: unknown): Tensor | undefined {
+  return value instanceof Tensor ? value : value instanceof RaggedTensor ? value.values : undefined;
+}
+
+/**
+ * A held value over a new object of its elements, so that code comparing references sees a
+ * change: a tensor, or a ragged value with the same offsets.
+ */
+function overValues(held: unknown, values: Tensor): Tensor | RaggedTensor {
+  return held instanceof RaggedTensor ? held.withValues(values) : values;
 }
 
 /** The most elements a tensor that is loaded here may have; a larger one is read by region. */
@@ -179,6 +212,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
   private readonly unsynchronized = new Map<number, bigint>();
   /** A request for the whole state is in flight. */
   private resynchronizing = false;
+  /** The request for the whole state in flight, while {@link resynchronizing} is true. */
+  private resynchronization: AsyncReply<void> | null = null;
 
   // The tensor state of the proxy (docs/tensor-large.md, "Proxy"). A property is unloaded
   // (a head and no load), loading (a head and a load) or loaded (neither, or a load that
@@ -190,6 +225,17 @@ export class EpResource implements IResource, IDynamicRegionResource {
   private readonly loadWaiters = new Map<number, LoadWaiter[]>();
   /** Properties {@link loadTensor} was called for: later heads for them load too. */
   private readonly keepLoaded = new Set<number>();
+  /**
+   * The offsets counter of each property (docs/tensor-ragged.md, "Properties, heads and
+   * loading"): incremented on every whole value and every head received, whatever the state.
+   * Local, never sent; {@link getRows} keys on it.
+   */
+  private readonly offsetsCounters = new Map<number, number>();
+  /**
+   * Counts the changes of definition (docs/typedef-sync.md): a property may have another index
+   * after one, so {@link getRows} reads again across it.
+   */
+  private definitionChanges = 0;
 
   /**
    * The contract compiled client code was built against (a generated stub's definition, or the
@@ -511,8 +557,12 @@ export class EpResource implements IResource, IDynamicRegionResource {
     this.unsynchronized.clear();
     const oldHeads = new Map(this.heads);
     const oldKept = new Set(this.keepLoaded);
+    const oldCounters = new Map(this.offsetsCounters);
     this.heads.clear();
     this.keepLoaded.clear();
+    this.offsetsCounters.clear();
+    // A read of rows in flight was computed for the old layout.
+    this.definitionChanges++;
     // A load is of the member layout it was started for.
     for (const index of [...this.loads.keys()]) this.loads.delete(index);
     const waiting = [...this.loadWaiters.values()].flat();
@@ -532,6 +582,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
         this.propertyCursors.set(property.index, oldCursors.get(oldIndex)!);
       if (oldHeads.has(oldIndex)) this.heads.set(property.index, oldHeads.get(oldIndex)!);
       if (oldKept.has(oldIndex)) this.keepLoaded.add(property.index);
+      if (oldCounters.has(oldIndex)) this.offsetsCounters.set(property.index, oldCounters.get(oldIndex)!);
     }
 
     remapKeys(this.propertyListeners, previous.properties, (name) => template.getPropertyByName(name)?.index);
@@ -581,6 +632,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
   /** @internal Seed or merge a property snapshot without implying a notification. */
   setPropertySnapshot(index: number, age: number, date: Date | undefined, value: unknown): void {
+    this.offsetsChanged(index);
     if (value instanceof TensorHead && !this.cache.has(index)) {
       // A tensor the node sent without its elements reads as null until it is loaded
       // (docs/tensor-large.md); the attach loads the ones that are wanted.
@@ -711,10 +763,18 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
     // Three states (docs/tensor-large.md): loaded, where the tensor is the property's value;
     // loading, where a buffer is being filled; and unloaded, where only the head is held.
+    // A ragged value as the Value of a region is refused before the region is looked at, and
+    // the copy, which has missed a revision, is taken whole (docs/tensor-ragged.md, "Heads").
+    if (value instanceof RaggedTensor) {
+      this.requestResynchronization(index, cursor.revision);
+      return;
+    }
+
     const head = this.heads.get(index);
     let load = this.loads.get(index);
     const held = this.properties[index];
-    const current = load?.buffer ?? (head === undefined && held instanceof Tensor ? held : undefined);
+    // A region of a ragged property is one of its values tensor.
+    const current = load?.buffer ?? (head === undefined ? valuesOfHeld(held) : undefined);
     const elements = value instanceof Tensor ? value : undefined;
     // A region that was too large to send: its shape, and no elements.
     const regionHead = value instanceof TensorHead ? value : undefined;
@@ -763,7 +823,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
     // A new object over the same buffer, so that code comparing references sees a change.
     // While a tensor is loading, or boxes of it are fetched, the property reads as it did.
     const loaded = current !== undefined && load === undefined;
-    const visible = loaded ? current.withSameBuffer() : this.properties[index];
+    const visible = loaded ? overValues(held, current.withSameBuffer()) : this.properties[index];
 
     this.applyPropertyValue(index, visible, cursor, date ?? new Date(), {
       region,
@@ -839,9 +899,26 @@ export class EpResource implements IResource, IDynamicRegionResource {
     if (this.resynchronizing || !this.connection) return;
     this.resynchronizing = true;
 
-    this.connection.resynchronize(this).error(() => {
+    const request = this.connection.resynchronize(this);
+    this.resynchronization = request;
+    request.error(() => {
       // The properties stay marked, so the next update that cannot be applied asks again.
       this.resynchronizing = false;
+      if (this.resynchronization === request) this.resynchronization = null;
+    });
+  }
+
+  /**
+   * Asks the node for the whole state, as for a property that cannot be trusted, and resolves
+   * when the request in flight has been answered: `true` when the state was merged, `false`
+   * when the node did not send it (a value the limits of this side refuse, for one).
+   */
+  private resynchronizeProperty(index: number, revision: bigint): Promise<boolean> {
+    this.requestResynchronization(index, revision);
+    const request = this.resynchronizing ? this.resynchronization : null;
+    return new Promise((resolve) => {
+      if (!request) resolve(false);
+      else request.then(() => resolve(true), () => resolve(false));
     });
   }
 
@@ -901,6 +978,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
     }
 
     this.resynchronizing = false;
+    this.resynchronization = null;
 
     // The node replaced the attachment, which dropped its event subscriptions.
     this.reconcileSubscriptionsAfterResynchronization();
@@ -949,11 +1027,13 @@ export class EpResource implements IResource, IDynamicRegionResource {
         `${head.toString()} has more elements than a tensor can hold here; read it with getRegion.`,
       );
 
+    // A ragged head loads its values tensor; its offsets came with it.
     const buffer = Tensor.zeros(head.element, head.shape);
     const load: TensorLoad = {
       index,
       buffer,
       whole: true,
+      ragged: head.ragged,
       pending: TensorChunks.plan(head.shape, buffer.elementSize, this.requireConnection().chunkBytes),
       outstanding: 0,
       totalBytes: head.byteLength,
@@ -1040,8 +1120,13 @@ export class EpResource implements IResource, IDynamicRegionResource {
     this.loads.delete(index);
     if (load.whole) this.heads.delete(index);
 
-    // A new object over the same buffer, so that code comparing references sees a change.
-    const value = load.whole ? load.buffer : load.buffer.withSameBuffer();
+    // A new object over the same buffer, so that code comparing references sees a change. A
+    // ragged head's load is the ragged value of its offsets over the buffer.
+    const value = load.whole
+      ? load.ragged
+        ? raggedOfHead(load.ragged.descriptor, load.ragged.offsets, load.buffer)
+        : load.buffer
+      : overValues(this.properties[index], load.buffer.withSameBuffer());
     const waiters = this.loadWaiters.get(index);
     this.loadWaiters.delete(index);
 
@@ -1067,6 +1152,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
     value: unknown,
   ): { visible: unknown; head: TensorHead | undefined; started: TensorLoad | undefined } {
     this.loads.delete(index);
+    // A whole value or a head: the only way the offsets of a ragged property change.
+    this.offsetsChanged(index);
 
     if (!(value instanceof TensorHead)) {
       this.heads.delete(index);
@@ -1075,7 +1162,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
       const waiters = this.loadWaiters.get(index);
       this.loadWaiters.delete(index);
       for (const waiter of waiters ?? []) {
-        if (value instanceof Tensor) waiter.reply.trigger(value);
+        if (value instanceof Tensor || value instanceof RaggedTensor) waiter.reply.trigger(value);
         else waiter.reply.triggerError(new Error("The property no longer holds a tensor."));
       }
       return { visible: value, head: undefined, started: undefined };
@@ -1097,11 +1184,11 @@ export class EpResource implements IResource, IDynamicRegionResource {
   loadWanted(): AsyncReply<boolean> {
     const reply = new AsyncReply<boolean>();
     const started: TensorLoad[] = [];
-    const waiting: AsyncReply<Tensor>[] = [];
+    const waiting: AsyncReply<Tensor | RaggedTensor>[] = [];
 
     for (const [index, head] of this.heads) {
       if (this.loads.has(index) || !this.wanted(index, head)) continue;
-      const waiter: LoadWaiter = { reply: new AsyncReply<Tensor>() };
+      const waiter: LoadWaiter = { reply: new AsyncReply<Tensor | RaggedTensor>() };
       const list = this.loadWaiters.get(index) ?? [];
       list.push(waiter);
       this.loadWaiters.set(index, list);
@@ -1130,18 +1217,20 @@ export class EpResource implements IResource, IDynamicRegionResource {
    * Loads a tensor property the node sent without its elements, in chunks, and keeps it
    * loaded: a later head for it loads too. The copy equals the node's tensor at the revision
    * the proxy holds, also while the node keeps changing it (docs/tensor-large.md, "Loading").
+   * A ragged property loads its values tensor and gives the ragged value
+   * (docs/tensor-ragged.md); the type parameter names what the caller expects.
    */
-  loadTensor(name: string, options: LoadTensorOptions = {}): AsyncReply<Tensor> {
+  loadTensor<T extends Tensor | RaggedTensor = Tensor>(name: string, options: LoadTensorOptions = {}): AsyncReply<T> {
     const property = this.requireProperty(name);
     const index = property.index;
-    const reply = new AsyncReply<Tensor>();
+    const reply = new AsyncReply<T>();
 
     this.keepLoaded.add(index);
 
     const head = this.heads.get(index);
     if (!head) {
       const held = this.properties[index];
-      if (held instanceof Tensor) reply.trigger(held);
+      if (held instanceof Tensor || held instanceof RaggedTensor) reply.trigger(held as T);
       else reply.triggerError(new Error(`Property \`${property.name}\` holds no tensor to load.`));
       return reply;
     }
@@ -1166,7 +1255,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
     }
 
     const list = this.loadWaiters.get(index) ?? [];
-    list.push({ reply, onProgress: options.onProgress });
+    list.push({ reply: reply as unknown as AsyncReply<Tensor | RaggedTensor>, onProgress: options.onProgress });
     this.loadWaiters.set(index, list);
 
     if (started) this.pump(started);
@@ -1186,6 +1275,9 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
     const held = this.properties[index];
     if (!this.heads.has(index) && held instanceof Tensor && held.data.length > 0)
+      this.heads.set(index, TensorHead.of(held));
+    // A ragged value keeps its offsets in its head; one without elements has no head.
+    if (!this.heads.has(index) && held instanceof RaggedTensor && held.values.data.length > 0)
       this.heads.set(index, TensorHead.of(held));
 
     const changed = this.heads.has(index) && this.properties[index] != null;
@@ -1210,8 +1302,10 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
     const head = this.heads.get(index);
     const value = this.properties[index];
-    const held = !head && !this.loads.has(index) && value instanceof Tensor ? value : undefined;
+    // A region of a ragged property is one of its values tensor (docs/tensor-ragged.md).
+    const held = !head && !this.loads.has(index) ? valuesOfHeld(value) : undefined;
     const shape = held?.shape ?? head?.shape;
+    const described = head ? head.describeWithValues() : describeHeld(value);
 
     if (!shape) {
       reply.triggerError(new Error(`Property \`${property.name}\` holds no tensor to take a region of.`));
@@ -1221,7 +1315,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
     if (!regionFits(shape, offset, size)) {
       reply.triggerError(
         new RangeError(
-          `Property \`${property.name}\` is ${(held ?? head)!.toString()} and ` +
+          `Property \`${property.name}\` is ${described} and ` +
             `${describeMissingRegion(offset, size)}.`,
         ),
       );
@@ -1262,11 +1356,19 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
     const head = this.heads.get(index);
     const current = this.properties[index];
-    const held = !head && current instanceof Tensor ? current : undefined;
+    // A ragged copy is checked on its values tensor, and named with it (docs/tensor-ragged.md,
+    // "Region requests and notifications").
+    const held = !head ? valuesOfHeld(current) : undefined;
     const declared = this.declaredTypeDef.getPropertyByIndex(index)?.valueType;
-    const description = (held ?? head ?? declared)?.toString();
+    const description = head
+      ? head.describeWithValues()
+      : held
+        ? describeHeld(current)
+        : (declared as { toString(): string } | undefined)?.toString();
     const element =
-      held?.element ?? head?.element ?? (declared instanceof TruTensor ? declared.element.identifier : undefined);
+      held?.element ??
+      head?.element ??
+      (declared instanceof TruTensor || declared instanceof TruRagged ? declared.element.identifier : undefined);
     const shape = held?.shape ?? head?.shape;
 
     if (element !== undefined && element !== value.element)
@@ -1283,6 +1385,205 @@ export class EpResource implements IResource, IDynamicRegionResource {
     return this.requireConnection().sendSetPropertyRegion(this.instanceId, index, options.baseAge, offset, value);
   }
 
+  /** One more whole value or head of the property: its offsets may have changed. */
+  private offsetsChanged(index: number): void {
+    this.offsetsCounters.set(index, (this.offsetsCounters.get(index) ?? 0) + 1);
+  }
+
+  /**
+   * The rows a ragged property has as this proxy holds it (docs/tensor-ragged.md, "Region
+   * updates and region writes"): its shape and offsets, from the head of an unloaded or loading
+   * property or from the loaded copy, which is `loaded` when it can answer a read itself.
+   *
+   * @throws a TypeError for a property that is not ragged, named as the region messages name it
+   */
+  private rowsOf(property: PropertyTemplate): {
+    shape: readonly RaggedDimension[];
+    offsets: readonly Uint32Array[];
+    element: TruIdentifier;
+    loaded: RaggedTensor | undefined;
+  } {
+    const index = property.index;
+    const head = this.heads.get(index);
+    const value = this.properties[index];
+    if (head?.ragged)
+      return {
+        shape: head.ragged.descriptor.sizes as RaggedDimension[],
+        offsets: head.ragged.offsets,
+        element: head.element,
+        loaded: undefined,
+      };
+    if (!head && value instanceof RaggedTensor)
+      return {
+        shape: value.shape,
+        offsets: value.offsets,
+        element: value.element,
+        loaded: this.loads.has(index) ? undefined : value,
+      };
+    const declared = this.declaredTypeDef.getPropertyByIndex(index)?.valueType;
+    const description = head
+      ? head.toString()
+      : value instanceof Tensor
+        ? value.toString()
+        : (declared as { toString(): string } | undefined)?.toString();
+    if (description === undefined || (!head && !(value instanceof Tensor) && declared instanceof TruRagged))
+      throw new TypeError(`Property \`${property.name}\` holds no ragged value to take rows of.`);
+    throw new TypeError(`Property \`${property.name}\` is ${description} and has no rows.`);
+  }
+
+  /**
+   * Reads rows `first` to `first + count` of a ragged property, as a ragged value of those rows
+   * with its offsets rebased to 0 (docs/tensor-ragged.md, "Region updates and region writes").
+   * The rows are one run of the values tensor, computed from the offsets the proxy holds and read
+   * with {@link getRegion}; a loaded copy answers itself. When a whole value, a head or a change
+   * of definition arrives while the run is read, whether the read succeeds or fails, the offsets
+   * may have changed and the run is computed and read again. When the reply's age is not the age
+   * the proxy holds, or the property cannot be trusted, the proxy has missed a value (one the
+   * limits of this side refuse, for one): the whole state is asked for and the run read again.
+   * At most three reads are made: the read fails when the offsets change under the third, and
+   * when the node's value does not arrive.
+   *
+   * @throws what can be checked here, before anything is sent: a property that is not ragged,
+   *   rows that do not exist
+   */
+  getRows(name: string, first: number, count: number): AsyncReply<RaggedTensor> {
+    this.requireProperty(name);
+    const reply = new AsyncReply<RaggedTensor>();
+
+    const attempt = (changes: number): void => {
+      let property: PropertyTemplate;
+      let rows: ReturnType<EpResource["rowsOf"]>;
+      try {
+        // A change of definition may have given the property another index.
+        property = this.requireProperty(name);
+        rows = this.rowsOf(property);
+        checkRows(property.name, rows.shape[0] as number, first, count, "GetRows cannot read");
+      } catch (error) {
+        reply.triggerError(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+      if (rows.loaded) {
+        reply.trigger(rows.loaded.rows(first, count));
+        return;
+      }
+
+      const region = raggedRowsRegion(rows.shape, rows.offsets, first, count);
+      const shape = [count, ...rows.shape.slice(1)];
+      // Nothing to read: no rows, or rows without elements.
+      if (count === 0 || region.size[0] === 0) {
+        reply.trigger(new RaggedTensor(rows.element, shape, region.offsets, Tensor.zeros(rows.element, region.size)));
+        return;
+      }
+
+      const index = property.index;
+      const counter = this.offsetsCounters.get(index) ?? 0;
+      const definition = this.definitionChanges;
+      // Every notification up to the reply's age has arrived before it: a whole value or a head
+      // among them, or a change of definition, may have changed the offsets the run came from.
+      const moved = (): boolean =>
+        this.definitionChanges !== definition || (this.offsetsCounters.get(index) ?? 0) !== counter;
+      const changed = (): void => {
+        if (changes + 1 >= RowsRetries)
+          reply.triggerError(
+            new Error(`The rows of \`${property.name}\` changed ${RowsRetries} times while they were read.`),
+          );
+        else attempt(changes + 1);
+      };
+      const missed = (age: number): Error =>
+        new Error(
+          `The rows of \`${property.name}\` cannot be read: the node has revision ${age} of the property ` +
+            `and this proxy holds revision ${this.getAge(index)}.`,
+        );
+
+      this.requireConnection()
+        .sendGetPropertyRegion(this.instanceId, index, region.offset, region.size)
+        .then(
+          (read) => {
+            if (moved()) return changed();
+            // The proxy holds another revision than the one read, with every notification up to
+            // it arrived: it has missed a value, which may have had other offsets.
+            const age = Number(read.age);
+            if (this.unsynchronized.has(index) || age !== this.getAge(index)) {
+              if (changes + 1 >= RowsRetries) {
+                reply.triggerError(missed(age));
+                return;
+              }
+              void this.resynchronizeProperty(index, BigInt(age)).then((merged) => {
+                if (merged) attempt(changes + 1);
+                else reply.triggerError(missed(age));
+              });
+              return;
+            }
+            try {
+              reply.trigger(new RaggedTensor(rows.element, shape, region.offsets, read.value));
+            } catch (error) {
+              reply.triggerError(AsyncException.from(error));
+            }
+          },
+          (error) => {
+            // A run of offsets that changed may be outside the values tensor the node now has.
+            if (moved()) changed();
+            else reply.triggerError(AsyncException.from(error));
+          },
+        );
+    };
+
+    attempt(0);
+    return reply;
+  }
+
+  /**
+   * Writes rows from row `first` of a ragged property whose lengths equal the ones it has
+   * (docs/tensor-ragged.md, "Region updates and region writes"): the rows are converted by
+   * rule 2r against the declaration, with the first size the number of rows given, compared
+   * with the offsets the proxy holds, and sent as one region of the values tensor with `Base`
+   * the age the proxy holds, so a change it has not seen yet makes the write fail with
+   * `RevisionConflict` instead of landing in other rows. The reply is the revision the write was
+   * given.
+   *
+   * @param rows a list of rows as rule 2r takes it, or a ragged value
+   * @throws what can be checked here, before anything is sent: a property that is not ragged,
+   *   rows that do not exist, rows that rule 2r refuses or whose lengths differ
+   */
+  setRows(name: string, first: number, rows: unknown): AsyncReply<number> {
+    const property = this.requireProperty(name);
+    const index = property.index;
+    const held = this.rowsOf(property);
+    const count = rows instanceof RaggedTensor ? rows.rowCount : Array.isArray(rows) ? rows.length : NaN;
+    if (Number.isNaN(count))
+      throw new TypeError(`SetRows writes a list of rows or a ragged value; it was given ${typeof rows}.`);
+    checkRows(property.name, held.shape[0] as number, first, count, "SetRows cannot write");
+
+    // Rule 2r against the declaration, the first size the number of rows given.
+    const sizes = [count, ...held.shape.slice(1)];
+    let given: RaggedTensor;
+    if (rows instanceof RaggedTensor) given = rows;
+    else
+      try {
+        given = RaggedTensor.fromList(new TruRagged(held.element, false, sizes), rows);
+      } catch (error) {
+        if (error instanceof RaggedListError)
+          throw new TypeError(`The rows of \`${property.name}\` cannot be written: ${error.message}.`);
+        throw error;
+      }
+
+    const expected = new TruRagged(held.element, false, sizes);
+    if (given.element !== held.element || given.shape.some((size, i) => size !== sizes[i]))
+      throw new TypeError(
+        `The rows of \`${property.name}\` from row ${first} are ${expected.toString()}; SetRows was given ${given.toString()}.`,
+      );
+
+    const run = raggedRowsRegion(held.shape, held.offsets, first, count);
+    const mismatch = raggedLengthMismatch(sizes, run.offsets, given.offsets);
+    if (mismatch)
+      throw new RangeError(
+        `Item [${mismatch.path.join(",")}] has ${mismatch.given} entries where the offsets of ` +
+          `\`${property.name}\` give ${mismatch.held}; SetRows keeps the row lengths.`,
+      );
+
+    return this.setRegion(index, run.offset, given.values, { baseAge: this.getAge(index) });
+  }
+
   /**
    * @internal The ages a reattach names (docs/tensor-reattach.md, "Request"): every property
    * whose copy is a tensor or a head, and every property when the connection asks for it. A
@@ -1296,7 +1597,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
     for (const property of (this.remoteTemplate ?? this.typeDef).properties) {
       const index = property.index;
       if (!this.cache.has(index)) continue;
-      if (!every && !(this.properties[index] instanceof Tensor) && !this.heads.has(index)) continue;
+      const value = this.properties[index];
+      if (!every && !(value instanceof Tensor) && !(value instanceof RaggedTensor) && !this.heads.has(index)) continue;
       ages.set(index, this.unsynchronized.has(index) ? 0xffff_ffff_ffff_ffffn : BigInt(this.getAge(index)));
     }
     return ages.size === 0 ? null : ages;
@@ -1319,7 +1621,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
       const head = this.heads.get(index);
       const load = this.loads.get(index);
       const value = this.properties[index];
-      const target = load?.buffer ?? (!head && value instanceof Tensor ? value : undefined);
+      // The boxes of a ragged property are regions of its values tensor.
+      const target = load?.buffer ?? (!head ? valuesOfHeld(value) : undefined);
       const shape = target?.shape ?? head?.shape;
       const element = target?.element ?? head?.element;
 
@@ -1361,7 +1664,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
       const loaded = target !== undefined && load === undefined;
       this.applyPropertyValue(
         index,
-        loaded ? target.withSameBuffer() : this.properties[index],
+        loaded ? overValues(value, target.withSameBuffer()) : this.properties[index],
         new ResourceCursor(this.cursor.generation, BigInt(age)),
         date,
         { regions: boxes, unloaded: !loaded },
@@ -1777,11 +2080,31 @@ function readRegionBase(value: unknown): number | null {
  */
 function describeStateMismatch(declared: unknown, value: unknown): string | null {
   if (value instanceof TensorHead) {
-    if (declared instanceof TruTensor && !declared.accepts(value.descriptor))
+    // A ragged head is checked as the ragged value it stands for (docs/tensor-ragged.md, "Heads").
+    if ((declared instanceof TruTensor || declared instanceof TruRagged) && !declared.accepts(value.valueDescriptor))
       return `is declared ${declared.toString()} and cannot hold ${value.toString()}`;
     return null;
   }
   return describeTensorMismatch(declared as Parameters<typeof describeTensorMismatch>[0], value);
+}
+
+/**
+ * How a region message names a held value: `Tensor<Int32>[4]`, or
+ * `Ragged<Int32>[2,~] with values Tensor<Int32>[4]` (docs/tensor-ragged.md).
+ */
+function describeHeld(value: unknown): string {
+  return value instanceof RaggedTensor ? value.describeWithValues() : String(value);
+}
+
+/**
+ * Refuses rows that do not exist (docs/tensor-ragged.md, `GetRows` and `SetRows`): a negative
+ * or fractional `first` or `count`, or `first + count` above the row count.
+ */
+function checkRows(name: string, rowCount: number, first: number, count: number, doing: string): void {
+  if (!Number.isInteger(first) || !Number.isInteger(count) || first < 0 || count < 0 || first > rowCount - count)
+    throw new RangeError(
+      `Property \`${name}\` has ${rowCount} rows; ${doing} ${count} rows from row ${first}.`,
+    );
 }
 
 /** A property index as a map of a reply has it, or `null` when the key is none. */
