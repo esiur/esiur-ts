@@ -6327,6 +6327,12 @@ export class EpConnection extends NetworkConnection {
     )
       return;
 
+    // The definition decides: a relay serves properties its upstream node declares read-only.
+    if (pt.readOnly) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ReadOnlyProperty);
+      return;
+    }
+
     // A tensor that the declared property type does not accept is answered with an execution
     // error naming the property (docs/tensor-type.md, "Shape validation").
     let cast: unknown;
@@ -6402,6 +6408,12 @@ export class EpConnection extends NetworkConnection {
       ))
     )
       return;
+
+    // A property a client cannot set takes no part of it either.
+    if (pt.readOnly) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ReadOnlyProperty);
+      return;
+    }
 
     if (!(elements instanceof Tensor)) {
       this.sendError(

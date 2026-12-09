@@ -137,6 +137,10 @@
 - **Streams.** A stream that is terminated is answered exactly once, and at once, even if its
   source's `return()` rejects or never settles. A stream that fails before it starts no longer
   raises an unhandled rejection.
+- **Security: a peer cannot write a read-only property.** A node ignored `readOnly` in a property's
+  definition, which a relay serves for a property its upstream node declares read-only. It now
+  answers a write to one, whole or of a region, with `ReadOnlyProperty` (29), after the permission
+  check. No decorator declares such a property yet.
 
 ## 4.0.0-preview.1
 
