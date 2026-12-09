@@ -556,6 +556,15 @@ export class EpConnection extends NetworkConnection {
   onEventRefused?: (refused: { resourceId: number; eventIndex: number; reason: string }) => void;
 
   /**
+   * Told of a proxy whose attachment the node gave up to send its whole state, and then refused
+   * to make again: a ragged value whose offsets pass this side's limits, for one
+   * (docs/tensor-ragged.md, "Properties, heads and loading"). The proxy keeps the values it
+   * holds, receives nothing any more and is no longer {@link EpResource.attached};
+   * {@link attach} makes a new one.
+   */
+  onResourceLost?: (lost: { resource: EpResource & Record<string, any>; error: AsyncException }) => void;
+
+  /**
    * @internal The leases this side owns and holds on this connection, for the session that is
    * open (docs/tensor-arguments.md, "Implementation notes").
    */
@@ -2378,6 +2387,8 @@ export class EpConnection extends NetworkConnection {
     // set. Remove it before attempting the wire request so an explicit release
     // made while disconnected cannot be restored by reconnect(). The old
     // server-side subscription disappears with that closed transport anyway.
+    const detached = this.attachedResources.get(instanceId);
+    if (detached) detached.attached = false;
     this.attachedResources.delete(instanceId);
     if (!this.isConnected) return AsyncReply.fromResult(undefined);
     return this.sendRequest(EpPacketRequest.DetachResource, instanceId);
@@ -3028,6 +3039,7 @@ export class EpConnection extends NetworkConnection {
       }
 
       this.attachedResources.set(instanceId, resource);
+      resource.attached = true;
       // Tensors within the connection's bound are loaded before the attach completes, so
       // typed code finds them (docs/tensor-large.md).
       await resource.loadWanted();
@@ -3230,6 +3242,7 @@ export class EpConnection extends NetworkConnection {
         hops: asNumber(list[5]),
       });
 
+      resource.attached = true;
       // The ninth item has the boxes of the tensors that changed in part.
       resource.applyDelta(delta, sameGeneration ? list[8] : undefined);
       resource.needsFullReattach = false;
@@ -3252,6 +3265,18 @@ export class EpConnection extends NetworkConnection {
    * value it holds, so that it never guesses (docs/tensor-type.md, "Region updates").
    */
   resynchronize(resource: EpResource): AsyncReply<void> {
+    if (!resource.attached) {
+      // The state would come with an attachment this connection delivers nothing of.
+      const reply = new AsyncReply<void>();
+      reply.triggerError(
+        new AsyncException(
+          ErrorType.Management,
+          ExceptionCode.ResourceNotFound,
+          `Resource ${resource.instanceId} is not attached on this connection.`,
+        ),
+      );
+      return reply;
+    }
     if (!this.supports(EpFeature.Reattach)) return this.resynchronizeByAttach(resource);
 
     // A cursor no node generation matches is answered with every property.
@@ -3284,6 +3309,7 @@ export class EpConnection extends NetworkConnection {
   private async attachState(
     instanceId: number,
     resource: EpResource,
+    refused?: (error: AsyncException) => Promise<void>,
   ): Promise<{
     typeDefId: bigint;
     cursor: ResourceCursor;
@@ -3292,7 +3318,13 @@ export class EpConnection extends NetworkConnection {
     state: RemotePropertyValue[];
   }> {
     // typeDefId, generation, revision, link, hops, propertyValues
-    const reply = await this.sendRequest(EpPacketRequest.AttachResource, instanceId);
+    let reply: unknown;
+    try {
+      reply = await this.sendRequest(EpPacketRequest.AttachResource, instanceId);
+    } catch (error) {
+      await refused?.(AsyncException.from(error));
+      throw error;
+    }
     if (!Array.isArray(reply))
       throw new AsyncException(ErrorType.Management, ExceptionCode.ResourceNotFound, "Null response");
     const list = reply as unknown[];
@@ -3339,6 +3371,7 @@ export class EpConnection extends NetworkConnection {
       link: attached.link,
       hops: attached.hops,
     });
+    resource.attached = true;
     resource.applyDelta(attached.state);
     resource.needsFullReattach = false;
 
@@ -3351,19 +3384,33 @@ export class EpConnection extends NetworkConnection {
   /**
    * {@link resynchronize} towards a node that does not answer `ReattachResource`. The node
    * holds the attachment of this connection, so it is given up first and taken again: the
-   * answer to the attach is the whole state.
+   * answer to the attach is the whole state. A node that refuses the attach no longer watches
+   * the resource, so the proxy is lost ({@link onResourceLost}).
    */
   private resynchronizeByAttach(resource: EpResource): AsyncReply<void> {
     const reply = new AsyncReply<void>();
     void (async () => {
       try {
         const instanceId = resource.instanceId;
+        // The proxy that receives the notifications, where `resource` may be a wrapper of it.
+        const held = this.attachedResources.get(instanceId);
+        const socket = this.socket;
         try {
           await this.sendRequest(EpPacketRequest.DetachResource, instanceId);
         } catch {
           /* not attached there any more: the attach that follows says what is */
         }
-        const attached = await this.attachState(instanceId, resource);
+        const attached = await this.attachState(instanceId, resource, async (error) => {
+          // The node did not give up the attachment, so it still notifies.
+          if (error.code === ExceptionCode.AlreadyAttached) return;
+          // A node may refuse after it began to watch; it would refuse the next attach as a
+          // duplicate.
+          if (this.isConnected && this.socket === socket)
+            await this.sendRequest(EpPacketRequest.DetachResource, instanceId).then(undefined, () => {});
+          // A connection that closed refused nothing: the reconnect restores the resource.
+          if (!this.isConnected || this.socket !== socket || !held) return;
+          this.loseResource(held, error);
+        });
         resource.mergeResynchronization(attached.state, attached.cursor);
         reply.trigger(undefined);
       } catch (error) {
@@ -3371,6 +3418,19 @@ export class EpConnection extends NetworkConnection {
       }
     })();
     return reply;
+  }
+
+  /** A proxy the node holds no attachment for any more. */
+  private loseResource(resource: EpResource, error: AsyncException): void {
+    // The application gave it up meanwhile, or attached another.
+    if (this.attachedResources.get(resource.instanceId) !== resource) return;
+    this.attachedResources.delete(resource.instanceId);
+    resource.attachmentLost(error);
+    try {
+      this.onResourceLost?.({ resource: EpResource.createProxy(resource), error });
+    } catch {
+      /* the request that failed reports its own error */
+    }
   }
 
   /**
@@ -3653,6 +3713,7 @@ export class EpConnection extends NetworkConnection {
             // does not restore it. Should the application reattach it, it asks for every property.
             for (const [id, attached] of this.attachedResources)
               if (attached === resource) this.attachedResources.delete(id);
+            resource.attached = false;
             resource.needsFullReattach = true;
           }
           stats.failed++;

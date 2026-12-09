@@ -418,6 +418,127 @@ describe("a ragged property", () => {
     );
   });
 
+  describe("a resynchronization by detach and attach that the node refuses", () => {
+    /** A node that answers no reattach, as Python and Go do, and what its client reports lost. */
+    async function startWithoutReattach(clientAllocation = 10240) {
+      const node = await startNode({ clientAllocation });
+      vi.spyOn(node.client, "supports").mockReturnValue(false);
+      const lost: { resource: EpResource; error: AsyncException }[] = [];
+      node.client.onResourceLost = (event) => lost.push(event);
+      const remote = await node.attach();
+      expect(remote.attached).toBe(true);
+      return { node, lost, remote };
+    }
+
+    /** 10404 bytes of offsets, above the client's limit: rule 6 refuses the value. */
+    const unfit = (): RaggedTensor =>
+      counting([5, 5, 20, 10, ...Array.from({ length: 2597 }, () => 0)], Width);
+
+    it("loses the proxy, says so, and attaches another", async () => {
+      const { node, lost, remote } = await startWithoutReattach();
+      const index = node.property("large");
+      const held = remote.getAge(index);
+      node.corpus.large = unfit();
+      const age = node.corpus.instance!.getAge(index);
+
+      const failed = await failure(remote.getRows("large", 0, 1));
+      expect(failed.message).toBe(
+        `The rows of \`large\` cannot be read: the node has revision ${age} of the property and this proxy holds revision ${held}.`,
+      );
+      expect(remote.attached).toBe(false);
+      expect(node.client.getAttachedResource(node.id)).toBeUndefined();
+      expect(lost).toHaveLength(1);
+      expect(lost[0].resource.instanceId).toBe(node.id);
+      expect(lost[0].resource.attached).toBe(false);
+      expect(lost[0].error.code).toBe(ExceptionCode.ParserLimitExceeded);
+      expect(floats(remote.tokens!)).toEqual([0, 1, 2, 3, 4, 5]);
+
+      // A lost proxy does not take an attachment that delivers it nothing, nor is it lost again.
+      const requests = watchRequests(node.client);
+      await failure(remote.getRows("large", 0, 1));
+      await failure(node.client.resynchronize(remote));
+      expect(requests).toEqual([EpPacketRequest.GetPropertyRegion]);
+      expect(lost).toHaveLength(1);
+
+      // The node refuses the resource while it holds the value, and not after.
+      expect((await failure(node.attach())).code).toBe(ExceptionCode.ParserLimitExceeded);
+      node.corpus.large = counting(LargeLengths, Width);
+      const again = await node.attach();
+      expect(again.attached).toBe(true);
+      node.corpus.tokens = counting([4]);
+      await waitFor(() => floats(again.tokens!).length === 4, "the property of the new proxy");
+      expect(floats(remote.tokens!)).toHaveLength(6);
+    });
+
+    it("fails a load of the lost proxy instead of leaving it waiting", async () => {
+      const { node, lost, remote } = await startWithoutReattach();
+      node.client.onResourceLost = (event) => {
+        lost.push(event);
+        throw new Error("a listener that throws");
+      };
+      node.client.sendGetPropertyRegion = (() => new Promise(() => {})) as never;
+      const load = failure(remote.loadTensor("large"));
+      node.corpus.large = unfit();
+      const refused = await failure(node.client.resynchronize(remote));
+      expect(refused.code).toBe(ExceptionCode.ParserLimitExceeded);
+      expect((await load).code).toBe(ExceptionCode.ParserLimitExceeded);
+      expect(lost).toHaveLength(1);
+    });
+
+    it("gives up an attachment the node made before it refused", async () => {
+      const { node, lost, remote } = await startWithoutReattach();
+      const server = node.server();
+      const sendReply = server.sendReply.bind(server);
+      server.sendReply = (action, callbackId, ...args) => {
+        if (args.length < 6) return sendReply(action, callbackId, ...args);
+        server.sendError(ErrorType.Exception, callbackId, ExceptionCode.ParserLimitExceeded);
+        return false;
+      };
+      await failure(node.client.resynchronize(remote));
+      expect(lost).toHaveLength(1);
+      server.sendReply = sendReply;
+      expect((await node.attach()).attached).toBe(true);
+    });
+
+    it("keeps the proxy the node still watches", async () => {
+      const { node, lost, remote } = await startWithoutReattach();
+      const sendRequest = node.client.sendRequest.bind(node.client);
+      // The node refuses the detach, and so the attach as a duplicate.
+      vi.spyOn(node.client, "sendRequest").mockImplementation((action, ...args) =>
+        sendRequest(action === EpPacketRequest.DetachResource ? EpPacketRequest.Subscribe : action, ...args),
+      );
+      const refused = await failure(node.client.resynchronize(remote));
+      expect(refused.code).toBe(ExceptionCode.AlreadyAttached);
+      expect(remote.attached).toBe(true);
+      expect(lost).toEqual([]);
+      node.corpus.tokens = counting([4]);
+      await waitFor(() => floats(remote.tokens!).length === 4, "the property that is still watched");
+    });
+
+    it("keeps the proxy when the connection closes instead", async () => {
+      const { node, lost, remote } = await startWithoutReattach();
+      const server = node.server() as unknown as { epRequestAttachResource: () => Promise<void> };
+      const asked = vi.spyOn(server, "epRequestAttachResource").mockImplementation(async () => {});
+      const failed = failure(node.client.resynchronize(remote));
+      await waitFor(() => asked.mock.calls.length > 0, "the attach");
+      node.client.close();
+      expect((await failed).code).toBe(ExceptionCode.HostNotReachable);
+      expect(remote.attached).toBe(true);
+      expect(node.client.getAttachedResource(node.id)).toBeDefined();
+      expect(lost).toEqual([]);
+    });
+
+    it("keeps no proxy the application detached meanwhile, and does not report it", async () => {
+      const { node, lost, remote } = await startWithoutReattach();
+      node.corpus.large = unfit();
+      const failed = failure(node.client.resynchronize(remote));
+      void node.client.detach(node.id).then(undefined, () => {});
+      expect(remote.attached).toBe(false);
+      await failed;
+      expect(lost).toEqual([]);
+    });
+  });
+
   it("reads the rows again when the definition changes while they are read", async () => {
     const node = await startNode();
     const remote = await node.attach();
