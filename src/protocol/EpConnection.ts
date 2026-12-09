@@ -560,7 +560,8 @@ export class EpConnection extends NetworkConnection {
    * to make again: a ragged value whose offsets pass this side's limits, for one
    * (docs/tensor-ragged.md, "Properties, heads and loading"). The proxy keeps the values it
    * holds, receives nothing any more and is no longer {@link EpResource.attached};
-   * {@link attach} makes a new one.
+   * {@link attach} makes a new one. The resource given here is another wrapper of the proxy than
+   * the one the application holds: compare their `instanceId`.
    */
   onResourceLost?: (lost: { resource: EpResource & Record<string, any>; error: AsyncException }) => void;
 
@@ -3404,8 +3405,8 @@ export class EpConnection extends NetworkConnection {
           // The node did not give up the attachment, so it still notifies.
           if (error.code === ExceptionCode.AlreadyAttached) return;
           // A node may refuse after it began to watch; it would refuse the next attach as a
-          // duplicate.
-          if (this.isConnected && this.socket === socket)
+          // duplicate. An attachment made meanwhile is not this one to give up.
+          if (this.isConnected && this.socket === socket && held && this.attachedResources.get(instanceId) === held)
             await this.sendRequest(EpPacketRequest.DetachResource, instanceId).then(undefined, () => {});
           // A connection that closed refused nothing: the reconnect restores the resource.
           if (!this.isConnected || this.socket !== socket || !held) return;

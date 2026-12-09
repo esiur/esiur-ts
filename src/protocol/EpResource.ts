@@ -263,7 +263,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
   /**
    * The node notifies this proxy, or will once the connection is restored. False before the
    * attach and after a detach, and when the node gave up the attachment and refused a new one
-   * ({@link EpConnection.onResourceLost}).
+   * ({@link EpConnection.onResourceLost}). A resource the node no longer has when the connection
+   * is restored is not noticed here.
    */
   attached = false;
 

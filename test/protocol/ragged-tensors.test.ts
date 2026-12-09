@@ -528,6 +528,27 @@ describe("a ragged property", () => {
       expect(lost).toEqual([]);
     });
 
+    it("leaves alone an attachment the application made meanwhile", async () => {
+      const { node, lost, remote } = await startWithoutReattach();
+      const server = node.server();
+      const sendError = server.sendError.bind(server);
+      let again: Promise<EpResource> | undefined;
+      node.corpus.large = unfit();
+      server.sendError = ((...args: Parameters<typeof sendError>) => {
+        sendError(...args);
+        if (again) return;
+        node.corpus.large = counting(LargeLengths, Width);
+        void node.client.detach(node.id).then(undefined, () => {});
+        again = Promise.resolve(node.attach() as PromiseLike<EpResource>);
+      }) as typeof server.sendError;
+      await failure(node.client.resynchronize(remote));
+      const fresh = (await again!) as Awaited<ReturnType<typeof node.attach>>;
+      expect(fresh.attached).toBe(true);
+      expect(lost).toEqual([]);
+      node.corpus.tokens = counting([4]);
+      await waitFor(() => floats(fresh.tokens!).length === 4, "the property of the new proxy");
+    });
+
     it("keeps no proxy the application detached meanwhile, and does not report it", async () => {
       const { node, lost, remote } = await startWithoutReattach();
       node.corpus.large = unfit();
