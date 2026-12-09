@@ -95,6 +95,9 @@ Any client — TypeScript, JavaScript, or a .NET Esiur client — can then attac
 to `ep://host/sys/greeter`, read/write `visits`, call `greet()`, and
 receive property-change notifications, all without any code generation step.
 
+`examples/infer` is a runnable server and client for a function that takes several tensors:
+`npm run example:infer:server` and `npm run example:infer:client`.
+
 ### Events
 
 ```ts

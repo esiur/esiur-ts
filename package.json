@@ -38,6 +38,8 @@
     "test:browser-dotnet": "npm run build && dotnet build interop/InteropServer.csproj -c Release --nologo && node test/browser/run-client.mjs --dotnet-flow-graph",
     "serve:browser-client": "npm run build && node test/browser/server.mjs",
     "lint": "eslint .",
+    "example:infer:server": "esbuild examples/infer/server.ts --bundle --platform=node --format=esm --target=es2022 --packages=external --log-level=warning | node --input-type=module -",
+    "example:infer:client": "esbuild examples/infer/client.ts --bundle --platform=node --format=esm --target=es2022 --packages=external --log-level=warning | node --input-type=module -",
     "prepack": "npm run build",
     "prepublishOnly": "npm run check:release"
   },
