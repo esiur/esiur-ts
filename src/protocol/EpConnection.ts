@@ -111,7 +111,15 @@ import {
   type LeasedReplyRead,
 } from "../data/Leases.js";
 import { LeaseRef } from "../data/LeaseRef.js";
-import { ConnectionLeases, TensorLease, type LeaseAdmission, type LeaseHost, type LeaseOwnership } from "./EpConnectionLeases.js";
+import {
+  ConnectionLeases,
+  LeaseCopies,
+  TensorLease,
+  leaseCopiesOf,
+  type LeaseAdmission,
+  type LeaseHost,
+  type LeaseOwnership,
+} from "./EpConnectionLeases.js";
 import { leasePositions, replaceLeaseRefs, type LeaseSlot } from "./EpCallLeases.js";
 import { TensorRegion, readRegionOffset } from "../data/TensorRegion.js";
 import type { Instance, PropertyModificationInfo, PropertyState } from "../resource/Instance.js";
@@ -240,8 +248,11 @@ export interface EpConnectionOptions {
   leaseIdleTimeout?: number;
   /** See {@link EpConnection.maximumPendingLeaseReads}. Default 64. */
   maximumPendingLeaseReads?: number;
-  /** See {@link EpConnection.leaseCopies}. Default false. */
-  leaseCopies?: boolean;
+  /**
+   * See {@link EpConnection.leaseCopies}. Default `"results"`. The boolean of the first previews
+   * is still taken: `true` is `"all"`, `false` is `"none"`.
+   */
+  leaseCopies?: LeaseCopies | boolean;
   /** See {@link EpConnection.leaseReadWindow}. Default 4. */
   leaseReadWindow?: number;
   /** See {@link EpConnection.leaseStallTimeout}. Default 30 seconds. */
@@ -535,10 +546,13 @@ export class EpConnection extends NetworkConnection {
   /** Owner: lease reads of this connection waiting behind the sender guard. */
   maximumPendingLeaseReads = 64;
   /**
-   * Owner: copy a tensor when it is leased. Without it (the default) a leased tensor is
-   * served by reference and must not change while it is leased.
+   * Owner: which tensors are copied when they are leased, so that every read of a lease gives
+   * the bytes the tensor had when it was leased (docs/tensor-arguments.md, "LeaseCopies").
+   * `"results"` (the default) copies a result lease and serves an argument lease by reference;
+   * `"all"` copies both; `"none"` copies neither, for a node whose functions return tensors
+   * that nothing else can change.
    */
-  leaseCopies = false;
+  leaseCopies: LeaseCopies = LeaseCopies.Results;
   /** Holder: lease reads outstanding on this connection, shared by every load and handle read. */
   leaseReadWindow = 4;
   /**
@@ -890,7 +904,7 @@ export class EpConnection extends NetworkConnection {
     if (options.leaseIdleTimeout != null) this.leaseIdleTimeout = options.leaseIdleTimeout;
     if (options.maximumPendingLeaseReads != null)
       this.maximumPendingLeaseReads = options.maximumPendingLeaseReads;
-    if (options.leaseCopies != null) this.leaseCopies = options.leaseCopies;
+    if (options.leaseCopies != null) this.leaseCopies = leaseCopiesOf(options.leaseCopies);
     if (options.leaseReadWindow != null) this.leaseReadWindow = options.leaseReadWindow;
     if (options.leaseStallTimeout != null) this.leaseStallTimeout = options.leaseStallTimeout;
     if (options.reattachWithAges != null) this.reattachWithAges = options.reattachWithAges;
@@ -2070,6 +2084,7 @@ export class EpConnection extends NetworkConnection {
     ownership: LeaseOwnership,
     forward: boolean,
     countAgainst?: EpConnection,
+    converted?: ReadonlySet<Tensor | RaggedTensor>,
   ): { values: unknown[]; registered: number[]; returned: TensorLease[] } {
     const positions = values.map((value) => leasePositions(value, this.recordFields));
     const tensors: Array<{ slot: LeaseSlot; tensor: Tensor | RaggedTensor }> = [];
@@ -2142,7 +2157,7 @@ export class EpConnection extends NetworkConnection {
       targets.push(slot);
     }
 
-    const ids = sources.length > 0 ? this.leases.registerOwnedLeases(sources, ownership, { countAgainst }) : [];
+    const ids = sources.length > 0 ? this.leases.registerOwnedLeases(sources, ownership, { countAgainst, converted }) : [];
     targets.forEach((slot, i) => {
       const source = sources[i];
       slot.replacement = new LeaseRef(
@@ -5843,11 +5858,14 @@ export class EpConnection extends NetworkConnection {
       call.end();
       return;
     }
+    // A plain array returned where a tensor is declared became a new tensor: that conversion is
+    // the copy of its result lease. A typed array is wrapped, not copied, and is not counted.
+    const converted = Array.isArray(result) && value instanceof Tensor ? new Set([value]) : undefined;
     this.loadForeignHandles(
       [value],
       call.relay,
       ([loaded]) => {
-        this.sendResult(callbackId, loaded, call);
+        this.sendResult(callbackId, loaded, call, converted);
         call.end();
       },
       (error) => {
@@ -5890,7 +5908,12 @@ export class EpConnection extends NetworkConnection {
     for (const handle of handles) handle.release();
   }
 
-  private sendResult(callbackId: number, value: unknown, call: ServedCall): void {
+  private sendResult(
+    callbackId: number,
+    value: unknown,
+    call: ServedCall,
+    converted?: ReadonlySet<Tensor | RaggedTensor>,
+  ): void {
     const releaseForwarded = (): void => this.releaseForwarded(value, call);
     if (!this.answers(call)) {
       releaseForwarded();
@@ -5913,7 +5936,7 @@ export class EpConnection extends NetworkConnection {
 
     let prepared: { values: unknown[]; registered: number[]; returned: TensorLease[] };
     try {
-      prepared = this.prepareLeases([value], { idle: true }, call.relay);
+      prepared = this.prepareLeases([value], { idle: true }, call.relay, undefined, converted);
     } catch (error) {
       releaseForwarded();
       refuse(error);

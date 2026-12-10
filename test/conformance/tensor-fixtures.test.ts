@@ -43,7 +43,7 @@ import {
 import { TensorChunks, type TensorBox } from "../../src/data/TensorChunks.js";
 import { RaggedHead, TensorHead } from "../../src/data/TensorHead.js";
 import { TensorRegion } from "../../src/data/TensorRegion.js";
-import { Tru, TruRagged, TruTensor, TruTypeDef, tensorElementSize } from "../../src/data/Tru.js";
+import { Tru, TruComposite, TruRagged, TruTensor, TruTypeDef, tensorElementSize } from "../../src/data/Tru.js";
 import { TruIdentifier } from "../../src/data/TruIdentifier.js";
 import { Uuid } from "../../src/data/Uuid.js";
 import { u8, u16, u32, u64 } from "../../src/data/widths.js";
@@ -594,10 +594,9 @@ interface RaggedField {
 
 /** The fields of a QuantizedTensor as the quantized sections write them; a tensor is `{ dtype, shape, data }`. */
 interface QuantizedFields {
-  Axis: number | null;
-  BlockSize: number;
+  Blocks: number[] | null;
   Packing: number;
-  Scale: JournalTensor | null;
+  Scale: JournalTensor | RaggedField | null;
   Values: JournalTensor | RaggedField | null;
   Width: number;
   ZeroPoint: JournalTensor | null;
@@ -695,8 +694,9 @@ interface JournalTensor {
 
 /**
  * A value in the journal sections: a tensor, a region of one, or a text. The lease sections
- * add three kinds for the other fields of a QuantizedTensor (docs/tensor-quantized.md,
- * "Conformance"): `Null`, and a number written as its declared `UInt8` or `UInt32`.
+ * add four kinds for the other fields of a QuantizedTensor (docs/tensor-quantized.md,
+ * "Conformance"): `Null`, a number written as its declared `UInt8` or `UInt32`, and the list of
+ * `Blocks`, written as its declared `TypedList<UInt32>`.
  */
 type JournalValue =
   | { tensor: JournalTensor }
@@ -705,7 +705,8 @@ type JournalValue =
   | { text: string }
   | { null: true }
   | { uint8: number }
-  | { uint32: number };
+  | { uint32: number }
+  | { uint32List: number[] };
 
 /**
  * The name of an element type in the JSON form, which the region sections use: the library's
@@ -900,6 +901,7 @@ function journalValue(value: JournalValue): unknown {
   if ("null" in value) return null;
   if ("uint8" in value) return u8(value.uint8);
   if ("uint32" in value) return u32(value.uint32);
+  if ("uint32List" in value) return typedList(t.u32, [...value.uint32List]);
   return new TensorRegion(value.region.offset, journalTensor(value.region));
 }
 
@@ -1113,6 +1115,8 @@ function describeLeaseField(declared: Tru | null | undefined, value: unknown): u
     if (declared.identifier === TruIdentifier.UInt8) return { uint8: value };
     if (declared.identifier === TruIdentifier.UInt32) return { uint32: value };
   }
+  if (Array.isArray(value) && declared instanceof TruComposite && declared?.identifier === TruIdentifier.TypedList)
+    return { uint32List: [...(value as number[])] };
   return describeLease(value);
 }
 
@@ -1156,8 +1160,7 @@ function quantizedRecord(fields: QuantizedFields): QuantizedTensor {
     return journalTensor(value);
   };
   return new QuantizedTensor({
-    Axis: fields.Axis,
-    BlockSize: fields.BlockSize,
+    Blocks: fields.Blocks,
     Packing: fields.Packing,
     Scale: tensor(fields.Scale),
     Values: tensor(fields.Values),
@@ -1183,10 +1186,9 @@ function describeQuantized(value: unknown): QuantizedFields {
     return describeTensor(field as Tensor);
   };
   return {
-    Axis: record.Axis,
-    BlockSize: record.BlockSize,
+    Blocks: record.Blocks === null ? null : [...record.Blocks],
     Packing: record.Packing,
-    Scale: tensor(record.Scale) as JournalTensor | null,
+    Scale: tensor(record.Scale),
     Values: tensor(record.Values),
     Width: record.Width,
     ZeroPoint: tensor(record.ZeroPoint) as JournalTensor | null,
@@ -2675,7 +2677,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       );
       expect(quantized.length).toBeGreaterThanOrEqual(2);
       const kinds = new Set(quantized.flatMap((value) => value.record.fields.map((field) => Object.keys(field)[0])));
-      for (const kind of ["null", "uint8", "uint32", "tensor", "lease"]) expect(kinds.has(kind)).toBe(true);
+      for (const kind of ["null", "uint8", "uint32", "uint32List", "tensor", "lease"]) expect(kinds.has(kind)).toBe(true);
     }
 
     const replies = fixture.leasedReplies;
@@ -2807,7 +2809,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
       for (const section of ["leasedCalls", "leasedReplies"])
         expect(
           cases.some(
-            ({ name, entry }) => name.startsWith(section) && entry.heads.some((head) => head.member === 3) && entry.heads.some((head) => head.member === 4),
+            ({ name, entry }) => name.startsWith(section) && entry.heads.some((head) => head.member === 2) && entry.heads.some((head) => head.member === 3),
           ),
         ).toBe(true);
       for (const { entry } of cases) expect(entry.records).toEqual([]);
@@ -2859,7 +2861,7 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         else expect(whole[field]).toBe(record[field]);
         expect(whole[field] === null || whole[field] instanceof Tensor).toBe(true);
       }
-      for (const field of ["Axis", "BlockSize", "Packing", "Width"] as const) expect(whole[field]).toBe(record[field]);
+      for (const field of ["Blocks", "Packing", "Width"] as const) expect(whole[field]).toBe(record[field]);
       expect(() => whole.validate()).not.toThrow();
     });
   });
@@ -3131,11 +3133,14 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         /^QuantizedTensor `Values` with packing Int4 and width \d+ must have \d+ in its last dimension, not \d+\.$/,
         /^QuantizedTensor `Width` must be 0 without a packing, not \d+\.$/,
         /^QuantizedTensor `Scale` must not be null\.$/,
-        /^QuantizedTensor `Axis` \d+ is outside values of rank \d+\.$/,
-        /^QuantizedTensor `Scale` of rank 0 must have a null `Axis` and block size 0\.$/,
-        /^QuantizedTensor `Scale` of rank \d+ needs an `Axis`\.$/,
-        /^QuantizedTensor `Scale` is Tensor<Float32>\[[\d,]*\] and the values have \d+ along axis \d+\.$/,
-        /^QuantizedTensor `Scale` is Tensor<Float32>\[[\d,]*\]; block size \d+ on axis \d+ of \[[\d,]*\] needs \[[\d,]*\]\.$/,
+        /^QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Tensor<Int8>\[2\]\.$/,
+        /^QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Ragged<Float32>\[2,~\]\.$/,
+        /^QuantizedTensor `Blocks` has 3 items and the values have rank 2\.$/,
+        /^QuantizedTensor `Blocks` has 0 items and the values have rank 2\.$/,
+        /^QuantizedTensor `Scale` is Tensor<Float32>\[4,1\]; blocks \[1,4\] of \[4,6\] need \[4,2\]\.$/,
+        /^QuantizedTensor `Scale` is Tensor<Float64>\[4,2\]; blocks \[2,3\] of \[4,6\] need \[2,2\]\.$/,
+        /^QuantizedTensor `Scale` is Tensor<Float32>\[3\]; blocks null of \[3\] need \[\]\.$/,
+        /^QuantizedTensor `Scale` is Tensor<Float32>\[2\]; blocks \[0,0\] of \[2,3\] need \[\]\.$/,
         /^QuantizedTensor `ZeroPoint` must be null or a tensor of \w+ with shape \[[\d,]*\]\.$/,
         /^QuantizedTensor `ZeroPoint` must be null with packing Float4E2M1\.$/,
         /^QuantizedTensor `Values` with packing 9 must be a tensor of UInt8 of rank 1 or more, not /,
@@ -3148,6 +3153,8 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
   });
 
   describe("quantized fields (rule 0)", () => {
+    const NOT_FORWARDED_AS_RECEIVED = ["blocks-int32-list-negative", "blocks-uint64-list-2pow32", "values-uint8"];
+
     // The outcomes at the member boundary of a record refused by rule 0 are those of quantizedRejects.
     const outcomes = fixture.quantizedRejects.flatMap((entry) => (entry.kind === "record" ? [entry.outcomes] : []))[0];
 
@@ -3160,7 +3167,13 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         expect(() => read.dequantize()).toThrow(entry.message);
         expect(entry.dequantized).toBeNull();
         // Composed again, as a relay forwards it, the record is written as it was received.
-        expect(hex(compose(read))).toBe(entry.hex);
+        // Where this library cannot (a list of integers out of range, a number in a `Dynamic`
+        // field, which keeps no width), what it forwards is refused the same.
+        const forwarded = compose(read);
+        if (hex(forwarded) !== entry.hex) {
+          expect(NOT_FORWARDED_AS_RECEIVED).toContain(entry.name);
+          expect(() => (parse(forwarded) as QuantizedTensor).validate()).toThrow(entry.message);
+        }
         expect(outcomes.argument.code).toBe(ExceptionCode.RuntimeException);
         expect(outcomes.reply.code).toBe(ExceptionCode.RuntimeException);
       } else {
@@ -3177,20 +3190,55 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
 
     it("has the entries of the document", () => {
       expect(fixture.quantizedFields.map((entry) => entry.name)).toEqual([
-        "axis-uint16-300",
         "packing-uint16-300",
-        "blocksize-int8-minus-1",
         "width-uint64-2pow32",
-        "blocksize-null",
-        "width-null",
+        "width-int8-minus-1",
         "packing-null",
-        "axis-int8-blocksize-uint64",
+        "width-null",
+        "packing-float32",
+        "packing-float32-300",
+        "packing-float64-fraction",
+        "width-float64",
+        "packing-decimal",
+        "packing-bool",
+        "width-bool",
+        "width-string",
+        "packing-and-width",
+        "width-and-blocks",
+        "blocks-float32-list",
+        "blocks-list",
+        "blocks-uint8",
+        "blocks-string",
+        "blocks-int32-list-negative",
+        "blocks-uint64-list-2pow32",
+        "values-uint8",
+        "scale-string",
         "width-uint16",
+        "packing-int64-width-uint64",
+        "blocks-typed",
+        "blocks-uint8-list",
+        "blocks-int32-list",
+        "blocks-uint64-list",
       ]);
       for (const entry of fixture.quantizedFields)
         expect(Object.keys(entry)).toEqual(["name", "hex", "message", "dequantized"]);
-      expect(fixture.quantizedFields.find((entry) => entry.name === "width-null")!.message).toBe(
-        "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not Null.",
+      // The messages of rule 0, and the ones with no tail of rules 1 and 3: the same in every library.
+      const messages = new Set(fixture.quantizedFields.flatMap((entry) => (entry.message === null ? [] : [entry.message])));
+      expect([...messages].sort()).toEqual(
+        [
+          "QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.",
+          "QuantizedTensor `Packing` must be an integer from 0 to 255.",
+          "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not 4294967296.",
+          "QuantizedTensor `Width` must be an integer from 0 to 4294967295, not -1.",
+          "QuantizedTensor `Width` must be an integer from 0 to 4294967295.",
+          "QuantizedTensor `Blocks` must be null or a list of integers from 0 to 4294967295.",
+          "QuantizedTensor `Values` must be a tensor of a quantized element type.",
+          "QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64.",
+        ].sort(),
+      );
+      // A float is never named, whatever its value.
+      expect(fixture.quantizedFields.find((entry) => entry.name === "packing-float32-300")!.message).toBe(
+        "QuantizedTensor `Packing` must be an integer from 0 to 255.",
       );
     });
   });

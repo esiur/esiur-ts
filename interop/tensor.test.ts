@@ -424,7 +424,7 @@ describe("cross-language quantized tensors: TS client ↔ C# Esiur server", () =
   /** Per-channel Int8 values of 4096 bytes, above an inline limit of 1024. */
   const perChannel = (): QuantizedTensor =>
     new QuantizedTensor({
-      Axis: 0,
+      Blocks: [1, 0],
       Scale: new Tensor(t.f32, [64], Float32Array.from({ length: 64 }, (_, i) => 1 / (i + 1))),
       Values: new Tensor(t.i8, [64, 64], Int8Array.from({ length: 64 * 64 }, (_, i) => (i % 255) - 127)),
     });
@@ -443,7 +443,7 @@ describe("cross-language quantized tensors: TS client ↔ C# Esiur server", () =
 
       const weights = property("Weights") as QuantizedTensor;
       expect(weights).toBeInstanceOf(QuantizedTensor);
-      expect(weights.Axis).toBe(0);
+      expect(weights.Blocks).toEqual([1, 0]);
       expect(Array.from(weights.dequantize().data as Float32Array)).toEqual([0.5, -1, 1.5, -1, 1.25, -1.5]);
     } finally {
       client.close();
@@ -458,10 +458,10 @@ describe("cross-language quantized tensors: TS client ↔ C# Esiur server", () =
       expect(bitsOf(first.Values)).toEqual([0xb8, 0xff, 0x00, 0xfe, 0x81]);
       expect((first.Values as Tensor).element).toBe(TruIdentifier.Float8E4M3);
       expect(Array.from((first.Scale as Tensor).data as Float32Array)).toEqual([0.5]);
-      expect(first.Axis).toBeNull();
+      expect(first.Blocks).toBeNull();
 
       const e5m2 = new QuantizedTensor({
-        Axis: 1,
+        Blocks: [0, 1],
         Scale: new Tensor(t.f32, [5], new Float32Array([0.5, 3, 0.125, 7, 1.5])),
         Values: new Tensor(t.f8e5m2, [1, 5], new Uint8Array([0x3c, 0x7e, 0x80, 0x7b, 0x01])),
       });
@@ -469,7 +469,7 @@ describe("cross-language quantized tensors: TS client ↔ C# Esiur server", () =
       expect(bitsOf(second.Values)).toEqual([0xbc, 0xfe, 0x00, 0xfb, 0x81]);
       expect((second.Values as Tensor).element).toBe(TruIdentifier.Float8E5M2);
       expect(Array.from((second.Scale as Tensor).data as Float32Array)).toEqual([1, 6, 0.25, 14, 3]);
-      expect(second.Axis).toBe(1);
+      expect(second.Blocks).toEqual([0, 1]);
     } finally {
       client.close();
     }

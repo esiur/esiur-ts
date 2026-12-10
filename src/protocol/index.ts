@@ -2,6 +2,7 @@ export * from "./EpConnection.js";
 export * from "./EpConnectionMetrics.js";
 export type { InvocationContext } from "./CallDeadline.js";
 export {
+  LeaseCopies,
   TensorLease,
   type LeaseAdmission,
   type LeaseLoadOptions,

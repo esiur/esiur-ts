@@ -1,5 +1,5 @@
 import { TruIdentifier } from "./TruIdentifier.js";
-import { TruPrimitive, TruTensor, TruTypeDef } from "./Tru.js";
+import { TruComposite, TruPrimitive, TruTypeDef, type Tru } from "./Tru.js";
 import { TypeDefKind, type ITypeDef } from "./types/ITypeDef.js";
 import { LocalTypeDef } from "../resource/typedef.js";
 import { PropertyTemplate, TypeDef } from "../resource/template.js";
@@ -30,27 +30,26 @@ export const QUANTIZED_TENSOR_NAME = "Esiur.QuantizedTensor";
  * `Id` 0 and no `Signature`. The signature is computed from these bytes.
  */
 const QUANTIZED_TENSOR_CANONICAL = [
-  "910149900146510301c91008000801080208040806080708080809d1012e09010800491545736975722e5175616e7469",
-  "7a656454656e736f72080152010b8824510301c90c080008010802080308040805c911080049044178697309008a0183",
-  "09000900c826c90c080008010802080308040805c91608014909426c6f636b53697a6509008a010809000900c824c90c",
-  "080008010802080308040805c914080249075061636b696e6709008a010309000900c824c90c08000801080208030804",
-  "0805c914080349055363616c6509008a03490aff09000900c823c90c080008010802080308040805c913080449065661",
-  "6c75657309008a010109000900c822c90c080008010802080308040805c91208054905576964746809008a0108090009",
-  "00c826c90c080008010802080308040805c916080649095a65726f506f696e7409008a010109000900424242",
+  "91012190011e510301c91008000801080208040806080708080809d1010609010800491545736975722e5175616e7469",
+  "7a656454656e736f7208014ae48827510301c90c080008010802080308040805c91408004906426c6f636b7309008a02",
+  "c80809000900c824c90c080008010802080308040805c914080149075061636b696e6709008a010309000900c822c90c",
+  "080008010802080308040805c912080249055363616c6509008a010109000900c823c90c080008010802080308040805",
+  "c9130803490656616c75657309008a010109000900c822c90c080008010802080308040805c912080449055769647468",
+  "09008a010809000900c826c90c080008010802080308040805c916080549095a65726f506f696e7409008a0101090009",
+  "00424242",
 ].join("");
 /** The fixed `TypeDefInfo` of `Esiur.QuantizedTensor` as `TypeDefById` answers it: its id and signature. */
 const QUANTIZED_TENSOR_ANSWER = [
-  "91015b900158510301c91208000801080208040806080708080809080ad1013e09012001ffffffffffffff4915457369",
-  "75722e5175616e74697a656454656e736f72080152010b8824510301c90c080008010802080308040805c91108004904",
-  "4178697309008a018309000900c826c90c080008010802080308040805c91608014909426c6f636b53697a6509008a01",
-  "0809000900c824c90c080008010802080308040805c914080249075061636b696e6709008a010309000900c824c90c08",
-  "0008010802080308040805c914080349055363616c6509008a03490aff09000900c823c90c0800080108020803080408",
-  "05c9130804490656616c75657309008a010109000900c822c90c080008010802080308040805c9120805490557696474",
-  "6809008a010809000900c826c90c080008010802080308040805c916080649095a65726f506f696e7409008a01010900",
-  "090042424220c9ca59f651860602",
+  "910133900130510301c91208000801080208040806080708080809080ad1011609012001ffffffffffffff4915457369",
+  "75722e5175616e74697a656454656e736f7208014ae48827510301c90c080008010802080308040805c9140800490642",
+  "6c6f636b7309008a02c80809000900c824c90c080008010802080308040805c914080149075061636b696e6709008a01",
+  "0309000900c822c90c080008010802080308040805c912080249055363616c6509008a010109000900c823c90c080008",
+  "010802080308040805c9130803490656616c75657309008a010109000900c822c90c080008010802080308040805c912",
+  "08044905576964746809008a010809000900c826c90c080008010802080308040805c916080549095a65726f506f696e",
+  "7409008a01010900090042424220f27300acdee1c656",
 ].join("");
 /** The signature of `Esiur.QuantizedTensor`: the hash of {@link QUANTIZED_TENSOR_CANONICAL}. */
-const QUANTIZED_TENSOR_SIGNATURE = 0x2068651f659cac9n;
+const QUANTIZED_TENSOR_SIGNATURE = 0x56c6e1deac0073f2n;
 
 /** The fixed `TypeDefInfo` of a well-known definition. */
 export interface WellKnownTypeDefInfo {
@@ -102,11 +101,10 @@ function hexBytes(text: string): Uint8Array {
 
 /** The members of `Esiur.QuantizedTensor`, in the order of the table in docs/tensor-quantized.md. */
 function quantizedTensorTemplate(): TypeDef {
-  const fields: Array<[string, TruPrimitive | TruTensor]> = [
-    ["Axis", new TruPrimitive(TruIdentifier.UInt8, true)],
-    ["BlockSize", new TruPrimitive(TruIdentifier.UInt32)],
+  const fields: Array<[string, Tru]> = [
+    ["Blocks", new TruComposite(TruIdentifier.TypedList, true, [new TruPrimitive(TruIdentifier.UInt32)])],
     ["Packing", new TruPrimitive(TruIdentifier.UInt8)],
-    ["Scale", new TruTensor(TruIdentifier.Float32, false, null)],
+    ["Scale", new TruPrimitive(TruIdentifier.Dynamic)],
     ["Values", new TruPrimitive(TruIdentifier.Dynamic)],
     ["Width", new TruPrimitive(TruIdentifier.UInt32)],
     ["ZeroPoint", new TruPrimitive(TruIdentifier.Dynamic)],
@@ -201,4 +199,88 @@ export function wellKnownTru(id: bigint): TruTypeDef {
     truCache.set(id, tru);
   }
   return tru;
+}
+
+// Rule 0 of "Validation" (docs/tensor-quantized.md) goes by wire type: an integer field of a
+// well-known record passes only when it was sent as an integer type. A TypeScript number has no
+// type, so the record parser notes, per record, each such field that arrived as something else,
+// with the value it decoded to and the bytes it arrived as. The note holds while the field still
+// has that value: a field set in code afterwards is judged by value.
+
+/** What the record parser noted for a field that did not arrive as an integer. */
+export interface WireFieldNote {
+  /** The value the field decoded to. */
+  readonly value: unknown;
+  /** The field's TDU as it arrived, or `null` when it was written in a short form. */
+  readonly bytes: Uint8Array | null;
+}
+
+const wireNotes = new WeakMap<object, Map<string, WireFieldNote>>();
+
+const INTEGER_TDUS: ReadonlySet<number> = new Set([0x08, 0x09, 0x10, 0x11, 0x18, 0x19, 0x20, 0x21, 0x28, 0x29]);
+
+const isIntegerTru = (tru: Tru | null | undefined): boolean =>
+  tru instanceof TruPrimitive &&
+  [
+    TruIdentifier.UInt8,
+    TruIdentifier.Int8,
+    TruIdentifier.UInt16,
+    TruIdentifier.Int16,
+    TruIdentifier.UInt32,
+    TruIdentifier.Int32,
+    TruIdentifier.UInt64,
+    TruIdentifier.Int64,
+    TruIdentifier.UInt128,
+    TruIdentifier.Int128,
+  ].includes(tru.identifier);
+
+const isIntegerListTru = (tru: unknown): boolean =>
+  tru instanceof TruComposite && tru.identifier === TruIdentifier.TypedList && isIntegerTru(tru.subTypes[0]);
+
+/**
+ * Whether a field of a well-known record declared as `declared` arrived as something its
+ * declaration does not allow under rule 0: an integer field as anything but an integer TDU
+ * (`Int8` to `UInt64`, `Int128`, `UInt128`), a list of integers as anything but a typed list of
+ * an integer type. `Null` is not judged here: the value says it. A field declared as anything
+ * else is never noted.
+ *
+ * @param identifier the TDU identifier of the field after a short form took its type
+ * @param metadata the type of a `Typed` TDU
+ */
+export function arrivedOutsideIntegerDeclaration(
+  declared: Tru | null | undefined,
+  identifier: number,
+  metadata: unknown,
+): boolean {
+  if (identifier === 0x00) return false;
+  if (isIntegerTru(declared)) return !INTEGER_TDUS.has(identifier);
+  if (isIntegerListTru(declared)) return !(identifier === 0x80 && isIntegerListTru(metadata));
+  return false;
+}
+
+/** @internal Notes a field of a decoded well-known record that did not arrive as an integer. */
+export function noteWireField(record: object, name: string, note: WireFieldNote): void {
+  let notes = wireNotes.get(record);
+  if (!notes) wireNotes.set(record, (notes = new Map()));
+  notes.set(name, note);
+}
+
+/**
+ * @internal Gives `copy` the notes of `record`: for the copy the library makes of a record to
+ * write it with heads in place of its leased tensors. A note still holds only while the field
+ * of the copy holds the decoded value.
+ */
+export function copyWireNotes(record: object, copy: object): void {
+  const notes = wireNotes.get(record);
+  if (notes) wireNotes.set(copy, new Map(notes));
+}
+
+/**
+ * The note of a field of a decoded well-known record, while the field still holds the value it
+ * was decoded to; `undefined` for a field that arrived as an integer, that was set in code since,
+ * or of a record built in code.
+ */
+export function wireFieldNote(record: object, name: string): WireFieldNote | undefined {
+  const note = wireNotes.get(record)?.get(name);
+  return note && (record as { [name: string]: unknown })[name] === note.value ? note : undefined;
 }

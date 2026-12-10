@@ -61,7 +61,7 @@ const fp8Record = (element: TruIdentifier, values: number[]): QuantizedTensor =>
 function perChannel(rows: number, columns: number): QuantizedTensor {
   const values = Int8Array.from({ length: rows * columns }, (_, i) => (i % 251) - 125);
   return new QuantizedTensor({
-    Axis: 0,
+    Blocks: [1, 0],
     Scale: f32([rows], Array.from({ length: rows }, (_, row) => 1 / (row + 1))),
     Values: new Tensor(TruIdentifier.Int8, [rows, columns], values),
   });
@@ -101,8 +101,7 @@ class Quantizer extends Resource {
     const fp8 = values.element === TruIdentifier.Float8E4M3 || values.element === TruIdentifier.Float8E5M2;
     const scale = record.Scale as Tensor;
     return new QuantizedTensor({
-      Axis: record.Axis,
-      BlockSize: record.BlockSize,
+      Blocks: record.Blocks,
       Packing: record.Packing,
       Scale: new Tensor(TruIdentifier.Float32, scale.shape, (scale.data as Float32Array).map((v) => v * 2)),
       Values: fp8 ? new Tensor(values.element, values.shape, (values.data as Uint8Array).map((b) => b ^ 0x80)) : values,
@@ -279,7 +278,7 @@ describe("FP8 tensors and QuantizedTensor as properties", () => {
 
     const weights = node.remote.weights as QuantizedTensor;
     expect(weights).toBeInstanceOf(QuantizedTensor);
-    expect(weights.Axis).toBeNull();
+    expect(weights.Blocks).toBeNull();
     expect((weights.Values as Tensor).element).toBe(TruIdentifier.Float8E4M3);
     expect(bytesOf(weights.Values)).toEqual(E4M3_VALUES);
     expect(floatsOf(weights.Scale)).toEqual([0.5]);
@@ -323,7 +322,7 @@ describe("a function that takes and returns a QuantizedTensor", () => {
     expect((result.Values as Tensor).element).toBe(element);
     expect(bytesOf(result.Values)).toEqual(negated(values));
     expect(floatsOf(result.Scale)).toEqual([1]);
-    expect(result.Axis).toBeNull();
+    expect(result.Blocks).toBeNull();
     expect(result.ZeroPoint).toBeNull();
     // The node received the bits as they were sent.
     expect(bytesOf((node.quantizer.received[0] as QuantizedTensor).Values)).toEqual(values);
@@ -346,7 +345,7 @@ describe("a function that takes and returns a QuantizedTensor", () => {
     // Position 6, read by the node; position 8, read by the caller.
     expect(serverReads.reads).toBeGreaterThan(0);
     expect(clientReads.reads).toBeGreaterThan(0);
-    expect(result.Axis).toBe(0);
+    expect(result.Blocks).toEqual([1, 0]);
     expect((result.Values as Tensor).element).toBe(TruIdentifier.Int8);
     expect(Array.from((result.Values as Tensor).data as Int8Array)).toEqual(Array.from((record.Values as Tensor).data as Int8Array));
     expect(floatsOf(result.Scale)).toEqual(floatsOf(record.Scale).map((v) => Math.fround(v * 2)));
@@ -553,7 +552,7 @@ describe("validation on receipt", () => {
     expect(await failure(node.remote.negate(unchecked(broken())))).toMatchObject(refusal(BROKEN));
     expect(node.quantizer.received).toHaveLength(0);
     // The connection serves the next call.
-    expect((await node.remote.negate(perChannel(2, 3))).Axis).toBe(0);
+    expect((await node.remote.negate(perChannel(2, 3))).Blocks).toEqual([1, 0]);
   });
 
   it("refuses a leased argument from its heads, before any of it is loaded", async () => {
@@ -593,16 +592,19 @@ describe("validation on receipt", () => {
     expect(clientReads.reads).toBe(0);
   });
 
-  it("checks a reply's heads against the declaration first, then the record, then maximumResultLoad", async () => {
+  it("checks a reply's record from its heads before any read, then maximumResultLoad", async () => {
     const node = await startNode({ serverInline: 1024 });
     const big = new Tensor(TruIdentifier.Int8, [4096], new Int8Array(4096));
     const options = { returnType: t.quantizedTensor, functionName: "make" };
 
-    // A Scale head of another element than the declared Float32, in a record that also breaks a rule.
-    node.quantizer.result = unchecked(new QuantizedTensor({ Scale: big, Values: bits(TruIdentifier.Int8, [3], [1, 2, 3]), Width: 3 }));
+    // `Scale` is declared `Dynamic`, so no declaration refuses its head: the record's own rule 3
+    // does, from the head alone and before any read.
+    const reads = watchRequests(node.client);
+    node.quantizer.result = unchecked(new QuantizedTensor({ Scale: big, Values: bits(TruIdentifier.Int8, [3], [1, 2, 3]) }));
     expect(await failure(node.client.invokeWith(node.id, node.fn("make"), [], options))).toMatchObject(
-      refusal("Field `Scale` of return value of `make` is declared Tensor<Float32> and cannot hold Tensor<Int8>[4096]."),
+      refusal("QuantizedTensor `Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Tensor<Int8>[4096]."),
     );
+    expect(reads).not.toContain(EpPacketRequest.GetLeaseRegion);
     await waitFor(() => node.server.leases.ownedCount === 0, "the release");
 
     // A record that breaks a rule, with a head above maximumResultLoad.
@@ -648,7 +650,7 @@ describe("validation on receipt", () => {
     // The next record that passes is applied.
     node.quantizer.weights = perChannel(2, 3);
     await waitFor(() => changes.length === 1, "the next record");
-    expect((node.remote.weights as QuantizedTensor).Axis).toBe(0);
+    expect((node.remote.weights as QuantizedTensor).Blocks).toEqual([1, 0]);
   });
 
   it("drops an event that breaks the rules", async () => {
@@ -660,7 +662,7 @@ describe("validation on receipt", () => {
     await waitFor(() => occurrences.length === 1, "the event");
     await sleep(20);
     expect(occurrences).toHaveLength(1);
-    expect((occurrences[0] as QuantizedTensor).Axis).toBe(0);
+    expect((occurrences[0] as QuantizedTensor).Blocks).toEqual([1, 0]);
   });
 
   it("fails the reattach of a resource whose property breaks the rules, and restores the others", async () => {
@@ -696,7 +698,7 @@ describe("validation on receipt", () => {
 
     await waitFor(() => client.isConnected && client.lastReconnectMetrics !== undefined, "the reconnect");
     expect(client.lastReconnectMetrics).toMatchObject({ restoredResources: 1, failedResources: 1 });
-    expect((passingProxy.weights as QuantizedTensor).Axis).toBe(0);
+    expect((passingProxy.weights as QuantizedTensor).Blocks).toEqual([1, 0]);
     expect(failingProxy.weights).toBe(before);
     // Nothing of the refused delta is applied, and the proxy keeps the cursor it had, so the
     // node's revision does not hide the rest of the delta from a later reattach.

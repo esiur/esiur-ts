@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AsyncException } from "../../src/core/AsyncException.js";
 import type { AsyncReply } from "../../src/core/AsyncReply.js";
 import { ErrorType } from "../../src/core/ErrorType.js";
@@ -688,7 +688,7 @@ describe("idle deadlines", () => {
 
     // So does a call in progress that names it as a return to owner.
     const done = pair.server.leases.nameInCall([id]);
-    expect(pair.server.leases.resolveReturned(id)).toBe(tensor);
+    expect(pair.server.leases.resolveReturned(id)).toStrictEqual(tensor);
     await sleep(250);
     expect(pair.server.leases.ownsLease(id)).toBe(true);
     done();
@@ -728,19 +728,46 @@ describe("owner bounds", () => {
     expect(() => leases.registerOwnedLease(counting([4]), { idle: true })).toThrow(/process past maximumLeasedBytes \(80\)/);
   });
 
-  it("copy a tensor when it is leased with leaseCopies", async () => {
-    const pair = await startPair({ options: { leaseCopies: true } });
-    pair.server.leaseCopies = true;
+  it("copy a result lease when it is registered, unless leaseCopies is none", async () => {
+    const pair = await startPair();
+    expect(pair.server.leaseCopies).toBe("results");
     const tensor = counting([2, 3]);
     const id = pair.server.leases.registerOwnedLease(tensor, { idle: true });
     (tensor.data as Float32Array).fill(-1);
     const read = (await readRaw(pair, id, [0, 0], [2, 3])) as unknown[];
     expect(floats(read[1] as Tensor)).toEqual([0, 1, 2, 3, 4, 5]);
+
+    pair.server.leaseCopies = "none";
+    const kept = counting([2, 3]);
+    const byReference = pair.server.leases.registerOwnedLease(kept, { idle: true });
+    (kept.data as Float32Array).fill(-1);
+    const second = (await readRaw(pair, byReference, [0, 0], [2, 3])) as unknown[];
+    expect(floats(second[1] as Tensor)).toEqual([-1, -1, -1, -1, -1, -1]);
+  });
+
+  it("copy an argument lease only when leaseCopies is all, and never a tensor already converted", async () => {
+    const pair = await startPair();
+    const copies = (tensor: Tensor, ownership: { call: object } | { idle: true }, converted = false): number => {
+      const copyRegion = vi.spyOn(tensor, "copyRegion");
+      const id = pair.server.leases.registerOwnedLease(tensor, ownership, converted ? { converted: new Set([tensor]) } : {});
+      pair.server.leases.endOwnedLeases([id]);
+      return copyRegion.mock.calls.length;
+    };
+    const call = {};
+    expect(copies(counting([2, 3]), { call })).toBe(0);
+    expect(copies(counting([2, 3]), { idle: true })).toBe(1);
+    expect(copies(counting([2, 3]), { idle: true }, true)).toBe(0);
+    pair.server.leaseCopies = "all";
+    expect(copies(counting([2, 3]), { call })).toBe(1);
+    expect(copies(counting([2, 3]), { call }, true)).toBe(0);
+    pair.server.leaseCopies = "none";
+    expect(copies(counting([2, 3]), { call })).toBe(0);
+    expect(copies(counting([2, 3]), { idle: true })).toBe(0);
   });
 
   it("register all of a message's leases or none, when a copy or an id fails", async () => {
     const pair = await startPair();
-    pair.server.leaseCopies = true;
+    pair.server.leaseCopies = "all";
     const leases = pair.server.leases;
     const a = counting([4, 4]);
     const b = counting([8, 8]);
@@ -752,7 +779,7 @@ describe("owner bounds", () => {
     expect(leases.ownedResultBytes).toBe(0);
 
     // An id that cannot be given after the first was: the first is taken back.
-    pair.server.leaseCopies = false;
+    pair.server.leaseCopies = "none";
     pair.warehouse.configuration.maximumLeasedBytes = 1024;
     const internals = leases as unknown as { allocateId(): number };
     const allocateId = internals.allocateId.bind(leases);
@@ -951,7 +978,7 @@ describe("settings", () => {
     expect(connection.maximumLeases).toBe(1024);
     expect(connection.leaseIdleTimeout).toBe(60_000);
     expect(connection.maximumPendingLeaseReads).toBe(64);
-    expect(connection.leaseCopies).toBe(false);
+    expect(connection.leaseCopies).toBe("results");
     expect(connection.leaseReadWindow).toBe(4);
     expect(connection.leaseStallTimeout).toBe(30_000);
     expect(connection.inlineTensorLimit).toBe(0);

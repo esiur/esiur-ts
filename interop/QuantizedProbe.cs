@@ -21,7 +21,7 @@ public partial class QuantizedProbe
     [Export]
     QuantizedTensor weights = new()
     {
-        Axis = 0,
+        Blocks = QuantizedTensor.PerAxis(2, 0),
         Scale = new Tensor<float>(new[] { 0.5f, 0.25f }, 2),
         Values = new Tensor<sbyte>(new sbyte[] { 1, -2, 3, -4, 5, -6 }, 2, 3),
     };
@@ -55,10 +55,9 @@ public static class QuantizedLive
 
         return new QuantizedTensor
         {
-            Axis = value.Axis,
-            BlockSize = value.BlockSize,
+            Blocks = value.Blocks,
             Packing = value.Packing,
-            Scale = new Tensor<float>(value.Scale!.ToArray().Select(x => x * 2).ToArray(), value.Scale.Shape.ToArray()),
+            Scale = new Tensor<float>(((Tensor<float>)value.Scale!).ToArray().Select(x => x * 2).ToArray(), value.Scale.Shape.ToArray()),
             Values = values,
             Width = value.Width,
             ZeroPoint = value.ZeroPoint,

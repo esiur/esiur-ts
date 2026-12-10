@@ -37,7 +37,7 @@ class Quantizer extends Resource {
 
 const perChannel = (): QuantizedTensor =>
   new QuantizedTensor({
-    Axis: 0,
+    Blocks: [1, 0],
     Scale: new Tensor(TruIdentifier.Float32, [2], new Float32Array([0.5, 0.25])),
     Values: new Tensor(TruIdentifier.Int8, [2, 3], new Int8Array([1, -2, 3, -4, 5, -6])),
   });
@@ -117,7 +117,7 @@ describe("well-known TypeDefs on a connection", () => {
       expect(client.warehouse).toBeFalsy();
       const echoed = (await client.invoke(id, 0, perChannel())) as QuantizedTensor;
       expect(echoed).toBeInstanceOf(QuantizedTensor);
-      expect(echoed.Axis).toBe(0);
+      expect(echoed.Blocks).toEqual([1, 0]);
       expect(Array.from((echoed.Values as Tensor).data as Int8Array)).toEqual([1, -2, 3, -4, 5, -6]);
       expect(Array.from(echoed.dequantize().data as Float32Array)).toEqual([0.5, -1, 1.5, -1, 1.25, -1.5]);
       expect(requests).not.toContain(EpPacketRequest.TypeDefById);

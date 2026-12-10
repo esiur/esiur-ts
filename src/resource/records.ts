@@ -2,6 +2,7 @@ import { Tdu } from "../data/Tdu.js";
 import { TduClass } from "../data/TduClass.js";
 import { TduIdentifier } from "../data/TduIdentifier.js";
 import {
+  TruComposite,
   TruTypeDef,
   canUseTypeOfTarget,
   type Tru,
@@ -12,7 +13,8 @@ import { castContained, isCastDeclaration } from "../data/TensorCast.js";
 import { merge } from "../data/DC.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
 import { Int64, UInt8, UInt32, UInt64 } from "../data/widths.js";
-import { wellKnownTypeDefByType } from "../data/wellKnown.js";
+import { wellKnownTypeDefByType, wireFieldNote } from "../data/wellKnown.js";
+import { TypedList } from "../data/descriptors.js";
 import type { ITypeDef } from "../data/types/ITypeDef.js";
 import type { LocalTypeDef } from "./typedef.js";
 import type { Warehouse } from "./Warehouse.js";
@@ -30,18 +32,31 @@ export function isRecord(value: unknown): value is Record {
 }
 
 /**
- * A field of a well-known record declared as an unsigned integer, written as that type: a number
- * carries no width and would compose as a signed `Int8` (docs/tensor-quantized.md, "QuantizedTensor").
+ * A field of a well-known record declared as an unsigned integer, or as a list of them, written
+ * as that type: a number carries no width and would compose as a signed `Int8`, and a plain array
+ * as a `List` (docs/tensor-quantized.md, "QuantizedTensor").
  *
  * Only an integer the declared type holds is written as it. A decoded record keeps its fields as
  * the wire gave them, and a relay forwards it unchecked, so any other value is written as it was
  * received, never narrowed: an integer out of range as the narrowest integer type that holds it
- * (`Packing` 300 as `UInt16`, `BlockSize` -1 as `Int8`), anything else (`Null`, a fraction, a
- * `Bool`, a string) by the general composer. The node that binds the record then refuses it by
- * rule 0 of "Validation" with the value that was sent.
+ * (`Packing` 300 as `UInt16`, `Width` -1 as `Int8`), anything else (`Null`, a fraction, a
+ * `Bool`, a string, a list that holds one of them) by the general composer. The node that binds
+ * the record then refuses it by rule 0 of "Validation".
  */
 function wellKnownField(declared: Tru | undefined, value: unknown): unknown {
   if (!declared) return value;
+  if (declared instanceof TruComposite && declared.identifier === TruIdentifier.TypedList) {
+    const element = declared.subTypes[0];
+    if (element.identifier !== TruIdentifier.UInt32 || !isIntegerList(value)) return value;
+    const items: number[] = [];
+    for (const item of Array.from(value as ArrayLike<unknown>)) {
+      const integer =
+        typeof item === "number" && Number.isSafeInteger(item) ? item : typeof item === "bigint" ? Number(item) : -1;
+      if (!(integer >= 0 && integer <= 0xffff_ffff)) return value;
+      items.push(integer);
+    }
+    return new TypedList(element, items);
+  }
   const maximum =
     declared.identifier === TruIdentifier.UInt8 ? 0xff : declared.identifier === TruIdentifier.UInt32 ? 0xffff_ffff : null;
   if (maximum === null) return value;
@@ -53,6 +68,17 @@ function wellKnownField(declared: Tru | undefined, value: unknown): unknown {
     return maximum === 0xff ? new UInt8(Number(integer)) : new UInt32(Number(integer));
   if (integer < 0n) return integer >= -(1n << 63n) ? new Int64(integer) : value;
   return integer < 1n << 64n ? new UInt64(integer) : value;
+}
+
+/** A plain array, or a typed array of an integer type: what a list of integers is held in. */
+function isIntegerList(value: unknown): boolean {
+  return (
+    Array.isArray(value) ||
+    (ArrayBuffer.isView(value) &&
+      !(value instanceof DataView) &&
+      !(value instanceof Float32Array) &&
+      !(value instanceof Float64Array))
+  );
 }
 
 /**
@@ -71,14 +97,22 @@ export function recordCompose(value: object, warehouse: Warehouse, connection: u
   for (const pt of typeDef.template.properties) {
     // A field declared as a tensor or as a list follows the tensor casting
     // rules (docs/tensor-type.md, "Casting").
-    const field = isCastDeclaration(pt.valueType)
-      ? castContained(
-          pt.valueType,
-          bag[pt.name],
-          () => `Property \`${pt.name}\` of record \`${typeDef.name}\``,
-        )
-      : builtIn
-        ? wellKnownField(pt.valueType, bag[pt.name])
+    // A field of a well-known record that did not arrive as its declared integer type is written
+    // as it arrived, so a relay passes on what the node that binds the record has to judge
+    // (docs/tensor-quantized.md, rule 0 of "Validation").
+    const arrived = builtIn ? wireFieldNote(value, pt.name)?.bytes : null;
+    if (arrived) {
+      parts.push(arrived);
+      continue;
+    }
+    const field = builtIn
+      ? wellKnownField(pt.valueType, bag[pt.name])
+      : isCastDeclaration(pt.valueType)
+        ? castContained(
+            pt.valueType,
+            bag[pt.name],
+            () => `Property \`${pt.name}\` of record \`${typeDef.name}\``,
+          )
         : bag[pt.name];
     const tdu = composeInternal(field, warehouse, connection);
     // A head is written in full, even where the declared field fixes every size
