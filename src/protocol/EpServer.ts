@@ -9,6 +9,7 @@ import {
   DEFAULT_MAXIMUM_HEADER_COUNT,
   DEFAULT_MAXIMUM_HEADER_LENGTH,
   EP_WEBSOCKET_SUBPROTOCOL,
+  getWebSocketServer,
   normalizeAddress,
   requestedProtocols,
   selectEpSubprotocol,
@@ -84,7 +85,7 @@ export class EpServer {
     });
     const server = new EpServer(options.warehouse, host);
 
-    const { WebSocketServer } = await import("ws");
+    const WebSocketServer = await getWebSocketServer("EpServer");
     const verifyClient: VerifyClientCallbackAsync = (info, callback) => {
       const headerCount = Math.floor(info.req.rawHeaders.length / 2);
       const headerLength = upgradeHeaderLength(info.req.rawHeaders);

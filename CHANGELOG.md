@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **React Native and Expo apps bundle again.** Metro resolves every `import()` at build time and
+  allows a missing module only inside a `try`, so 4.0.0-preview.1 failed with "Unable to resolve
+  module http" even in an app that only uses the client. The server-side imports of `ws`,
+  `node:http` and `node:crypto` are now guarded, and the package's `react-native` field leaves `ws`
+  out of the bundle, so apps no longer need to alias it. A server class used where its module is
+  missing now says which one it needs. Metro must allow optional dependencies, as Expo's and React
+  Native's own configurations do.
 - **`BFloat16` tensor elements** (`docs/tensor-bfloat16.md`). A new element type, TRU `0x19`, two
   bytes: the upper half of a `Float32` bit pattern. The data of such a tensor is a `Uint16Array`
   of bit patterns; `t.bf16` is the descriptor, and `toBFloat16Bits`, `fromBFloat16Bits`,

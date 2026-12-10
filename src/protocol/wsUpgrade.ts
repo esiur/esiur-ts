@@ -39,6 +39,29 @@ export function upgradeHeaderLength(rawHeaders: string[]): number {
   return length;
 }
 
+/**
+ * Load `WebSocketServer` from the optional `ws` package for a server class,
+ * named in the error when it is missing. The `import()` must stay directly
+ * inside the `try`: React Native's bundler resolves every import at build time
+ * and tolerates a missing module only there. Where that bundler does find `ws`,
+ * package.json's `react-native` field replaces it with an empty module.
+ */
+export async function getWebSocketServer(
+  owner: string,
+): Promise<typeof import("ws").WebSocketServer> {
+  let cause: unknown;
+  try {
+    const ws = await import("ws");
+    if (typeof ws.WebSocketServer === "function") return ws.WebSocketServer;
+  } catch (error) {
+    cause = error;
+  }
+  throw new Error(
+    `${owner} requires Node.js and the optional peer dependency 'ws', which is unavailable in this environment.`,
+    { cause },
+  );
+}
+
 export function normalizeAddress(address: string | undefined | null): string | null {
   if (!address) return null;
   return address.startsWith("::ffff:") ? address.slice(7) : address;
