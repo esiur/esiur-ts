@@ -5,6 +5,7 @@ import {
   DEFAULT_MAXIMUM_HEADER_COUNT,
   DEFAULT_MAXIMUM_HEADER_LENGTH,
   EP_WEBSOCKET_SUBPROTOCOL,
+  getWebSocketServer,
   normalizeAddress,
   requestedProtocols,
   selectEpSubprotocol,
@@ -454,7 +455,7 @@ export class EpHttpHandler {
    * listeners, or refused when there are none.
    */
   async attachWebSocket(server: NodeUpgradeServer): Promise<void> {
-    const { WebSocketServer } = await import("ws");
+    const WebSocketServer = await getWebSocketServer("EpHttpHandler.attachWebSocket");
     const { warehouse } = this.host;
     const wss = new WebSocketServer({
       noServer: true,
@@ -524,7 +525,7 @@ export class EpHttpServer {
   ) {}
 
   static async listen(options: EpHttpServerOptions): Promise<EpHttpServer> {
-    const { createServer } = await import("node:http");
+    const { createServer } = await getHttpModule();
     const handler = new EpHttpHandler(options);
     const server = createServer(handler.nodeListener() as never) as unknown as NodeHttpServer;
     if (options.websocket ?? true) await handler.attachWebSocket(server);
@@ -625,11 +626,37 @@ function json(status: number, value: unknown): EpHttpResponse {
   return { status, headers: { "content-type": "application/json" }, body: JSON.stringify(value) };
 }
 
+// In the loaders below the `import()` must stay directly inside the `try`: React
+// Native's bundler resolves every import at build time and tolerates a missing
+// module only there.
+
+async function getHttpModule(): Promise<typeof import("node:http")> {
+  try {
+    return await import("node:http");
+  } catch (error) {
+    throw new Error(
+      "EpHttpServer requires Node.js — the 'node:http' module is unavailable in this environment.",
+      { cause: error },
+    );
+  }
+}
+
+async function getNodeCrypto(): Promise<typeof import("node:crypto")> {
+  try {
+    return await import("node:crypto");
+  } catch (error) {
+    throw new Error(
+      "EpHttpHandler requires the Web Crypto API or Node.js — the 'node:crypto' module is unavailable in this environment.",
+      { cause: error },
+    );
+  }
+}
+
 async function randomSessionId(): Promise<string> {
   const bytes = new Uint8Array(16);
   const webCrypto = (globalThis as { crypto?: Crypto }).crypto;
   if (webCrypto?.getRandomValues) webCrypto.getRandomValues(bytes);
-  else (await import("node:crypto")).randomFillSync(bytes); // Node 18 without global crypto
+  else (await getNodeCrypto()).randomFillSync(bytes); // Node 18 without global crypto
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
