@@ -191,6 +191,9 @@ var ragged = await wh.Put("sys/ragged", new RaggedProbe());
 ragged.Instance.Managers.Add(allowPropertySet);
 // Call deadlines: interop/deadline.test.ts.
 await wh.Put("sys/deadline", new DeadlineProbe());
+// A model served behind a batcher, and its status: docs/serving.md, ServingProbe.cs.
+var serving = await wh.Put("sys/serving", new ServingProbe());
+await wh.Put("sys/serving/status", serving.Batcher.Status);
 // A second store, which keeps four journal entries of a resource: interop/tensor-journal.test.ts
 // reads the state of a tensor before and after the oldest of them.
 await wh.Put("hist", new MemoryStore(new ResourceJournalBuffer(4)));

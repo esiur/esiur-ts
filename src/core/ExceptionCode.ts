@@ -59,4 +59,6 @@ export enum ExceptionCode {
   DeadlineExceeded,
   /** The caller cancelled the call with `TerminateExecution` (docs/call-deadline.md, "Cancel"). */
   Cancelled,
+  /** The node is too busy to take the call: try again, or elsewhere (docs/serving.md). */
+  Busy,
 }
