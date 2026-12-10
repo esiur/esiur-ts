@@ -85,6 +85,8 @@ import { castArguments, castPropertyValue, castReturnValue } from "../resource/d
 import {
   QuantizedTensorError,
   validateQuantizedArguments,
+  validateQuantizedDeep,
+  validateQuantizedReceived,
   validateQuantizedValue,
 } from "../resource/QuantizedTensor.js";
 import { TensorDeclarationError, castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
@@ -147,7 +149,12 @@ import { toIndexedMap } from "../data/IndexedStructureCodec.js";
 import { IndexedStructure } from "../data/IndexedStructure.js";
 import type { TypeDefInfo } from "../data/types/TypeDefInfo.js";
 import { computeTypeDefSignature, localTypeDefSignature } from "./typeDefSigning.js";
-import { isWellKnownTypeDefId, wellKnownTypeDefById, wellKnownTypeDefByType } from "../data/wellKnown.js";
+import {
+  isWellKnownTypeDefId,
+  wellKnownRecordsDecoded,
+  wellKnownTypeDefById,
+  wellKnownTypeDefByType,
+} from "../data/wellKnown.js";
 import { adaptContract } from "./contractBinding.js";
 import { TypedMap } from "../data/descriptors.js";
 import { ServedDeadline, deadlineExceeded, monotonicNow, startDeadlineTimer } from "./CallDeadline.js";
@@ -3541,6 +3548,7 @@ export class EpConnection extends NetworkConnection {
         requestSequence,
       );
       offset += date.length;
+      const decodedBefore = wellKnownRecordsDecoded();
       const value = await parseStateAsync(
         raw,
         offset,
@@ -3549,7 +3557,7 @@ export class EpConnection extends NetworkConnection {
         requestSequence,
       );
       offset += value.length;
-      refuseQuantizedState(value.value);
+      refuseQuantizedState(value.value, wellKnownRecordsDecoded() !== decodedBefore);
       values.push({
         index: p.index,
         age: asNumber(age.value),
@@ -3591,6 +3599,7 @@ export class EpConnection extends NetworkConnection {
         requestSequence,
       );
       offset += date.length;
+      const decodedBefore = wellKnownRecordsDecoded();
       const value = await parseStateAsync(
         raw,
         offset,
@@ -3599,7 +3608,7 @@ export class EpConnection extends NetworkConnection {
         requestSequence,
       );
       offset += value.length;
-      refuseQuantizedState(value.value);
+      refuseQuantizedState(value.value, wellKnownRecordsDecoded() !== decodedBefore);
       values.push({
         index: memberIndexFromWire(index.value),
         age: asNumber(age.value),
@@ -5669,10 +5678,12 @@ export class EpConnection extends NetworkConnection {
     }
     // A QuantizedTensor argument is checked by its own rules, a field that is a head by its
     // descriptor, so a record that fails loads nothing (docs/tensor-quantized.md, "Heads and
-    // leases"). A relay forwards it unchecked; the node that binds it checks it.
+    // leases"), and so is one anywhere inside an argument, when the parser decoded one. A relay
+    // forwards it unchecked; the node that binds it checks it.
     if (!relay) {
       try {
-        validateQuantizedArguments(read.arguments);
+        if (read.wellKnown) validateQuantizedDeep(read.arguments);
+        else validateQuantizedArguments(read.arguments);
       } catch (error) {
         releaseNamed();
         return answer(ErrorType.Exception, ExceptionCode.RuntimeException, executionErrorMessage(error));
@@ -6355,9 +6366,9 @@ export class EpConnection extends NetworkConnection {
     let cast: unknown;
     try {
       cast = castPropertyValue(pt, value, true);
-      // A QuantizedTensor written to the property is checked by its own rules
-      // (docs/tensor-quantized.md, "Validation").
-      validateQuantizedValue(value);
+      // A QuantizedTensor written to the property, or anywhere inside the written value, is
+      // checked by its own rules (docs/tensor-quantized.md, "Validation").
+      validateQuantizedReceived(value, holdsWellKnownRecord(parsed));
     } catch (e) {
       this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(e));
       return;
@@ -6963,7 +6974,11 @@ export class EpConnection extends NetworkConnection {
         // A QuantizedTensor that breaks its own rules is dropped, and the property keeps its
         // value; nothing reattaches, since the node would send the same record again
         // (docs/tensor-quantized.md, "Validation").
-        if (action === EpPacketNotification.PropertyModified && !passesQuantizedRules(a[5])) return;
+        if (
+          action === EpPacketNotification.PropertyModified &&
+          !passesQuantizedRules(a[5], holdsWellKnownRecord(a))
+        )
+          return;
         const index = memberIndexFromWire(a[4]);
         const cursor = cursorFromWire(a[1], a[2]);
         const recordedAt = asDate(a[3]);
@@ -6986,8 +7001,8 @@ export class EpConnection extends NetworkConnection {
           return;
         }
         if (generation !== this.notificationGeneration) return;
-        // An occurrence whose QuantizedTensor breaks its own rules is dropped.
-        if (!passesQuantizedRules(a[5])) return;
+        // An occurrence with a QuantizedTensor that breaks its own rules is dropped.
+        if (!passesQuantizedRules(a[5], holdsWellKnownRecord(a))) return;
         this.attachedResources.get(Number(a[0]))?.applyEvent(
           memberIndexFromWire(a[4]),
           a[5],
@@ -7241,7 +7256,8 @@ export class EpConnection extends NetworkConnection {
   /** Decodes the arguments of a property notification, whose item `stateIndex` may be a head. */
   private async decodeNotificationAsync(tdu: PlainTdu | null, stateIndex: number, allowRagged: boolean): Promise<unknown> {
     if (!tdu) return undefined;
-    return await parseNotificationAsync(
+    const decodedBefore = wellKnownRecordsDecoded();
+    const value = await parseNotificationAsync(
       tdu.data,
       tdu.tduOffset,
       stateIndex,
@@ -7250,6 +7266,7 @@ export class EpConnection extends NetworkConnection {
       null,
       allowRagged,
     );
+    return noteWellKnownMessage(value, decodedBefore);
   }
 
   /** Resolver-aware reply decoder used whenever decoding may attach resources. */
@@ -7259,7 +7276,8 @@ export class EpConnection extends NetworkConnection {
     // dedicated dependency-aware TypeDef pipeline (see decode()).
     if (tdu.identifier === TduIdentifier.TypeDef)
       return tdu.data.subarray(tdu.tduOffset, tdu.tduOffset + tdu.totalLength);
-    return (
+    const decodedBefore = wellKnownRecordsDecoded();
+    const value = (
       await parseAsync(
         tdu.data,
         tdu.tduOffset,
@@ -7268,6 +7286,7 @@ export class EpConnection extends NetworkConnection {
         null,
       )
     ).value;
+    return noteWellKnownMessage(value, decodedBefore);
   }
 
   private replyCompleted(callbackId: number, tdu: PlainTdu | null): void {
@@ -7283,9 +7302,9 @@ export class EpConnection extends NetworkConnection {
     void pendingChunks.then(async () => {
       try {
         const value = await this.decodeAsync(tdu);
-        // A QuantizedTensor result that breaks a rule of its own fails the call here, with
-        // Execution RuntimeException (docs/tensor-quantized.md, "Validation").
-        if (checked) validateQuantizedValue(value);
+        // A QuantizedTensor in the result that breaks a rule of its own fails the call here,
+        // with Execution RuntimeException (docs/tensor-quantized.md, "Validation").
+        if (checked) validateQuantizedReceived(value, holdsWellKnownRecord(value));
         // A `Completed` reply for a streamed invocation signals both "the call
         // is done" and "no more chunks are coming". Do this after queued chunk
         // decodes so resource-valued final chunks are not discarded.
@@ -7411,7 +7430,7 @@ export class EpConnection extends NetworkConnection {
     const checkRecord = (): boolean => {
       if (state.options.forward === true) return true;
       try {
-        validateQuantizedValue(read.value);
+        validateQuantizedReceived(read.value, read.wellKnown);
         return true;
       } catch (error) {
         this.leases.releaseHandles(handles);
@@ -7498,10 +7517,16 @@ export class EpConnection extends NetworkConnection {
   private replyChunk(callbackId: number, tdu: PlainTdu | null): void {
     const req = this.requests.get(callbackId);
     if (!req) return;
+    // A stream item is checked as it meets the caller; a relay passes it on unchecked.
+    const checked = this.calls.get(callbackId)?.options.forward !== true;
     const previous = this.chunkDecodeQueues.get(callbackId) ?? Promise.resolve();
     const next = previous
       .then(async () => {
-        req.triggerChunk(await this.decodeAsync(tdu));
+        const value = await this.decodeAsync(tdu);
+        // An item with a QuantizedTensor that breaks a rule of its own ends the stream with
+        // Execution RuntimeException (docs/tensor-quantized.md, "Validation").
+        if (checked && holdsWellKnownRecord(value)) validateQuantizedDeep(value);
+        req.triggerChunk(value);
       })
       .catch((error) => {
         req.triggerError(decodeFailure(error));
@@ -8062,6 +8087,24 @@ function failedReply<T>(error: AsyncException): AsyncReply<T> {
 }
 
 /**
+ * The decoded values of the messages in which the parser decoded a well-known record
+ * (docs/tensor-quantized.md, "Validation"): the boundary walks only those.
+ */
+const wellKnownMessages = new WeakSet<object>();
+
+/** Notes `value`, a decoded message, when the parser decoded a well-known record since `decodedBefore`. */
+function noteWellKnownMessage<T>(value: T, decodedBefore: number): T {
+  if (value !== null && typeof value === "object" && wellKnownRecordsDecoded() !== decodedBefore)
+    wellKnownMessages.add(value);
+  return value;
+}
+
+/** Whether the parser decoded a well-known record in the message `value` was decoded from. */
+function holdsWellKnownRecord(value: unknown): boolean {
+  return value !== null && typeof value === "object" && wellKnownMessages.has(value);
+}
+
+/**
  * A `QuantizedTensor` that broke its own rules where it met this side (docs/tensor-quantized.md,
  * "Validation"), as the request fails: Execution `RuntimeException` with the rule's message. The
  * error is kept as `inner`, which tells this refusal from the others.
@@ -8076,18 +8119,21 @@ function quantizedRefusal(error: unknown): AsyncException {
  *
  * @throws AsyncException Execution `RuntimeException`, whose `inner` is the `QuantizedTensorError`
  */
-function refuseQuantizedState(value: unknown): void {
+function refuseQuantizedState(value: unknown, nested: boolean): void {
   try {
-    validateQuantizedValue(value);
+    validateQuantizedReceived(value, nested);
   } catch (error) {
     throw quantizedRefusal(error);
   }
 }
 
-/** Whether the value of a notification passes the rules of a `QuantizedTensor`, if it is one. */
-function passesQuantizedRules(value: unknown): boolean {
+/**
+ * Whether the value of a notification passes the rules of a `QuantizedTensor`: the value when
+ * it is one, and with `nested` every one inside it.
+ */
+function passesQuantizedRules(value: unknown, nested: boolean): boolean {
   try {
-    validateQuantizedValue(value);
+    validateQuantizedReceived(value, nested);
     return true;
   } catch {
     return false;

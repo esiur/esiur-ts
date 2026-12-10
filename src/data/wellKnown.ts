@@ -207,6 +207,29 @@ export function wellKnownTru(id: bigint): TruTypeDef {
 // with the value it decoded to and the bytes it arrived as. The note holds while the field still
 // has that value: a field set in code afterwards is judged by value.
 
+// ---- the note of a decoded well-known record ------------------------------------------
+//
+// A well-known record is validated wherever it is decoded, at any depth of a received value
+// (docs/tensor-quantized.md, "Validation"). The record parser counts each one it decodes, and a
+// receiver that reads the count before and after it decodes a message knows whether the message
+// held one: only then does it walk the value. Two messages decoded at the same time can each see
+// the other's record, which costs a walk and never misses a record.
+
+let decodedRecords = 0;
+
+/** @internal Notes that the parser decoded a well-known record. */
+export function noteWellKnownRecord(): void {
+  decodedRecords++;
+}
+
+/**
+ * The number of well-known records the parser has decoded so far. A message whose decoding left
+ * it unchanged holds none.
+ */
+export function wellKnownRecordsDecoded(): number {
+  return decodedRecords;
+}
+
 /** What the record parser noted for a field that did not arrive as an integer. */
 export interface WireFieldNote {
   /** The value the field decoded to. */

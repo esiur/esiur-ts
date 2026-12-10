@@ -118,6 +118,22 @@ class Model extends Resource {
     return floats(region)[0] + floats(region)[1];
   }
 
+  /** What `letGo` does with its handle between its two reads. */
+  between: ((x: TensorLease) => Promise<void>) | null = null;
+
+  @Export(t.f64, [t.tensor(t.f32)], { arguments: [{ lease: true }] })
+  async letGo(x: TensorLease): Promise<number> {
+    this.calls++;
+    const first = floats(await x.getRegion([1, 1], [1, 1]))[0];
+    await this.between?.(x);
+    try {
+      await x.getRegion([1, 1], [1, 2]);
+    } catch (error) {
+      this.received.push(error);
+    }
+    return first;
+  }
+
   @Export(t.tensor(t.f32), [t.tensor(t.f32)], { arguments: [{ lease: true }] })
   passBack(x: TensorLease): TensorLease {
     this.calls++;
@@ -205,6 +221,7 @@ type ModelProxy = EpResource & {
   echo(x: unknown): AsyncReply<Tensor>;
   three(a: unknown, b: unknown, c: unknown): AsyncReply<number>;
   corner(x: unknown): AsyncReply<number>;
+  letGo(x: unknown): AsyncReply<number>;
   passBack(x: unknown): AsyncReply<Tensor>;
   shaped(x: unknown): AsyncReply<number>;
   bounded(x: unknown): AsyncReply<number>;
@@ -595,6 +612,29 @@ describe("handles", () => {
     await waitFor(() => node.server.leases.ownedCount === 0, "the release");
   });
 
+  it("of an argument lease the node ends with LeaseEnded read nothing more, and the call goes on", async () => {
+    const node = await startNode({ clientInline: 1024 });
+    const argument = counting([64, 64]);
+    // The node, the holder, ends the caller's argument lease while its function runs.
+    node.model.between = async (x) => {
+      expect(node.client.leases.ownsLease(x.leaseId)).toBe(true);
+      node.server.leases.sendLeaseEnded([x.leaseId], null);
+      await waitFor(() => !node.client.leases.ownsLease(x.leaseId), "the caller to end the lease");
+    };
+
+    // The call is not failed by it: it ends at its reply, with what the function returned.
+    expect(await node.remote.letGo(argument)).toBe(65);
+    expect(node.model.calls).toBe(1);
+    // The read after it was answered LeaseNotFound, which fails a holder's read with TransferFailed.
+    expect(node.model.received).toHaveLength(1);
+    expect(node.model.received[0]).toMatchObject({
+      code: ExceptionCode.TransferFailed,
+      message: expect.stringContaining("Lease 2 is not held on this connection."),
+    });
+    expect(node.client.leases.ownedCount).toBe(0);
+    expect(node.client.isConnected).toBe(true);
+  });
+
   it("resolve a returned argument lease to the caller's own tensor", async () => {
     const node = await startNode({ clientInline: 1024 });
     const reads = countReads(node.server);
@@ -811,6 +851,102 @@ describe("argument admission", () => {
     release();
     expect(await first).toBe(triangle(64 * 64));
     expect(node.client.leases.ownedCount).toBe(0);
+  });
+
+  it("bounds the loads of every connection of the process together, first come first served", async () => {
+    const node = await startNode({ clientInline: 1024 });
+    const other = await startNodeClient(node);
+    other.inlineTensorLimit = 1024;
+    const remote = (await other.attach(node.id, node.warehouse.getTypeDef(Model))) as ModelProxy;
+    const ends = [...node.listener.connections];
+    expect(ends).toHaveLength(2);
+    // Each connection would take 64 KiB; the process takes 24 KiB in all.
+    for (const end of ends) end.maximumArgumentLoad = 64 * 1024;
+    node.warehouse.configuration.maximumArgumentLoad = 24 * 1024;
+    const release = gate(node.model);
+
+    const first = node.remote.sum(counting([64, 64])); // 16 KiB, admitted, held by the gate
+    await waitFor(() => node.model.calls === 1, "the first call to run");
+    const second = remote.sum(counting([48, 64])); // 12 KiB on the other connection: waits for the process
+    const third = node.remote.sum(counting([16, 64])); // 4 KiB would fit, and waits behind the second
+    await sleep(100);
+    expect(node.model.calls).toBe(1);
+    expect(node.server.leases.processArgumentLoad).toBe(16 * 1024);
+
+    release();
+    expect(await first).toBe(triangle(64 * 64));
+    expect(await second).toBe(triangle(48 * 64));
+    expect(await third).toBe(triangle(16 * 64));
+    expect(node.server.leases.processArgumentLoad).toBe(0);
+    for (const end of ends) expect(end.leases.admittedArgumentLoad).toBe(0);
+  });
+
+  it("answers a call above the process bound alone with ParserLimitExceeded before any read", async () => {
+    const node = await startNode({ clientInline: 1024 });
+    node.warehouse.configuration.maximumArgumentLoad = 8 * 1024;
+    const reads = countReads(node.server);
+
+    const error = await failure(node.remote.sum(counting([64, 64])));
+    expect(error).toMatchObject({
+      type: ErrorType.Management,
+      code: ExceptionCode.ParserLimitExceeded,
+      message: "The leased arguments of the call are 16384 bytes, above maximumArgumentLoad of this process (8192).",
+    });
+    expect(reads.reads).toBe(0);
+    expect(node.model.calls).toBe(0);
+
+    // 0 is no bound.
+    node.warehouse.configuration.maximumArgumentLoad = 0;
+    expect(await node.remote.sum(counting([64, 64]))).toBe(triangle(64 * 64));
+  });
+
+  it("answers a call that waits for the process longer than leaseStallTimeout with Timeout", async () => {
+    const node = await startNode({ clientInline: 1024 });
+    const other = await startNodeClient(node);
+    other.inlineTensorLimit = 1024;
+    const remote = (await other.attach(node.id, node.warehouse.getTypeDef(Model))) as ModelProxy;
+    node.warehouse.configuration.maximumArgumentLoad = 24 * 1024;
+    for (const end of node.listener.connections) end.leaseStallTimeout = 100;
+    const release = gate(node.model);
+
+    const first = node.remote.sum(counting([64, 64]));
+    await waitFor(() => node.model.calls === 1, "the first call to run");
+    expect(await failure(remote.sum(counting([48, 64])))).toMatchObject({
+      type: ErrorType.Management,
+      code: ExceptionCode.Timeout,
+      message: "The call waited 100 ms for 12288 bytes of argument load.",
+    });
+    expect(node.model.calls).toBe(1);
+    // The call that timed out left both counts.
+    expect(node.server.leases.processArgumentLoad).toBe(16 * 1024);
+    for (const end of node.listener.connections)
+      expect(end.leases.admittedArgumentLoad).toBe(end === node.server ? 16 * 1024 : 0);
+    release();
+    expect(await first).toBe(triangle(64 * 64));
+    expect(node.server.leases.processArgumentLoad).toBe(0);
+  });
+
+  it("gives back what the process counted for a connection when it closes", async () => {
+    const node = await startNode({ clientInline: 1024 });
+    const other = await startNodeClient(node);
+    other.inlineTensorLimit = 1024;
+    const remote = (await other.attach(node.id, node.warehouse.getTypeDef(Model))) as ModelProxy;
+    node.warehouse.configuration.maximumArgumentLoad = 24 * 1024;
+    const release = gate(node.model);
+
+    const first = remote.sum(counting([64, 64])); // on the connection that will close
+    first.catch(() => {});
+    await waitFor(() => node.model.calls === 1, "the first call to run");
+    const second = node.remote.sum(counting([48, 64])); // waits for the process
+    await sleep(50);
+    expect(node.model.calls).toBe(1);
+
+    other.close();
+    await waitFor(() => node.model.calls === 2, "the waiting call to be admitted at the close");
+    expect(node.server.leases.processArgumentLoad).toBe(12 * 1024);
+    release();
+    expect(await second).toBe(triangle(48 * 64));
+    expect(node.server.leases.processArgumentLoad).toBe(0);
   });
 });
 

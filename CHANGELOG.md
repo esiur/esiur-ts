@@ -33,7 +33,7 @@
 - **Settings**, connection options and properties: `maximumArgumentLoad`, `maximumResultLoad` and
   `maximumLeasedBytes` (256 MiB each), `maximumLeases` (1024), `leaseIdleTimeout` (60,000 ms),
   `maximumPendingLeaseReads` (64), `leaseCopies` (`"results"`), `leaseReadWindow` (4) and
-  `leaseStallTimeout` (30,000 ms); `WarehouseConfiguration.maximumLeasedBytes` (0) bounds the
+  `leaseStallTimeout` (30,000 ms); `WarehouseConfiguration.maximumLeasedBytes` (1 GiB) bounds the
   process. 0 is no bound, or never for a timeout. `inlineTensorLimit` is a setting of every
   connection; a server's value is the default of its connections, and a client sets its own.
 - **Events above the limits are refused on the sender.** An event argument the peer's limits
@@ -149,6 +149,32 @@
 - **Streams.** A stream that is terminated is answered exactly once, and at once, even if its
   source's `return()` rejects or never settles. A stream that fails before it starts no longer
   raises an unhandled rejection.
+- **A `QuantizedTensor` inside another value is checked on receipt** (`docs/review-follow-ups.md`,
+  the follow-ups of 2026-12-10), breaking for earlier 4.0 previews, which accepted it. A record
+  in a list, a map value, a tuple or a field of another record, at any depth, is validated with the rules and messages of a top-level one: an argument
+  or a written property is answered Execution `RuntimeException`, a reply fails locally, an
+  attach fails, and a `PropertyModified` or an event is dropped. A stream item that is a record
+  or holds one ends the stream with that error. The first invalid record in the order of the
+  bytes gives the message. Sending is unchanged (the top level only) and a relay checks nothing.
+  A message in which the parser decoded no well-known record is not walked
+  (`wellKnownRecordsDecoded()`); `validateQuantizedDeep(value)` is the walk. The fixture gains
+  three entries in `quantizedRejects` (32, and 1200 in all), and `nested-in-list` now carries
+  the message.
+- **A process bound on argument loads.** `WarehouseConfiguration.maximumArgumentLoad`, 1 GiB by
+  default, bounds the leased arguments being loaded or held by the calls in progress on every
+  connection of a warehouse, beside `maximumArgumentLoad` of each connection: a call above it
+  alone is answered Management `ParserLimitExceeded` before any read, and one that fits alone
+  but not beside the others waits, first come first served, and is answered Management
+  `Timeout` after `leaseStallTimeout`. `WarehouseConfiguration.maximumLeasedBytes` is 1 GiB by
+  default too; it was 0 (unset). 0 is still no bound.
+- **Stated and tested, with no change of behaviour.** A region may be empty: a read of one
+  answers `[Age, Value]` with a tensor of no elements, and a write of one is a write, which
+  takes a revision and is notified. `LeaseEnded` from a holder ends an argument lease, or a
+  lease the holder is still reading: waiting and later reads are answered `LeaseNotFound`, and
+  the call goes on.
+- **Reserved.** The item after `Size` of `GetPropertyRegion` and `GetLeaseRegion` is reserved as
+  `Component`, and a ragged head with no offset list as a head whose offsets are loaded
+  (`docs/protocol-compatibility.md`). Nothing is implemented.
 
 ## 4.0.0-preview.1
 

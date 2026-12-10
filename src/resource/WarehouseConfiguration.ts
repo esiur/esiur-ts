@@ -63,7 +63,17 @@ export class WarehouseConfiguration {
 
   /**
    * Bytes of the result leases held by every connection bound to this warehouse together
-   * (docs/tensor-arguments.md, "Limits and memory bounds"). `0`, the default, is unset.
+   * (docs/tensor-arguments.md, "Limits and memory bounds"). Default 1 GiB; `0` is no bound.
    */
-  maximumLeasedBytes = 0;
+  maximumLeasedBytes = 1024 * 1024 * 1024;
+
+  /**
+   * Bytes of the leased arguments being loaded or held by the calls in progress on every
+   * connection bound to this warehouse together (docs/tensor-arguments.md, "Limits and memory
+   * bounds"), beside `maximumArgumentLoad` of each connection: a call that alone is above it is
+   * answered Management `ParserLimitExceeded` before any read, and one that fits alone but not
+   * beside the others waits, first come first served, up to `leaseStallTimeout`. Default 1 GiB;
+   * `0` is no bound.
+   */
+  maximumArgumentLoad = 1024 * 1024 * 1024;
 }

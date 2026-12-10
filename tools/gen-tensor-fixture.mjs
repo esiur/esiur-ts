@@ -6110,8 +6110,9 @@ for (const [name, item] of [
 //
 // `quantizedRejects` holds, for each message of "Validation", a record that decodes and is
 // refused at the member boundary with that message (`kind: "record"`), with the outcome at each
-// boundary; a record inside a list, which no boundary checks (`kind: "nested"`, `message`
-// null); and references that fail to parse (`kind: "reference"`).
+// boundary; that record inside another value, which a receiver refuses with the record's message
+// and a sender does not check (`kind: "nested"`, with the `container` it is in, the bytes of the
+// whole value and the `records` it needs); and references that fail to parse (`kind: "reference"`).
 
 const { QuantizedTensor, QUANTIZED_TENSOR_TYPEDEF_ID, wellKnownTypeDefById } = lib;
 const { createHash } = await import("node:crypto");
@@ -6651,6 +6652,19 @@ const QUANTIZED_OUTCOMES = {
   attachReply: "attachFails",
   notification: "dropped",
 };
+// The outcomes of a record inside another value: a sender checks the top level only, so the
+// value is sent, a function's return value included; every receiver refuses it as it refuses the
+// record itself, and a stream item ends its stream with the error, at the caller.
+const QUANTIZED_NESTED_OUTCOMES = {
+  send: "notChecked",
+  argument: QUANTIZED_OUTCOMES.argument,
+  writtenProperty: QUANTIZED_OUTCOMES.writtenProperty,
+  returnValue: "notChecked",
+  reply: QUANTIZED_OUTCOMES.reply,
+  attachReply: "attachFails",
+  notification: "dropped",
+  streamItem: { errorType: "Exception", code: CODES.exception.RuntimeException, local: true },
+};
 
 const quantizedRejects = [];
 function addQuantizedReject(name, fields, message) {
@@ -6731,24 +6745,60 @@ addQuantizedReject("packing-9-width-0", { Packing: 9, Width: 0, Scale: scalar(1)
 addQuantizedReject("packing-9-blocks-count", { Packing: 9, Width: 5, Blocks: [1, 1, 1], Scale: qTensor("Float32", [2], [1, 2]), Values: qTensor("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
   "`Blocks` has 3 items and the values have rank 2.");
 
-// The same record inside a list: no boundary checks a nested record, so the list is accepted.
+// The record of values-float32 inside another value: a list, a map value, a tuple element and a
+// field of another record. A sender checks the top level only, so each of them is sent; a
+// receiver checks every record in the value, at any depth, and refuses it with the record's
+// message (docs/tensor-quantized.md, "Validation").
 {
+  const DYNAMIC_MAP = 0x46;
   const record = qRecord({ Scale: scalar(1), Values: qTensor("Float32", [2], [1, 2]) });
-  const reference = tdu(LIST, referenceQuantized(record));
-  const encoded = agree("quantizedRejects/nested-in-list", reference, Codec.compose([libQuantized(record)]));
-  const read = Codec.parse(Uint8Array.from(reference));
-  if (!Array.isArray(read) || read.length !== 1 || !same(taggedQuantized(read[0]), record))
-    throw new Error("quantizedRejects/nested-in-list: the library reads something else.");
-  if (thrownNow(() => read[0].validate()) === null) throw new Error("quantizedRejects/nested-in-list: the record is valid.");
-  checked++;
-  quantizedRejects.push({
-    name: "nested-in-list",
-    kind: "nested",
-    hex: encoded,
-    fields: record,
-    message: null,
-    reason: "The record of values-float32 as the item of a List: a record nested in another value is checked on neither side.",
-  });
+  const message = "QuantizedTensor `Values` must be a tensor of a quantized element type, not Float32.";
+  const inner = referenceQuantized(record);
+  // The record as an element declared as its own type: TypeOfTarget and the fields alone.
+  const innerFields = inner.slice(1 + ((inner[0] >> 3) & 0x7) + 9);
+  const outer = () => {
+    const value = new RECORDS.LeasedOuter.Class();
+    value.inner = libQuantized(record);
+    value.step = "x";
+    return value;
+  };
+  const containers = [
+    // [record]
+    ["list", tdu(LIST, inner), () => [libQuantized(record)], (read) => read[0], []],
+    // The dynamic Map {"k": record}.
+    ["map", tdu(DYNAMIC_MAP, concat(tdu(STRING, [0x6b]), inner)), () => new Map([["k", libQuantized(record)]]), (read) => read.get("k"), []],
+    // Tuple2<String, QuantizedTensor> ("a", record).
+    [
+      "tuple",
+      tdu(TYPED, concat([TUPLE_TRU[2], STRING_TRU], referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID), tdu(STRING, [0x61]), tdu(TYPE_OF_TARGET, innerFields))),
+      () => typedTuple([t.string, t.quantizedTensor], ["a", libQuantized(record)]),
+      (read) => read[1],
+      [],
+    ],
+    // The record LeasedOuter of the lease sections, { inner: record, step: "x" }.
+    [
+      "record",
+      tdu(TYPED, concat([LOCAL_TYPE8, RECORDS.LeasedOuter.id], inner, tdu(STRING, [0x78]))),
+      outer,
+      (read) => read.inner,
+      [recordDefinition("LeasedOuter")],
+    ],
+  ];
+  for (const [container, reference, value, innerOf, records] of containers) {
+    const name = `nested-in-${container}`;
+    const encoded = agree(`quantizedRejects/${name}`, reference, Codec.compose(value(), LEASE_WAREHOUSE));
+    const decodedBefore = lib.wellKnownRecordsDecoded();
+    const read = Codec.parse(Uint8Array.from(reference), 0, LEASE_WAREHOUSE);
+    // The parser notes the record, which is what makes a receiver walk the value.
+    if (lib.wellKnownRecordsDecoded() !== decodedBefore + 1) throw new Error(`quantizedRejects/${name}: the parser notes no record.`);
+    if (!same(taggedQuantized(innerOf(read)), record)) throw new Error(`quantizedRejects/${name}: the library reads something else.`);
+    // On send the value passes; on receipt it is refused with the record's message.
+    if (thrownNow(() => lib.validateQuantizedValue(value())) !== null) throw new Error(`quantizedRejects/${name}: a sender checks it.`);
+    const said = thrownNow(() => lib.validateQuantizedDeep(read));
+    if (said !== message) throw new Error(`quantizedRejects/${name}: the library says ${said}.`);
+    checked++;
+    quantizedRejects.push({ name, kind: "nested", container, hex: encoded, fields: record, message, records, outcomes: QUANTIZED_NESTED_OUTCOMES });
+  }
 }
 
 // References that fail to parse.

@@ -1,4 +1,4 @@
-import { Record } from "./records.js";
+import { Record, isRecord } from "./records.js";
 import {
   Tensor,
   float8E4M3ToNumber,
@@ -13,6 +13,7 @@ import { TruIdentifier } from "../data/TruIdentifier.js";
 import { Int128 } from "../data/Int128.js";
 import { UInt128 } from "../data/UInt128.js";
 import { QUANTIZED_TENSOR_TYPEDEF_ID, registerWellKnownClass, wireFieldNote } from "../data/wellKnown.js";
+import { TypedTuple } from "../data/descriptors.js";
 import type { LeaseRef } from "../data/LeaseRef.js";
 import type { TensorLease } from "../protocol/EpConnectionLeases.js";
 
@@ -550,6 +551,74 @@ export function validateQuantizedArguments(args: unknown): void {
   if (Array.isArray(args)) for (const value of args) validateQuantizedValue(value);
   else if (args instanceof Map) for (const value of args.values()) validateQuantizedValue(value);
   else validateQuantizedValue(args);
+}
+
+/**
+ * The check of "Validation" for a value this side received: every {@link QuantizedTensor} in
+ * it, at any depth, in the order of the bytes, the first that breaks a rule giving the message.
+ * The walk goes through lists, maps (their values), tuples and records, and through nothing
+ * else: a tensor, a typed array, a resource and a lease hold no record.
+ *
+ * A receiver calls this only for a message in which the parser decoded a well-known record
+ * (`wellKnownRecordsDecoded`); any other message needs {@link validateQuantizedValue} at
+ * most (docs/tensor-quantized.md, "Validation").
+ *
+ * @throws QuantizedTensorError when a record in the value breaks a rule
+ */
+export function validateQuantizedDeep(value: unknown): void {
+  // A stack of its own: the nesting of a received value is bounded by its bytes only.
+  const stack: unknown[] = [value];
+  const push = (items: readonly unknown[]): void => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
+      if (item !== null && typeof item === "object") stack.push(item);
+    }
+  };
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === null || typeof current !== "object") continue;
+    if (current instanceof QuantizedTensor) current.validate();
+    else if (Array.isArray(current)) push(current as unknown[]);
+    else if (current instanceof Map) push([...(current as Map<unknown, unknown>).values()]);
+    else if (current instanceof TypedTuple) push(current.values);
+    else if (isRecord(current)) push(fieldsOfRecord(current));
+    else if (isPlainObject(current)) push(Object.values(current));
+  }
+}
+
+/** The fields of a record of a class: its own properties, and the accessors its classes declare. */
+function fieldsOfRecord(record: object): unknown[] {
+  const fields = Object.values(record);
+  for (
+    let proto = Object.getPrototypeOf(record) as object | null;
+    proto && proto !== Object.prototype;
+    proto = Object.getPrototypeOf(proto) as object | null
+  )
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      const descriptor = Object.getOwnPropertyDescriptor(proto, name);
+      if (!descriptor?.get || !descriptor.set) continue;
+      try {
+        fields.push((record as { [name: string]: unknown })[name]);
+      } catch {
+        /* a field that cannot be read holds nothing to check */
+      }
+    }
+  return fields;
+}
+
+/** A record decoded from a definition with no class here is an object with no class. */
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value) as object | null;
+  return proto === null || proto === Object.prototype;
+}
+
+/**
+ * {@link validateQuantizedValue}, or {@link validateQuantizedDeep} when `nested` says that the
+ * parser decoded a well-known record in the message the value came in.
+ */
+export function validateQuantizedReceived(value: unknown, nested: boolean): void {
+  if (nested) validateQuantizedDeep(value);
+  else validateQuantizedValue(value);
 }
 
 registerWellKnownClass(QUANTIZED_TENSOR_TYPEDEF_ID, QuantizedTensor);

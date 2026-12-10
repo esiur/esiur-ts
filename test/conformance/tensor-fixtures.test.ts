@@ -73,10 +73,16 @@ import {
 } from "../../src/resource/ResourceJournal.js";
 import { Warehouse } from "../../src/resource/Warehouse.js";
 import { MemoryStore } from "../../src/stores/MemoryStore.js";
-import { QuantizedTensor } from "../../src/resource/QuantizedTensor.js";
+import {
+  QuantizedTensor,
+  validateQuantizedDeep,
+  validateQuantizedReceived,
+  validateQuantizedValue,
+} from "../../src/resource/QuantizedTensor.js";
 import {
   QUANTIZED_TENSOR_TYPEDEF_ID,
   isWellKnownTypeDefId,
+  wellKnownRecordsDecoded,
   wellKnownTypeDefById,
   wellKnownTypeDefByType,
 } from "../../src/data/wellKnown.js";
@@ -125,8 +131,9 @@ import { composeForSignature, name64, signatureOf } from "../../src/data/typeDef
  * signature) and the references to it; `quantized` holds records that compose
  * to `hex`, read back and dequantize to Float32 bits; `quantizedAccepts` holds
  * declarations and values a member accepts; `quantizedRejects` holds records
- * that decode and fail validation with `message`, a record nested in a list,
- * which nothing checks, and references that fail to parse; `quantizedFields`
+ * that decode and fail validation with `message`, that record inside a list,
+ * a map, a tuple and another record, which a receiver refuses with the same
+ * `message`, and references that fail to parse; `quantizedFields`
  * holds records whose integer fields are sent as other types (rule 0), refused
  * with `message` or equal to a `quantized` record.
  */
@@ -569,10 +576,19 @@ interface TensorFixture {
   }>;
   /** Declarations and values a member accepts. */
   quantizedAccepts: Array<{ name: string; declared: string; value: string }>;
-  /** Records refused at a member boundary, a nested record no boundary checks, and references that fail. */
+  /** Records refused at a member boundary, a record inside another value, and references that fail. */
   quantizedRejects: Array<
     | { name: string; kind: "record"; hex: string; fields: QuantizedFields; message: string; outcomes: QuantizedOutcomes }
-    | { name: string; kind: "nested"; hex: string; fields: QuantizedFields; message: null; reason: string }
+    | {
+        name: string;
+        kind: "nested";
+        container: "list" | "map" | "tuple" | "record";
+        hex: string;
+        fields: QuantizedFields;
+        message: string;
+        records: LeaseRecordType[];
+        outcomes: QuantizedNestedOutcomes;
+      }
     | { name: string; kind: "reference"; hex: string; message: string }
   >;
   /** Records whose integer fields are sent as other types than the declared ones (rule 0). */
@@ -611,6 +627,18 @@ interface QuantizedOutcomes {
   reply: { errorType: "Exception"; code: number; local: true };
   attachReply: "attachFails";
   notification: "dropped";
+}
+
+/** The outcomes of a record inside another value: a sender does not check it, every receiver does. */
+interface QuantizedNestedOutcomes {
+  send: "notChecked";
+  argument: { errorType: "Exception"; code: number };
+  writtenProperty: { errorType: "Exception"; code: number };
+  returnValue: "notChecked";
+  reply: { errorType: "Exception"; code: number; local: true };
+  attachReply: "attachFails";
+  notification: "dropped";
+  streamItem: { errorType: "Exception"; code: number; local: true };
 }
 
 /** A value of the lease sections. */
@@ -3108,12 +3136,40 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
           break;
         }
         case "nested": {
+          // The record inside another value: this library composes the bytes, and reads them back.
           const record = quantizedRecord(entry.fields);
-          expect(hex(compose([record]))).toBe(entry.hex);
-          const read = parse(bytes(entry.hex)) as unknown[];
-          expect(read).toHaveLength(1);
-          expect(describeQuantized(read[0])).toEqual(entry.fields);
-          expect(() => (read[0] as QuantizedTensor).validate()).toThrow();
+          const outer = new LeasedOuter();
+          outer.inner = record;
+          outer.step = "x";
+          const value = {
+            list: [record],
+            map: new Map<unknown, unknown>([["k", record]]),
+            tuple: typedTuple([t.string, t.quantizedTensor], ["a", record]),
+            record: outer,
+          }[entry.container];
+          expect(entry.records.map((type) => type.name)).toEqual(entry.container === "record" ? ["LeasedOuter"] : []);
+          expect(hex(compose(value, leaseWarehouse))).toBe(entry.hex);
+
+          const decodedBefore = wellKnownRecordsDecoded();
+          const read = parse(bytes(entry.hex), 0, leaseWarehouse);
+          // The parser's note, which is what makes a receiver walk the value.
+          expect(wellKnownRecordsDecoded()).toBe(decodedBefore + 1);
+          const inner = {
+            list: () => (read as unknown[])[0],
+            map: () => (read as Map<unknown, unknown>).get("k"),
+            tuple: () => (read as unknown[])[1],
+            record: () => (read as LeasedOuter).inner,
+          }[entry.container]();
+          expect(describeQuantized(inner)).toEqual(entry.fields);
+
+          // A sender checks the top level only; a receiver every record in the value.
+          expect(entry.outcomes.send).toBe("notChecked");
+          expect(() => validateQuantizedValue(value)).not.toThrow();
+          expect(() => validateQuantizedDeep(read)).toThrow(entry.message);
+          expect(() => validateQuantizedReceived(read, true)).toThrow(entry.message);
+          expect(entry.outcomes.argument.code).toBe(ExceptionCode.RuntimeException);
+          expect(entry.outcomes.reply.code).toBe(ExceptionCode.RuntimeException);
+          expect(entry.outcomes.streamItem.code).toBe(ExceptionCode.RuntimeException);
           break;
         }
         case "reference":
@@ -3147,7 +3203,12 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         /^QuantizedTensor `Width` 0 with packing 9 needs 0 in the last dimension of `Values`, not \d+\.$/,
       ])
         expect(messages.some((message) => pattern.test(message)), String(pattern)).toBe(true);
-      expect(fixture.quantizedRejects.some((entry) => entry.kind === "nested")).toBe(true);
+      expect(fixture.quantizedRejects.flatMap((entry) => (entry.kind === "nested" ? [entry.container] : []))).toEqual([
+        "list",
+        "map",
+        "tuple",
+        "record",
+      ]);
       expect(fixture.quantizedRejects.some((entry) => entry.kind === "reference" && entry.hex === "4602ffffffffffffff")).toBe(true);
     });
   });

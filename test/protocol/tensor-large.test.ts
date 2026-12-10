@@ -239,6 +239,26 @@ describe("a tensor above the peer's limit", () => {
     expect(none.message).toContain("Property `counter` holds no tensor to take a region of.");
   });
 
+  it("answers an empty region with the age and a tensor of no elements", async () => {
+    const { node, client, id, index, remote } = await start();
+    const weights = index("weights");
+
+    for (const [offset, size] of [
+      [[4, 0], [0, Columns]],
+      [[4, 8], [2, 0]],
+      [[Rows, Columns], [0, 0]],
+    ]) {
+      const read = await client.sendGetPropertyRegion(id, weights, offset, size);
+      expect(read.age).toBe(node.instance!.getAge(weights));
+      expect(read.value.shape).toEqual(size);
+      expect(read.value.data).toHaveLength(0);
+    }
+    expect((await remote.getRegion("weights", [Rows, 0], [0, Columns])).shape).toEqual([0, Columns]);
+
+    const past = await failure(client.sendGetPropertyRegion(id, weights, [Rows + 1, 0], [0, Columns]));
+    expect(past.message).toContain("has no region of size [0,256] at offset [65,0].");
+  });
+
   it("refuses a region too large for the reply, and not a smaller one", async () => {
     const { remote } = await start();
 
@@ -582,6 +602,38 @@ describe("a region write", () => {
     await waitFor(() => remote.getAge(weights) === revision, "the notification of the write");
     expect(floats(remote.weights)).toEqual(node.snapshot());
     expect(remote.getAge("weights")).toBe(revision);
+  });
+
+  it("of an empty region is a write: it takes a revision and comes back as a notification", async () => {
+    const { node, remote, index } = await start();
+
+    await remote.loadTensor("weights");
+    const weights = index("weights");
+    const before = node.snapshot();
+    const age = node.instance!.getAge(weights) ?? 0;
+
+    // No row of row 7 on, and at the end of the tensor: both fit (docs/tensor-region-writes.md).
+    const revision = await remote.setRegion("weights", [7, 0], Tensor.zeros(t.f32, [0, Columns]));
+    expect(revision).toBeGreaterThan(age);
+    expect(revision).toBe(node.instance!.getAge(weights));
+    expect(node.regionWrites).toBe(1);
+    expect(node.snapshot()).toEqual(before);
+    await waitFor(() => remote.getAge(weights) === revision, "the notification of the empty write");
+    expect(floats(remote.weights)).toEqual(before);
+
+    const atTheEnd = await remote.setRegion("weights", [Rows, 0], Tensor.zeros(t.f32, [0, Columns]));
+    expect(atTheEnd).toBeGreaterThan(revision);
+    await waitFor(() => remote.getAge(weights) === atTheEnd, "the notification of the second empty write");
+
+    // A conditional one is conditional, and one past the end does not fit.
+    const conflict = await failure(
+      remote.setRegion("weights", [0, 0], Tensor.zeros(t.f32, [0, Columns]), { baseAge: revision }),
+    );
+    expect(conflict.code).toBe(ExceptionCode.RevisionConflict);
+    expect(() => remote.setRegion("weights", [Rows + 1, 0], Tensor.zeros(t.f32, [0, Columns]))).toThrow(
+      /has no region of size \[0,256\] at offset \[65,0\]/,
+    );
+    expect(node.instance!.getAge(weights)).toBe(atTheEnd);
   });
 
   it("does not change the writer's copy before its notification", async () => {

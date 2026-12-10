@@ -75,8 +75,11 @@ export interface LeaseHost {
   forgetRequest(callbackId: number): void;
   /** Sends a notification with a composed value. */
   sendNotification(action: EpPacketNotification, value: Uint8Array): void;
-  /** The warehouse configuration, which holds the process bound on result leases. */
-  warehouseConfiguration(): { maximumLeasedBytes: number } | undefined;
+  /**
+   * The warehouse configuration, which holds the process bounds: on result leases and on the
+   * leased arguments of the calls in progress.
+   */
+  warehouseConfiguration(): { maximumLeasedBytes: number; maximumArgumentLoad: number } | undefined;
 }
 
 /**
@@ -190,13 +193,34 @@ function sameExtents(a: readonly number[], b: readonly number[]): boolean {
   return true;
 }
 
-/** The process bound on result leases is per warehouse, which is what a process shares. */
-const processLeasedBytes = new WeakMap<object, { bytes: number }>();
+/** A call waiting for its argument load to be admitted, by its connection and then by the process. */
+interface ArgumentWait {
+  readonly bytes: number;
+  readonly reply: AsyncReply<LeaseAdmission>;
+  /** The tables of the connection the call arrived on, and its session then. */
+  readonly tables: ConnectionLeases;
+  readonly session: LeaseSession;
+  timer?: ReturnType<typeof setTimeout>;
+  /** Admitted by its connection, and counted there. */
+  counted: boolean;
+}
 
-function processAccount(configuration: object | undefined): { bytes: number } | undefined {
+/** What a process counts: the bounds are per warehouse, which is what a process shares. */
+interface ProcessAccount {
+  /** Bytes of the result leases of every connection. */
+  bytes: number;
+  /** Leased arguments being loaded or held by the calls in progress of every connection. */
+  argumentBytes: number;
+  /** Calls their connection admitted that wait for the process, first come first served. */
+  readonly waiting: ArgumentWait[];
+}
+
+const processAccounts = new WeakMap<object, ProcessAccount>();
+
+function processAccount(configuration: object | undefined): ProcessAccount | undefined {
   if (!configuration) return undefined;
-  let account = processLeasedBytes.get(configuration);
-  if (!account) processLeasedBytes.set(configuration, (account = { bytes: 0 }));
+  let account = processAccounts.get(configuration);
+  if (!account) processAccounts.set(configuration, (account = { bytes: 0, argumentBytes: 0, waiting: [] }));
   return account;
 }
 
@@ -471,11 +495,10 @@ export class ConnectionLeases {
    */
   private readonly windowQueue = new Set<LeaseTransfer>();
   private admittedArgumentBytes = 0;
-  private readonly admissions: Array<{
-    bytes: number;
-    reply: AsyncReply<LeaseAdmission>;
-    timer?: ReturnType<typeof setTimeout>;
-  }> = [];
+  /** Calls waiting for this connection's bound, first come first served. */
+  private readonly admissions: ArgumentWait[] = [];
+  /** Argument bytes of this session that the process counts. */
+  private processArgumentBytes = 0;
 
   constructor(private readonly host: LeaseHost) {}
 
@@ -514,6 +537,11 @@ export class ConnectionLeases {
   /** Argument bytes admitted for the calls in progress. */
   get admittedArgumentLoad(): number {
     return this.admittedArgumentBytes;
+  }
+
+  /** Argument bytes the process has admitted for the calls in progress, on every connection. */
+  get processArgumentLoad(): number {
+    return processAccount(this.host.warehouseConfiguration())?.argumentBytes ?? 0;
   }
 
   /** Whether `leaseId` is a live lease this side owns. */
@@ -1498,10 +1526,11 @@ export class ConnectionLeases {
   // ---- holder: loading leased values of a call ----
 
   /**
-   * Admits argument bytes against `maximumArgumentLoad` (docs/tensor-arguments.md, "Node",
-   * step 4): more than the bound alone is Management `ParserLimitExceeded` at once; bytes that
-   * fit alone but not beside the calls in progress wait, first come first served, and a wait
-   * longer than `leaseStallTimeout` is Management `Timeout`.
+   * Admits argument bytes against `maximumArgumentLoad` of the connection and of the process
+   * (docs/tensor-arguments.md, "Node", step 4): more than either bound alone is Management
+   * `ParserLimitExceeded` at once; bytes that fit alone but not beside the calls in progress
+   * wait, first come first served, for the connection and then for the process, and a wait
+   * longer than `leaseStallTimeout` in all is Management `Timeout`.
    *
    * @param signal ends the wait when it is aborted: the deadline of the call
    */
@@ -1515,24 +1544,27 @@ export class ConnectionLeases {
           `The leased arguments of the call are ${bytes} bytes, above maximumArgumentLoad (${maximum}).`,
         ),
       );
+    const processMaximum = this.processArgumentBound();
+    if (processMaximum > 0 && bytes > processMaximum)
+      return failed(
+        new AsyncException(
+          ErrorType.Management,
+          ExceptionCode.ParserLimitExceeded,
+          `The leased arguments of the call are ${bytes} bytes, above maximumArgumentLoad of this process (${processMaximum}).`,
+        ),
+      );
     if (this.session.ended) return failed(transferFailed("The connection has closed."));
 
-    if (this.admissions.length === 0 && (maximum <= 0 || this.admittedArgumentBytes + bytes <= maximum))
-      return AsyncReply.fromResult(this.grant(bytes));
-
     const reply = new AsyncReply<LeaseAdmission>();
-    const entry: { bytes: number; reply: AsyncReply<LeaseAdmission>; timer?: ReturnType<typeof setTimeout> } = {
-      bytes,
-      reply,
-    };
+    const entry: ArgumentWait = { bytes, reply, tables: this, session: this.session, counted: false };
+    this.admissions.push(entry);
+    this.admitWaiting();
+    if (reply.ready) return reply;
+
     if (signal) {
       const stop = (): void => {
-        const at = this.admissions.indexOf(entry);
-        if (at < 0) return;
-        this.admissions.splice(at, 1);
-        if (entry.timer !== undefined) clearTimeout(entry.timer);
-        reply.triggerError(transferFailed("The call ended while it waited for its argument load."));
-        this.admitWaiting();
+        if (this.stopWaiting(entry))
+          reply.triggerError(transferFailed("The call ended while it waited for its argument load."));
       };
       signal.addEventListener("abort", stop, { once: true });
       const settled = (): void => signal.removeEventListener("abort", stop);
@@ -1541,47 +1573,86 @@ export class ConnectionLeases {
     const stall = this.host.connection.leaseStallTimeout;
     if (stall > 0)
       entry.timer = startTimer(() => {
-        const at = this.admissions.indexOf(entry);
-        if (at < 0) return;
-        this.admissions.splice(at, 1);
-        reply.triggerError(
-          new AsyncException(
-            ErrorType.Management,
-            ExceptionCode.Timeout,
-            `The call waited ${stall} ms for ${bytes} bytes of argument load.`,
-          ),
-        );
-        this.admitWaiting();
+        if (this.stopWaiting(entry))
+          reply.triggerError(
+            new AsyncException(
+              ErrorType.Management,
+              ExceptionCode.Timeout,
+              `The call waited ${stall} ms for ${bytes} bytes of argument load.`,
+            ),
+          );
       }, stall);
-    this.admissions.push(entry);
     return reply;
   }
 
-  private grant(bytes: number): LeaseAdmission {
-    const session = this.session;
-    this.admittedArgumentBytes += bytes;
+  /** The process bound on argument loads; 0 is none. */
+  private processArgumentBound(): number {
+    return this.host.warehouseConfiguration()?.maximumArgumentLoad ?? 0;
+  }
+
+  /**
+   * Takes a call out of the queue it waits in, and gives back what its connection counted for
+   * it; false when it no longer waits.
+   */
+  private stopWaiting(entry: ArgumentWait): boolean {
+    const account = processAccount(this.host.warehouseConfiguration());
+    let at = this.admissions.indexOf(entry);
+    if (at >= 0) this.admissions.splice(at, 1);
+    else if (account && (at = account.waiting.indexOf(entry)) >= 0) account.waiting.splice(at, 1);
+    else return false;
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    if (entry.counted && entry.session === this.session)
+      this.admittedArgumentBytes = Math.max(0, this.admittedArgumentBytes - entry.bytes);
+    entry.counted = false;
+    // Whoever waited behind it may fit now, here and in the process.
+    this.admitWaiting();
+    if (account) admitProcessWaiting(account, this.processArgumentBound());
+    return true;
+  }
+
+  /** Admits the calls at the head of this connection's queue, and passes them to the process. */
+  private admitWaiting(): void {
+    const maximum = this.host.connection.maximumArgumentLoad;
+    const account = processAccount(this.host.warehouseConfiguration());
+    let passed = false;
+    while (this.admissions.length > 0) {
+      const next = this.admissions[0];
+      if (maximum > 0 && this.admittedArgumentBytes + next.bytes > maximum) break;
+      this.admissions.shift();
+      this.admittedArgumentBytes += next.bytes;
+      next.counted = true;
+      if (account) {
+        account.waiting.push(next);
+        passed = true;
+      } else next.tables.grantArguments(next, null);
+    }
+    if (account && passed) admitProcessWaiting(account, this.processArgumentBound());
+  }
+
+  /** @internal The call is admitted by its connection and by the process. */
+  grantArguments(entry: ArgumentWait, account: ProcessAccount | null): void {
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    entry.timer = undefined;
+    const { bytes, session } = entry;
+    if (account) this.processArgumentBytes += bytes;
     let released = false;
-    return {
+    entry.reply.trigger({
       bytes,
       release: () => {
         if (released) return;
         released = true;
+        // A session that closed gave back all it counted, here and in the process.
         if (session !== this.session) return;
         this.admittedArgumentBytes = Math.max(0, this.admittedArgumentBytes - bytes);
+        if (account) {
+          this.processArgumentBytes = Math.max(0, this.processArgumentBytes - bytes);
+          account.argumentBytes = Math.max(0, account.argumentBytes - bytes);
+        }
         this.admitWaiting();
+        if (account) admitProcessWaiting(account, this.processArgumentBound());
       },
-    };
-  }
-
-  private admitWaiting(): void {
-    const maximum = this.host.connection.maximumArgumentLoad;
-    while (this.admissions.length > 0) {
-      const next = this.admissions[0];
-      if (maximum > 0 && this.admittedArgumentBytes + next.bytes > maximum) return;
-      this.admissions.shift();
-      if (next.timer !== undefined) clearTimeout(next.timer);
-      next.reply.trigger(this.grant(next.bytes));
-    }
+    });
   }
 
   /**
@@ -1732,11 +1803,40 @@ export class ConnectionLeases {
     this.windowQueue.clear();
     this.windowOutstanding = 0;
 
-    for (const entry of this.admissions.splice(0)) {
+    // The calls of the session leave both counts: those that wait, here or for the process,
+    // fail; what the process counted for those in progress is given back.
+    const account = processAccount(this.host.warehouseConfiguration());
+    const waiting = this.admissions.splice(0);
+    if (account)
+      for (let i = account.waiting.length - 1; i >= 0; i--)
+        if (account.waiting[i].tables === this) waiting.push(...account.waiting.splice(i, 1));
+    for (const entry of waiting) {
       if (entry.timer !== undefined) clearTimeout(entry.timer);
+      entry.timer = undefined;
       entry.reply.triggerError(closed);
     }
     this.admittedArgumentBytes = 0;
+    if (account) {
+      account.argumentBytes = Math.max(0, account.argumentBytes - this.processArgumentBytes);
+      this.processArgumentBytes = 0;
+      admitProcessWaiting(account, this.processArgumentBound());
+    }
+  }
+}
+
+/**
+ * Admits the calls at the head of the process queue (docs/tensor-arguments.md, "Limits and
+ * memory bounds"): first come first served across the connections of a warehouse.
+ *
+ * @param maximum the process bound on argument loads; 0 is none
+ */
+function admitProcessWaiting(account: ProcessAccount, maximum: number): void {
+  while (account.waiting.length > 0) {
+    const next = account.waiting[0];
+    if (maximum > 0 && account.argumentBytes + next.bytes > maximum) return;
+    account.waiting.shift();
+    account.argumentBytes += next.bytes;
+    next.tables.grantArguments(next, account);
   }
 }
 
