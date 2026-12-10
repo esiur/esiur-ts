@@ -57,4 +57,6 @@ export enum ExceptionCode {
   TransferFailed,
   /** The deadline of a call passed before its reply (docs/call-deadline.md). */
   DeadlineExceeded,
+  /** The caller cancelled the call with `TerminateExecution` (docs/call-deadline.md, "Cancel"). */
+  Cancelled,
 }

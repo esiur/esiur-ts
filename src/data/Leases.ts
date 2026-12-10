@@ -76,6 +76,8 @@ export const LeaseErrors = {
   deadline: "The deadline must be an integer from 0 to 2147483647.",
   /** A call whose deadline passed, by the `Deadline` its request carried. */
   deadlineExceeded: (milliseconds: number): string => `The deadline of ${milliseconds} ms passed.`,
+  /** A call its caller cancelled (docs/call-deadline.md, "Cancel"). */
+  cancelled: "The call was cancelled.",
   /** A request with fewer items than a call has. */
   callItems: (items: number, needed: number): string =>
     `A call request has ${needed} items; this one has ${items}.`,

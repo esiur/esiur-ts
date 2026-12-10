@@ -175,6 +175,16 @@
 - **Reserved.** The item after `Size` of `GetPropertyRegion` and `GetLeaseRegion` is reserved as
   `Component`, and a ragged head with no offset list as a head whose offsets are loaded
   (`docs/protocol-compatibility.md`). Nothing is implemented.
+- **Cancel any call** (`docs/call-deadline.md`, "Cancel"). `EpCallOptions.signal`, an
+  `AbortSignal`, cancels a call: aborted before the call is answered, it fails the call at once
+  with the new exception code `Cancelled` (51, Management, "The call was cancelled."), ends its
+  argument leases as giving up does, and sends `TerminateExecution` for it, whose answer is not
+  waited for. A signal that is already aborted sends nothing. A node now accepts
+  `TerminateExecution` for any call in progress, not only a stream: the call ends as at its
+  deadline, answered `Cancelled` once, its argument reads stopped and its function's
+  `InvocationContext.signal` aborted, and is not run if it still waits for admission or loads its
+  arguments; then the request is answered `Completed`. A running stream still ends `Completed`.
+  A relay cancels the call it sent on. An older node answers `NotAllowed`, which is ignored.
 
 ## 4.0.0-preview.1
 
