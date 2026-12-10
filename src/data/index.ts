@@ -33,6 +33,7 @@ export {
   WELL_KNOWN_TYPEDEF_LAST,
   WellKnownTypeDef,
   isWellKnownTypeDefId,
+  wellKnownRecordsDecoded,
   wellKnownTypeDefById,
   type WellKnownTypeDefInfo,
 } from "./wellKnown.js";

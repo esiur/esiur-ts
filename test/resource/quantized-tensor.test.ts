@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { compose, parse } from "../../src/data/Codec.js";
 import * as DC from "../../src/data/DC.js";
-import { t } from "../../src/data/descriptors.js";
+import { t, typedTuple } from "../../src/data/descriptors.js";
 import { LeaseRef } from "../../src/data/LeaseRef.js";
 import { Tensor } from "../../src/data/Tensor.js";
 import { TensorHead } from "../../src/data/TensorHead.js";
@@ -13,9 +13,15 @@ import {
   QUANTIZED_TENSOR_NAME,
   QUANTIZED_TENSOR_TYPEDEF_ID,
   isWellKnownTypeDefId,
+  wellKnownRecordsDecoded,
   wellKnownTypeDefById,
 } from "../../src/data/wellKnown.js";
-import { QuantizedPacking, QuantizedTensor } from "../../src/resource/QuantizedTensor.js";
+import {
+  QuantizedPacking,
+  QuantizedTensor,
+  validateQuantizedDeep,
+  validateQuantizedReceived,
+} from "../../src/resource/QuantizedTensor.js";
 import { Record as EsiurRecord } from "../../src/resource/records.js";
 import { Export } from "../../src/resource/decorators.js";
 import { defineEnum } from "../../src/resource/enums.js";
@@ -546,6 +552,81 @@ describe("fromLeased", () => {
     await expect(QuantizedTensor.fromLeased(leased)).rejects.toThrow(
       "QuantizedTensor `Values` is a lease reference with no handle to load it from.",
     );
+  });
+});
+
+describe("the check of a received value", () => {
+  const WIDTH = "QuantizedTensor `Width` must be 0 without a packing, not 3.";
+  const SCALE = "QuantizedTensor `Scale` must not be null.";
+  const wide = (): QuantizedTensor => new QuantizedTensor({ Scale: f32([], [1]), Values: i8([3], [1, 2, 3]), Width: 3 });
+  const unscaled = (): QuantizedTensor => new QuantizedTensor({ Scale: null, Values: i8([3], [1, 2, 3]) });
+
+  class Outer extends EsiurRecord {
+    @Export(t.dynamic) accessor inner: unknown = null;
+    plain: unknown = null;
+  }
+
+  it("finds a record in a list, a map value, a tuple and a field of a record, at any depth", () => {
+    const outer = new Outer();
+    outer.inner = wide();
+    const own = new Outer();
+    own.plain = [wide()];
+    for (const value of [
+      wide(),
+      [1, "a", wide()],
+      new Map<unknown, unknown>([["k", wide()]]),
+      typedTuple([t.string, t.quantizedTensor], ["a", wide()]),
+      [1, wide()], // a decoded tuple is an array
+      outer,
+      own,
+      { inner: wide() }, // a record of a definition with no class here
+      [[new Map([["k", { deep: [typedTuple([t.i32, t.dynamic], [1, outer])] }]])]],
+    ])
+      expect(() => validateQuantizedDeep(value)).toThrow(WIDTH);
+  });
+
+  it("passes a value whose records pass, and one that holds none", () => {
+    const outer = new Outer();
+    outer.inner = perChannel();
+    for (const value of [null, undefined, 1, "a", [], new Map(), [perChannel(), outer], { a: [1, 2] }, f32([2], [1, 2])])
+      expect(() => validateQuantizedDeep(value)).not.toThrow();
+  });
+
+  it("gives the message of the first record in the order of the value", () => {
+    expect(() => validateQuantizedDeep([perChannel(), [unscaled()], wide()])).toThrow(SCALE);
+    expect(() => validateQuantizedDeep([wide(), [unscaled()]])).toThrow(WIDTH);
+    expect(() => validateQuantizedDeep(new Map<unknown, unknown>([["a", [wide()]], ["b", unscaled()]]))).toThrow(WIDTH);
+  });
+
+  it("goes through nothing else: a map key, a typed array, a tensor, an object of another class", () => {
+    class Other {
+      inner = wide();
+    }
+    for (const value of [new Map([[wide(), 1]]), new Float32Array(4), f32([2], [1, 2]), new Other(), new Set([wide()])])
+      expect(() => validateQuantizedDeep(value)).not.toThrow();
+  });
+
+  it("is not limited by the depth of the value", () => {
+    let value: unknown = wide();
+    for (let depth = 0; depth < 200_000; depth++) value = [value];
+    expect(() => validateQuantizedDeep(value)).toThrow(WIDTH);
+  });
+
+  it("walks only with the parser's note, and checks the top level without it", () => {
+    expect(() => validateQuantizedReceived([wide()], false)).not.toThrow();
+    expect(() => validateQuantizedReceived(wide(), false)).toThrow(WIDTH);
+    expect(() => validateQuantizedReceived([wide()], true)).toThrow(WIDTH);
+  });
+
+  it("is noted by the parser for each well-known record it decodes, and for nothing else", () => {
+    const warehouse = new Warehouse();
+    let before = wellKnownRecordsDecoded();
+    parse(compose([1, "a", f32([2], [1, 2]), new Map([["k", [1, 2]]])], warehouse), 0, warehouse);
+    expect(wellKnownRecordsDecoded()).toBe(before);
+
+    before = wellKnownRecordsDecoded();
+    parse(compose([perChannel(), new Map([["k", [perChannel()]]])], warehouse), 0, warehouse);
+    expect(wellKnownRecordsDecoded()).toBe(before + 2);
   });
 });
 

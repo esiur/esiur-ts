@@ -229,6 +229,33 @@ describe("GetLeaseRegion", () => {
     expect(pair.client.leases.outstandingReads).toBe(0);
   });
 
+  it("answers an empty region with [Age, Value] and a tensor of no elements", async () => {
+    const pair = await startPair();
+    const tensor = counting([8, 4]);
+    const id = pair.server.leases.registerOwnedLease(tensor, { idle: true });
+
+    // A size of 0 in a dimension fits at any offset up to the end of that dimension.
+    for (const [offset, size] of [
+      [[1, 1], [0, 2]],
+      [[1, 1], [2, 0]],
+      [[8, 4], [0, 0]],
+    ]) {
+      const [age, value] = (await readRaw(pair, id, offset, size)) as [unknown, Tensor];
+      expect(Number(age)).toBe(0);
+      expect(value).toBeInstanceOf(Tensor);
+      expect(value.shape).toEqual(size);
+      expect(value.data).toHaveLength(0);
+    }
+    expect(await failure(readRaw(pair, id, [9, 0], [0, 4]))).toMatchObject({
+      type: ErrorType.Exception,
+      code: ExceptionCode.RuntimeException,
+      message: "Lease 1 is Tensor<Float32>[8,4] and has no region of size [0,4] at offset [9,0].",
+    });
+    // Through the handle, too.
+    const handle = holdOnClient(pair, id, tensor);
+    expect((await handle.getRegion([8, 0], [0, 4])).shape).toEqual([0, 4]);
+  });
+
   it("refuses an id that is no live lease of the node: never held, of the other parity, 0, ended", async () => {
     const pair = await startPair();
     const id = pair.server.leases.registerOwnedLease(counting([2, 3]), { idle: true });
@@ -599,6 +626,38 @@ describe("LeaseEnded", () => {
     });
   });
 
+  it("from the holder ends an argument lease too: a read that waits and a later one are LeaseNotFound", async () => {
+    const pair = await startPair();
+    EpConnection.StaleFlushPollMs = 10;
+    pair.server.stateDeliveryBound = 1024;
+    const fake = fakeUnsent(pair.server);
+    const call = {};
+    const id = pair.server.leases.registerOwnedLease(counting([8, 8]), { call });
+
+    // The holder is still reading the lease when it releases it.
+    fake.unsent = 1000;
+    const waiting = readRaw(pair, id, [0, 0], [8, 8]);
+    await waitFor(() => pair.server.leases.waitingReads === 1, "the read to wait");
+    pair.client.leases.sendLeaseEnded([id], null);
+    await waitFor(() => !pair.server.leases.ownsLease(id), "the owner to end the lease");
+    expect(pair.server.leases.ownedCount).toBe(0);
+
+    fake.unsent = 0;
+    expect(await failure(waiting)).toMatchObject({
+      type: ErrorType.Management,
+      code: ExceptionCode.LeaseNotFound,
+      message: "Lease 1 is not held on this connection.",
+    });
+    expect(await failure(readRaw(pair, id, [0, 0], [1, 1]))).toMatchObject({
+      type: ErrorType.Management,
+      code: ExceptionCode.LeaseNotFound,
+    });
+    expect(pair.server.leases.waitingReads).toBe(0);
+    // The call the lease belonged to goes on, and ends with nothing left to end.
+    expect(pair.server.isConnected).toBe(true);
+    expect(pair.server.leases.endCallLeases(call)).toEqual([]);
+  });
+
   it("is not sent for an argument handle, which ends with its call", async () => {
     const pair = await startPair();
     const tensor = counting([2, 3]);
@@ -876,6 +935,70 @@ describe("loading the leased values of a call", () => {
     expect((await later).bytes).toBe(10);
     expect(leases.admittedArgumentLoad).toBe(110);
   });
+
+  it("admits argument load against the process bound too, across connections, first come first served", async () => {
+    const pair = await startPair();
+    const second = await EpConnection.connect(`ws://127.0.0.1:${pair.listener.port}`, new Warehouse());
+    open.unshift(async () => second.close());
+    await waitFor(
+      () => pair.listener.connections.size === 2 && [...pair.listener.connections].every((end) => end.isAuthenticated),
+      "the second connection",
+    );
+    const other = [...pair.listener.connections].find((end) => end !== pair.server)!;
+    pair.warehouse.configuration.maximumArgumentLoad = 150;
+    pair.server.leaseStallTimeout = 100;
+    other.leaseStallTimeout = 100;
+    const a = pair.server.leases;
+    const b = other.leases;
+
+    // Alone above the process bound: refused at once, on any connection.
+    expect(await failure(b.admitArguments(151))).toMatchObject({
+      type: ErrorType.Management,
+      code: ExceptionCode.ParserLimitExceeded,
+      message: "The leased arguments of the call are 151 bytes, above maximumArgumentLoad of this process (150).",
+    });
+
+    const first = await a.admitArguments(100);
+    expect(a.processArgumentLoad).toBe(100);
+    expect(b.processArgumentLoad).toBe(100);
+    // It fits its own connection and not the process: it waits, and times out.
+    expect(await failure(b.admitArguments(100))).toMatchObject({
+      type: ErrorType.Management,
+      code: ExceptionCode.Timeout,
+      message: "The call waited 100 ms for 100 bytes of argument load.",
+    });
+    expect(b.admittedArgumentLoad).toBe(0);
+    expect(a.processArgumentLoad).toBe(100);
+
+    const waiting = b.admitArguments(100);
+    const later = a.admitArguments(10); // behind the one waiting, though it would fit
+    const state = watch(later);
+    await sleep(20);
+    expect(state.settled).toBe(false);
+    first.release();
+    first.release(); // once
+    expect((await waiting).bytes).toBe(100);
+    const small = await later;
+    expect(small.bytes).toBe(10);
+    expect(a.processArgumentLoad).toBe(110);
+    expect(a.admittedArgumentLoad).toBe(10);
+    expect(b.admittedArgumentLoad).toBe(100);
+
+    // A connection that closes gives back what the process counted for it.
+    const behind = a.admitArguments(60);
+    const behindState = watch(behind);
+    await sleep(20);
+    expect(behindState.settled).toBe(false);
+    second.close();
+    expect((await behind).bytes).toBe(60);
+    expect(a.processArgumentLoad).toBe(70);
+    small.release();
+    expect(a.processArgumentLoad).toBe(60);
+
+    // 0 is no bound.
+    pair.warehouse.configuration.maximumArgumentLoad = 0;
+    expect((await a.admitArguments(100_000)).bytes).toBe(100_000);
+  });
 });
 
 describe("sessions", () => {
@@ -982,7 +1105,8 @@ describe("settings", () => {
     expect(connection.leaseReadWindow).toBe(4);
     expect(connection.leaseStallTimeout).toBe(30_000);
     expect(connection.inlineTensorLimit).toBe(0);
-    expect(new Warehouse().configuration.maximumLeasedBytes).toBe(0);
+    expect(new Warehouse().configuration.maximumLeasedBytes).toBe(1024 * 1024 * 1024);
+    expect(new Warehouse().configuration.maximumArgumentLoad).toBe(1024 * 1024 * 1024);
 
     const pair = await startPair({
       options: { inlineTensorLimit: 1000, maximumLeases: 3, leaseIdleTimeout: 5, leaseStallTimeout: 7 },

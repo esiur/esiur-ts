@@ -5,10 +5,12 @@ import type { AsyncReply } from "../../src/core/AsyncReply.js";
 import { ErrorType } from "../../src/core/ErrorType.js";
 import { ExceptionCode } from "../../src/core/ExceptionCode.js";
 import { parse } from "../../src/data/Codec.js";
-import { t } from "../../src/data/descriptors.js";
+import { t, typedTuple } from "../../src/data/descriptors.js";
 import { Tensor, float8E4M3ToNumber } from "../../src/data/Tensor.js";
 import { TruIdentifier } from "../../src/data/TruIdentifier.js";
 import { StreamMode } from "../../src/data/types/StreamMode.js";
+import { wellKnownRecordsDecoded } from "../../src/data/wellKnown.js";
+import { EpPacketReply } from "../../src/net/packets/EpPacketReply.js";
 import { EpPacketRequest } from "../../src/net/packets/EpPacketRequest.js";
 import { EpConnection, type EpConnectionOptions } from "../../src/protocol/EpConnection.js";
 import type { LeaseHost } from "../../src/protocol/EpConnectionLeases.js";
@@ -17,6 +19,7 @@ import { EpServer } from "../../src/protocol/EpServer.js";
 import { TensorLease } from "../../src/protocol/index.js";
 import { AutoDelivered, Export, event, type EventSource } from "../../src/resource/decorators.js";
 import { QuantizedTensor, QuantizedTensorError } from "../../src/resource/QuantizedTensor.js";
+import { Record } from "../../src/resource/records.js";
 import { Resource } from "../../src/resource/Resource.js";
 import { Warehouse } from "../../src/resource/Warehouse.js";
 import type { IPermissionsManager } from "../../src/security/permissions/IPermissionsManager.js";
@@ -82,10 +85,56 @@ function unchecked<T extends QuantizedTensor>(record: T): T {
   return record;
 }
 
+/** A record of an application with a `QuantizedTensor` in a field. */
+class Holder extends Record {
+  @Export(t.dynamic) accessor inner: unknown = null;
+  @Export(t.string) accessor label: unknown = null;
+}
+
+function holder(inner: unknown): Holder {
+  const record = new Holder();
+  record.inner = inner;
+  record.label = "held";
+  return record;
+}
+
+/**
+ * A value with `record` inside it, in each container the check of a received value walks
+ * (docs/tensor-quantized.md, "Validation"), and two levels down.
+ */
+const CONTAINERS: Array<[string, (record: QuantizedTensor) => unknown]> = [
+  ["a list", (record) => [1, record]],
+  ["a map value", (record) => new Map<unknown, unknown>([["first", 1], ["second", record]])],
+  ["a tuple", (record) => typedTuple([t.string, t.quantizedTensor], ["a", record])],
+  ["a field of another record", (record) => holder(record)],
+  ["a record in a map in a list", (record) => [new Map<unknown, unknown>([["k", holder(record)]])]],
+];
+
 class Quantizer extends Resource {
   received: unknown[] = [];
-  /** What `make`, `nested` and `items` give, set by a test. */
+  /** What `make`, `nested`, `wrapped`, `items` and `anyItems` give, set by a test. */
   result: unknown = null;
+
+  @Export(t.dynamic) accessor anything: unknown = null;
+  @Export(t.dynamic) @AutoDelivered() notes: EventSource<unknown> = event<unknown>();
+
+  @Export(t.i32, [t.dynamic])
+  take(value: unknown): number {
+    this.received.push(value);
+    return 1;
+  }
+
+  @Export(t.dynamic, [])
+  wrapped(): unknown {
+    return this.result;
+  }
+
+  @Export(t.dynamic, [], { streamMode: StreamMode.Pull })
+  async *anyItems(): AsyncGenerator<unknown> {
+    yield "first";
+    yield this.result;
+    yield "never";
+  }
 
   @Export(t.tensor(t.f8e4m3)) accessor activations: unknown = bits(TruIdentifier.Float8E4M3, [2, 2], [0x38, 0xc0, 0x30, 0x7e]);
   @Export(t.tensor(t.f8e5m2)) accessor gradients: unknown = bits(TruIdentifier.Float8E5M2, [3], [0x3c, 0x7c, 0x7e]);
@@ -130,6 +179,9 @@ type QuantizerProxy = EpResource & {
   activations: unknown;
   gradients: unknown;
   weights: unknown;
+  anything: unknown;
+  take(value: unknown): AsyncReply<number>;
+  wrapped(): AsyncReply<unknown>;
   negate(record: unknown): AsyncReply<QuantizedTensor>;
   make(): AsyncReply<QuantizedTensor>;
   nested(): AsyncReply<unknown[]>;
@@ -165,15 +217,19 @@ async function startNode(
     options?: EpConnectionOptions;
     /** Set on the node's resource before it is put: never checked. */
     weights?: QuantizedTensor;
+    /** The value of the dynamic property, set before the resource is put. */
+    anything?: unknown;
     /** Attach the resource; true by default. */
     attach?: boolean;
   } = {},
 ): Promise<Node> {
   const warehouse = new Warehouse();
   warehouse.registerManager(new AllowAll(), true);
+  warehouse.getLocalTypeDefByType(Holder);
   await warehouse.put("sys", new MemoryStore());
   const resource = new Quantizer();
   if (settings.weights) resource.weights = settings.weights;
+  if (settings.anything !== undefined) resource.anything = settings.anything;
   const quantizer = await warehouse.put("sys/quantizer", resource);
   await warehouse.open();
   const typeDef = warehouse.getTypeDef(Quantizer);
@@ -190,6 +246,7 @@ async function startNode(
     client = await EpConnection.connect(`ws://127.0.0.1:${listener.port}`, undefined, options);
   } else {
     const clientWarehouse = new Warehouse();
+    clientWarehouse.getLocalTypeDefByType(Holder);
     if (settings.clientAllocation) clientWarehouse.configuration.parser.maximumAllocationSize = settings.clientAllocation;
     client = await EpConnection.connect(`ws://127.0.0.1:${listener.port}`, clientWarehouse, options);
   }
@@ -429,18 +486,32 @@ describe("validation on send", () => {
     expect(await failure(node.remote.make())).toMatchObject(refusal(BROKEN));
   });
 
-  it("checks only a top-level record: one in a list and a stream item travel", async () => {
+  it("checks only a top-level record: one inside another value and a stream item are sent", async () => {
     const node = await startNode();
-    node.quantizer.result = broken();
-    const list = await node.remote.nested();
-    expect(list).toHaveLength(1);
-    expect(list[0]).toBeInstanceOf(QuantizedTensor);
-    expect((list[0] as QuantizedTensor).Width).toBe(3);
+    const replies: number[] = [];
+    const sendReply = node.server.sendReply.bind(node.server);
+    node.server.sendReply = ((...args: Parameters<EpConnection["sendReply"]>) => {
+      replies.push(args[0]);
+      return sendReply(...args);
+    }) as EpConnection["sendReply"];
 
-    const items: unknown[] = [];
-    for await (const item of node.client.invokeStream(StreamMode.Pull, node.id, node.fn("items"))) items.push(item);
-    expect(items).toHaveLength(1);
-    expect((items[0] as QuantizedTensor).Width).toBe(3);
+    // The node sends each of them; it is the receiver that refuses ("validation on receipt").
+    node.quantizer.result = broken();
+    await failure(node.remote.nested());
+    expect(replies).toEqual([EpPacketReply.Completed]);
+    // An argument: nothing throws on the caller, and the node answers.
+    expect(await failure(node.remote.take([broken()]))).toMatchObject(refusal(BROKEN));
+    // A property value and an event with the record inside are stored and sent.
+    node.quantizer.anything = [broken()];
+    node.quantizer.notes.emit([broken()]);
+    expect((node.quantizer.anything as unknown[])[0]).toBeInstanceOf(QuantizedTensor);
+
+    replies.length = 0;
+    const items = node.client.invokeStream(StreamMode.Pull, node.id, node.fn("items"));
+    await failure((async () => {
+      for await (const _ of items) void _;
+    })());
+    expect(replies).toContain(EpPacketReply.Chunk);
   });
 });
 
@@ -720,27 +791,167 @@ describe("validation on receipt", () => {
   });
 });
 
-describe("a relay", () => {
-  async function startRelay() {
-    const origin = await startNode();
-    const relayWarehouse = new Warehouse();
-    relayWarehouse.registerManager(new AllowAll(), true);
-    await relayWarehouse.put("sys", new MemoryStore());
-    await relayWarehouse.open();
-    const upstream = origin.client;
-    upstream.warehouse = relayWarehouse;
-    await relayWarehouse.put("sys/relay", upstream.getAttachedResource(origin.id)!);
-    const relayListener = await EpServer.listen({ port: 0, warehouse: relayWarehouse, allowUnauthorized: true });
-    const downstream = await EpConnection.connect(`ws://127.0.0.1:${relayListener.port}`);
-    open.unshift(async () => {
-      downstream.close();
-      await relayListener.close();
+describe("validation on receipt of a record inside another value", () => {
+  const good = (): QuantizedTensor => perChannel(2, 3);
+
+  for (const [where, wrap] of CONTAINERS) {
+    it(`refuses a record in ${where} at every request boundary`, async () => {
+      const node = await startNode();
+
+      // An argument: the function is not called.
+      expect(await failure(node.remote.take(wrap(broken())))).toMatchObject(refusal(BROKEN));
+      expect(node.quantizer.received).toHaveLength(0);
+      // A value written by SetProperty: nothing is stored.
+      expect(await failure(node.client.set(node.id, node.prop("anything"), wrap(broken())))).toMatchObject(
+        refusal(BROKEN),
+      );
+      expect(node.quantizer.anything).toBeNull();
+      // A reply: it fails its request locally. The node sent it, since it checks the top level only.
+      node.quantizer.result = wrap(broken());
+      expect(await failure(node.remote.wrapped())).toMatchObject(refusal(BROKEN));
+
+      // The same value with a record that passes goes through each of them.
+      expect(await node.remote.take(wrap(good()))).toBe(1);
+      expect(node.quantizer.received).toHaveLength(1);
+      // (A record of the client's definition is decoded as a plain object at the node, which
+      // cannot publish it to its subscribers: it is left out of this step.)
+      if (!where.includes("record")) {
+        await node.client.set(node.id, node.prop("anything"), wrap(good()));
+        expect(node.quantizer.anything).not.toBeNull();
+      }
+      node.quantizer.result = wrap(good());
+      expect(await node.remote.wrapped()).toBeTruthy();
     });
-    await waitFor(() => relayListener.connections.size === 1 && [...relayListener.connections][0].isAuthenticated, "the relay's end");
-    const viaRelay = (await downstream.get("sys/relay")) as unknown as QuantizerProxy;
-    return { origin, downstream, viaRelay };
+
+    it(`drops a PropertyModified and an event with a record in ${where}, and fails the attach`, async () => {
+      const node = await startNode();
+      const requests = watchRequests(node.client);
+      const changes: unknown[] = [];
+      const occurrences: unknown[] = [];
+      node.remote.on(":anything", (value) => changes.push(value));
+      node.remote.on("notes", (value) => occurrences.push(value));
+
+      node.quantizer.anything = wrap(broken());
+      node.quantizer.notes.emit(wrap(broken()));
+      node.quantizer.notes.emit("after");
+      await waitFor(() => occurrences.length === 1, "the next event");
+      await sleep(20);
+      expect(occurrences).toEqual(["after"]);
+      expect(changes).toHaveLength(0);
+      expect(node.remote.anything).toBeNull();
+      expect(requests).not.toContain(EpPacketRequest.ReattachResource);
+
+      // The next value that passes is applied.
+      node.quantizer.anything = wrap(good());
+      await waitFor(() => changes.length === 1, "the next value");
+
+      // A new client cannot attach while the property holds the record. It has no class for
+      // the application's record, which it decodes as a plain object, and walks all the same.
+      node.quantizer.anything = wrap(broken());
+      const second = await EpConnection.connect(`ws://127.0.0.1:${node.listener.port}`, new Warehouse());
+      open.unshift(async () => second.close());
+      const typeDef = node.warehouse.getTypeDef(Quantizer);
+      expect(await failure(second.attach(node.id, typeDef))).toMatchObject(refusal(BROKEN));
+    });
+
+    it(`ends a stream with the error of an item that has a record in ${where}`, async () => {
+      const node = await startNode();
+      node.quantizer.result = wrap(broken());
+      const items: unknown[] = [];
+      const error = await failure(
+        (async () => {
+          for await (const item of node.client.invokeStream(StreamMode.Pull, node.id, node.fn("anyItems")))
+            items.push(item);
+        })(),
+      );
+      expect(error).toMatchObject(refusal(BROKEN));
+      expect(items).toEqual(["first"]);
+
+      node.quantizer.result = wrap(good());
+      items.length = 0;
+      for await (const item of node.client.invokeStream(StreamMode.Pull, node.id, node.fn("anyItems"))) items.push(item);
+      expect(items).toHaveLength(3);
+    });
   }
 
+  it("ends a stream with the error of an item that is itself a record", async () => {
+    const node = await startNode();
+    node.quantizer.result = unchecked(broken());
+    const items: unknown[] = [];
+    const error = await failure(
+      (async () => {
+        for await (const item of node.client.invokeStream(StreamMode.Pull, node.id, node.fn("items"))) items.push(item);
+      })(),
+    );
+    expect(error).toMatchObject(refusal(BROKEN));
+    expect(items).toHaveLength(0);
+  });
+
+  it("gives the message of the first record in the order of the bytes", async () => {
+    const node = await startNode();
+    const other = new QuantizedTensor({ Scale: null, Values: bits(TruIdentifier.Int8, [3], [1, 2, 3]) });
+    expect(await failure(node.remote.take([perChannel(2, 3), [other], broken()]))).toMatchObject(
+      refusal("QuantizedTensor `Scale` must not be null."),
+    );
+    expect(await failure(node.remote.take([broken(), [other]]))).toMatchObject(refusal(BROKEN));
+  });
+
+  it("walks a value only when the parser decoded a well-known record in its message", async () => {
+    const node = await startNode();
+    const validate = vi.spyOn(QuantizedTensor.prototype, "validate");
+    try {
+      const before = wellKnownRecordsDecoded();
+      expect(await node.remote.take([1, [2, 3], new Map([["k", "v"]])])).toBe(1);
+      expect(wellKnownRecordsDecoded()).toBe(before);
+      expect(validate).not.toHaveBeenCalled();
+      // One record in the message: the node's check of it, once, though it is two lists down.
+      expect(await node.remote.take([1, [perChannel(2, 3)]])).toBe(1);
+      expect(wellKnownRecordsDecoded()).toBe(before + 1);
+      expect(validate).toHaveBeenCalledTimes(1);
+    } finally {
+      validate.mockRestore();
+    }
+  });
+
+  it("leaves a record inside a value unchecked at a relay, and checks it at the node and the caller", async () => {
+    const { origin, viaRelay } = await startRelay();
+    const validate = vi.spyOn(QuantizedTensor.prototype, "validate");
+    try {
+      expect(await failure(viaRelay.take([broken()]))).toMatchObject(refusal(BROKEN));
+      expect(origin.quantizer.received).toHaveLength(0);
+      expect(validate).toHaveBeenCalledTimes(1);
+
+      validate.mockClear();
+      origin.quantizer.result = [broken()];
+      expect(await failure(viaRelay.wrapped())).toMatchObject(refusal(BROKEN));
+      expect(validate).toHaveBeenCalledTimes(1);
+    } finally {
+      validate.mockRestore();
+    }
+  });
+});
+
+async function startRelay() {
+  const origin = await startNode();
+  const relayWarehouse = new Warehouse();
+  relayWarehouse.registerManager(new AllowAll(), true);
+  await relayWarehouse.put("sys", new MemoryStore());
+  await relayWarehouse.open();
+  const upstream = origin.client;
+  upstream.warehouse = relayWarehouse;
+  await relayWarehouse.put("sys/relay", upstream.getAttachedResource(origin.id)!);
+  const relayListener = await EpServer.listen({ port: 0, warehouse: relayWarehouse, allowUnauthorized: true });
+  const downstream = await EpConnection.connect(`ws://127.0.0.1:${relayListener.port}`);
+  open.unshift(async () => {
+    downstream.close();
+    await relayListener.close();
+  });
+  await waitFor(() => relayListener.connections.size === 1 && [...relayListener.connections][0].isAuthenticated, "the relay's end");
+  const viaRelay = (await downstream.get("sys/relay")) as unknown as QuantizerProxy;
+  return { origin, downstream, viaRelay };
+}
+
+describe("a relay", () => {
   it("forwards a record it passes through unchecked; the node that binds it, and the caller, check it", async () => {
     const { origin, downstream, viaRelay } = await startRelay();
     // Who refused: the origin answering an error, or the caller failing a reply it was sent.

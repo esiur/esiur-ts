@@ -14,6 +14,7 @@ import { u8, u16, u32, u64 } from "./widths.js";
 import { compose, composeInternal, composeLeased, joinItems, parseAsync, parseAsyncTdu } from "./Codec.js";
 import * as D from "./DataDeserializer.js";
 import { ensureCollectionCount, ensureRemoteCollectionCount, ensureRemotePacketSize } from "./ParserGuard.js";
+import { wellKnownRecordsDecoded } from "./wellKnown.js";
 import { EpPacketRequest } from "../net/packets/EpPacketRequest.js";
 
 // Tensors above the limits as arguments and return values (docs/tensor-arguments.md): the
@@ -122,6 +123,11 @@ export interface CallRequestRead {
   leases: LeaseRef[];
   /** `Deadline`: the milliseconds from the arrival of the request; `null` for none. */
   deadline: number | null;
+  /**
+   * The parser's note: it decoded a well-known record while the request was read, so the
+   * arguments may hold one at any depth (docs/tensor-quantized.md, "Validation").
+   */
+  wellKnown: boolean;
 }
 
 /** A `Leased` reply as {@link readLeasedReply} reads it. */
@@ -130,6 +136,8 @@ export interface LeasedReplyRead {
   value: unknown;
   /** The leased values in the order of their heads in the bytes; at least one. */
   leases: LeaseRef[];
+  /** The parser's note: it decoded a well-known record while the reply was read. */
+  wellKnown: boolean;
 }
 
 /**
@@ -407,6 +415,7 @@ export async function readCallRequest(
   options: CallRequestReadOptions,
 ): Promise<CallRequestRead> {
   const { warehouse = null, resolver, requestSequence = null } = options;
+  const decodedBefore = wellKnownRecordsDecoded();
   const { items } = await listItems(data, offset, options);
   if (items.length < targetCount + 2) throw new CallValueError(LeaseErrors.callItems(items.length, targetCount + 2));
 
@@ -431,7 +440,14 @@ export async function readCallRequest(
 
   const args = await readArguments(items[targetCount], counter, options);
   counter.check();
-  return { target, form: args.form, arguments: args.value, leases: counter.leases, deadline };
+  return {
+    target,
+    form: args.form,
+    arguments: args.value,
+    leases: counter.leases,
+    deadline,
+    wellKnown: wellKnownRecordsDecoded() !== decodedBefore,
+  };
 }
 
 /**
@@ -448,6 +464,7 @@ export async function readLeasedReply(
   options: CallReadOptions,
 ): Promise<LeasedReplyRead> {
   const { warehouse = null, resolver, requestSequence = null } = options;
+  const decodedBefore = wellKnownRecordsDecoded();
   const { items } = await listItems(data, offset, options);
   if (items.length < 2) throw new CallValueError(LeaseErrors.callItems(items.length, 2));
 
@@ -458,7 +475,7 @@ export async function readLeasedReply(
   );
   if (counter.count === 0) throw new CallValueError(LeaseErrors.noHead);
   counter.check();
-  return { value, leases: counter.leases };
+  return { value, leases: counter.leases, wellKnown: wellKnownRecordsDecoded() !== decodedBefore };
 }
 
 // ---- composing -------------------------------------------------------------------

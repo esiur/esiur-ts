@@ -208,6 +208,28 @@ describe("cross-language large tensors: TS client ↔ C# Esiur server", () => {
     }
   });
 
+  it("writes an empty region, which the node gives a revision and tells both clients", async () => {
+    const writer = await attach();
+    const reader = await attach(0);
+    try {
+      await writer.probe.reset();
+      await writer.probe.loadTensor("weights");
+      const sum = await writer.probe.checksum();
+      await waitFor(() => checksum(writer.probe.weights) === sum, "the writer's copy after the reset");
+      const age = writer.probe.getAge("weights");
+
+      const revision = await writer.probe.setRegion("weights", [7, 0], Tensor.zeros(t.f32, [0, Columns]));
+      expect(revision).toBeGreaterThan(age);
+      await waitFor(() => writer.probe.getAge("weights") === revision, "the writer's notification");
+      await waitFor(() => reader.probe.getAge("weights") === revision, "the reader's notification");
+      for (const { probe } of [writer, reader]) expect(checksum(probe.weights)).toBe(sum);
+      expect(await writer.probe.checksum()).toBe(sum);
+    } finally {
+      writer.client.close();
+      reader.client.close();
+    }
+  });
+
   it("loses a conditional write against another modification, and succeeds on retry", async () => {
     const { client, probe } = await attach();
     try {

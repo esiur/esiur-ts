@@ -19,6 +19,7 @@ import { TypeDefKind, type ITypeDef } from "./types/ITypeDef.js";
 import {
   arrivedOutsideIntegerDeclaration,
   isWellKnownTypeDef,
+  noteWellKnownRecord,
   noteWireField,
   type WireFieldNote,
 } from "./wellKnown.js";
@@ -369,6 +370,7 @@ function recordParser(tdu: ParsedTdu, typeDef: ITypeDef, warehouse: unknown): ob
   for (let i = 0; i < typeDef.properties.length; i++)
     typeDef.setProperty(instance, typeDef.properties[i].name, values[i]);
   for (const [name, note] of notes) noteWireField(instance, name, note);
+  if (wellKnown) noteWellKnownRecord();
   return instance;
 }
 
@@ -786,6 +788,7 @@ async function recordParserAsync(
   for (let i = 0; i < typeDef.properties.length; i++)
     typeDef.setProperty(instance, typeDef.properties[i].name, values[i]);
   for (const [name, note] of notes) noteWireField(instance, name, note);
+  if (wellKnown) noteWellKnownRecord();
   return instance;
 }
 
