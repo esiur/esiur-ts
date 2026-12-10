@@ -39,7 +39,7 @@ public static class QuantizedClient
             throw new InvalidOperationException("The Float8E5M2 property did not arrive as its bits.");
 
         // The QuantizedTensor property: the first example under "Bytes".
-        if (Property("weights") is not QuantizedTensor weights || weights.Axis != 0
+        if (Property("weights") is not QuantizedTensor weights || weights.Blocks is not [1, 0]
             || !weights.Dequantize().ToArray().SequenceEqual(new[] { 0.5f, -1f, 1.5f, -1f, 1.25f, -1.5f }))
             throw new InvalidOperationException("The QuantizedTensor property did not arrive.");
         Console.WriteLine("ESIUR-DOTNET-QUANTIZED-PROPERTIES-OK");
@@ -53,19 +53,19 @@ public static class QuantizedClient
         if (await probe._Invoke(Function("negateAndDouble"), new object[] { e4m3 }) is not QuantizedTensor e4m3Result
             || e4m3Result.Values is not Tensor<Float8E4M3> e4m3Values
             || !e4m3Values.ToArray().Select(x => x.Bits).SequenceEqual(new byte[] { 0xB8, 0xFF, 0x00, 0xFE, 0x81 })
-            || !e4m3Result.Scale!.ToArray().SequenceEqual(new[] { 0.5f }) || e4m3Result.Axis != null)
+            || !((Tensor<float>)e4m3Result.Scale!).ToArray().SequenceEqual(new[] { 0.5f }) || e4m3Result.Blocks != null)
             throw new InvalidOperationException("The Float8E4M3 record did not come back negated and doubled.");
 
         var e5m2 = new QuantizedTensor
         {
-            Axis = 1,
+            Blocks = QuantizedTensor.PerAxis(2, 1),
             Scale = new Tensor<float>(new[] { 0.5f, 3f, 0.125f, 7f, 1.5f }, 5),
             Values = new Tensor<Float8E5M2>(new byte[] { 0x3C, 0x7E, 0x80, 0x7B, 0x01 }.Select(Float8E5M2.FromBits).ToArray(), 1, 5),
         };
         if (await probe._Invoke(Function("negateAndDouble"), new object[] { e5m2 }) is not QuantizedTensor e5m2Result
             || e5m2Result.Values is not Tensor<Float8E5M2> e5m2Values
             || !e5m2Values.ToArray().Select(x => x.Bits).SequenceEqual(new byte[] { 0xBC, 0xFE, 0x00, 0xFB, 0x81 })
-            || !e5m2Result.Scale!.ToArray().SequenceEqual(new[] { 1f, 6f, 0.25f, 14f, 3f }) || e5m2Result.Axis != 1)
+            || !((Tensor<float>)e5m2Result.Scale!).ToArray().SequenceEqual(new[] { 1f, 6f, 0.25f, 14f, 3f }) || e5m2Result.Blocks is not [0, 1])
             throw new InvalidOperationException("The Float8E5M2 record did not come back negated and doubled.");
         Console.WriteLine("ESIUR-DOTNET-QUANTIZED-FP8-OK");
 
@@ -75,7 +75,7 @@ public static class QuantizedClient
         var columns = 64;
         var perChannel = new QuantizedTensor
         {
-            Axis = 0,
+            Blocks = QuantizedTensor.PerAxis(2, 0),
             Scale = new Tensor<float>(Enumerable.Range(0, rows).Select(i => 1f / (i + 1)).ToArray(), rows),
             Values = new Tensor<sbyte>(Enumerable.Range(0, rows * columns).Select(i => (sbyte)(i % 255 - 127)).ToArray(), rows, columns),
         };
@@ -87,7 +87,7 @@ public static class QuantizedClient
             || channels.Values is not Tensor<sbyte> channelValues
             || !channelValues.Shape.ToArray().SequenceEqual(new[] { rows, columns })
             || !channelValues.ToArray().SequenceEqual(((Tensor<sbyte>)perChannel.Values).ToArray())
-            || !channels.Scale!.ToArray().SequenceEqual(perChannel.Scale.ToArray().Select(x => x * 2)))
+            || !((Tensor<float>)channels.Scale!).ToArray().SequenceEqual(((Tensor<float>)perChannel.Scale).ToArray().Select(x => x * 2)))
             throw new InvalidOperationException("The leased per-channel record did not come back.");
         if (connection.GetRuntimeMetrics().ReceivedRequests <= requestsBefore)
             throw new InvalidOperationException("The per-channel argument was not leased: the node read nothing from this client.");

@@ -86,8 +86,44 @@ export interface LeaseHost {
  */
 export type LeaseOwnership = { readonly call: object } | { readonly idle: true };
 
+/**
+ * Which tensors an owner copies when it leases them (docs/tensor-arguments.md, "LeaseCopies"). A
+ * lease is a snapshot: every read of it gives the bytes the tensor had when it was registered.
+ *
+ * - `None`: every lease serves the owner's tensor by reference. A statement by the operator
+ *   that no function of this node returns a tensor that anything else can change.
+ * - `Results` (the default): a result lease is copied when it is registered; an argument lease
+ *   serves the caller's own tensor by reference, and ends with the call.
+ * - `All`: argument leases are copied too.
+ */
+export const LeaseCopies = {
+  None: "none",
+  Results: "results",
+  All: "all",
+} as const;
+export type LeaseCopies = (typeof LeaseCopies)[keyof typeof LeaseCopies];
+
+/**
+ * The setting from what an option gives: one of the three values, or the boolean of the first
+ * previews, where `true` is `All` and `false` is `None`.
+ *
+ * @throws RangeError for any other value
+ */
+export function leaseCopiesOf(value: LeaseCopies | boolean): LeaseCopies {
+  if (value === true) return LeaseCopies.All;
+  if (value === false) return LeaseCopies.None;
+  if (value === LeaseCopies.None || value === LeaseCopies.Results || value === LeaseCopies.All) return value;
+  throw new RangeError(`leaseCopies is "none", "results" or "all", not ${String(value)}.`);
+}
+
 /** Options of {@link ConnectionLeases.registerOwnedLeases}. */
 export interface OwnedLeaseOptions {
+  /**
+   * Tensors among the sources that the library made itself while it converted the value to
+   * send, such as the tensor of a list returned where a tensor is declared: the conversion is
+   * the copy, and they are not copied again.
+   */
+  converted?: ReadonlySet<Tensor | RaggedTensor>;
   /**
    * The connection whose `maximumLeases` the leases count against, when it is not this one: a
    * relay's forwarding lease counts against the downstream connection that caused it.
@@ -504,9 +540,10 @@ export class ConnectionLeases {
   /**
    * Registers leases this side owns, before the message naming them is queued, since a read
    * can arrive as soon as the head has (docs/tensor-arguments.md, "Sender: head or inline"). A
-   * source is a tensor, kept by reference unless `leaseCopies` is set, or a handle this side
-   * holds on another connection (a relay's forwarding lease). Either all are registered or
-   * none.
+   * source is a tensor, copied or kept by reference as `leaseCopies` says (a result lease is
+   * copied by default, an argument lease is not), or a handle this side holds on another
+   * connection (a relay's forwarding lease), which holds no elements. Either all are registered
+   * or none.
    *
    * @returns the lease ids, in the order of `sources`
    * @throws RemoteParserLimitException when the leases would pass `maximumLeasedBytes`,
@@ -570,13 +607,17 @@ export class ConnectionLeases {
           `maximumLeases (${maximumLeases}).`,
       );
 
-    // A copy is made once, when the lease is created (docs/tensor-arguments.md, "LeaseCopies"),
-    // and every copy before any table changes: one that fails leaves nothing registered.
-    // A ragged value is copied whole, offsets and elements.
+    // A lease is a snapshot (docs/tensor-arguments.md, "LeaseCopies"): a result lease is copied
+    // unless the setting is `none`, an argument lease only when it is `all`. The copy is made
+    // once, when the lease is created, and every copy before any table changes: one that fails
+    // leaves nothing registered. A ragged value is copied whole, offsets and elements. A tensor
+    // the library made while converting the value is already a copy.
+    const mode = leaseCopiesOf(connection.leaseCopies);
+    const copied = mode === LeaseCopies.All || (mode === LeaseCopies.Results && idle);
     const copies = sources.map((source) =>
       source instanceof TensorLease
         ? null
-        : !connection.leaseCopies
+        : !copied || options.converted?.has(source)
           ? source
           : source instanceof RaggedTensor
             ? source.copy()

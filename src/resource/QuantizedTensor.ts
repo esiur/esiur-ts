@@ -12,7 +12,7 @@ import { TruTensor } from "../data/Tru.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
 import { Int128 } from "../data/Int128.js";
 import { UInt128 } from "../data/UInt128.js";
-import { QUANTIZED_TENSOR_TYPEDEF_ID, registerWellKnownClass } from "../data/wellKnown.js";
+import { QUANTIZED_TENSOR_TYPEDEF_ID, registerWellKnownClass, wireFieldNote } from "../data/wellKnown.js";
 import type { LeaseRef } from "../data/LeaseRef.js";
 import type { TensorLease } from "../protocol/EpConnectionLeases.js";
 
@@ -34,6 +34,14 @@ export const QuantizedPacking = {
 
 const PACKING_NAMES: readonly string[] = ["none", "Int4", "UInt4", "Float4E2M1"];
 
+/** The element types `Scale` may have (rule 3 of "Validation"). */
+const SCALE_ELEMENTS: ReadonlySet<TruIdentifier> = new Set([
+  TruIdentifier.Float16,
+  TruIdentifier.BFloat16,
+  TruIdentifier.Float32,
+  TruIdentifier.Float64,
+]);
+
 /** The element types `Values` may have (rule 1 of "Validation"). */
 const QUANTIZED_ELEMENTS: ReadonlySet<TruIdentifier> = new Set([
   TruIdentifier.Int8,
@@ -54,8 +62,7 @@ export type QuantizedTensorField = Tensor | TensorLease | LeaseRef | null;
 
 /** The fields of a {@link QuantizedTensor}, for its constructor. */
 export interface QuantizedTensorInit {
-  Axis?: number | null;
-  BlockSize?: number;
+  Blocks?: readonly number[] | null;
   Packing?: number;
   Scale?: QuantizedTensorField;
   Values?: QuantizedTensorField;
@@ -81,10 +88,10 @@ function headOf(field: unknown): TensorHead | null {
 }
 
 /**
- * The element and shape of a field: `null` for a `Null` field, a string naming anything else
- * that is not a tensor.
+ * The element and shape of a field: `null` for a `Null` field, the descriptor of a ragged value
+ * as a string, and `undefined` for anything else that is not a tensor.
  */
-function shapeOf(field: unknown): FieldShape | null | string {
+function shapeOf(field: unknown): FieldShape | null | string | undefined {
   if (field === null || field === undefined) return null;
   // A ragged value arrives from the wire in a `Dynamic` field, and is named by its descriptor,
   // the same in every library (docs/tensor-ragged.md, "Inside other values").
@@ -98,11 +105,8 @@ function shapeOf(field: unknown): FieldShape | null | string {
     const head = headOf(field);
     // A ragged head is named as the ragged value it stands for, not by its values tensor.
     if (head?.ragged) return head.toString();
-    if (!head) {
-      if (typeof field !== "object") return typeof field;
-      const name = (field as { constructor?: { name?: string } }).constructor?.name;
-      return name && name !== "Object" ? name : typeof field;
-    }
+    // Any other value has no name that is the same in every library: the message has no tail.
+    if (!head) return undefined;
     element = head.element;
     shape = head.shape;
   }
@@ -132,55 +136,81 @@ function fail(message: string): never {
 
 /** The integer fields of a record after rule 0, as plain numbers. */
 interface IntegerFields {
-  readonly axis: number | null;
-  readonly blockSize: number;
+  readonly blocks: readonly number[] | null;
   readonly packing: number;
   readonly width: number;
 }
 
-/** A value that is not an integer, named by its text (rule 0 pins no text for it). */
-function describeValue(value: unknown): string {
-  try {
-    return String(value);
-  } catch {
-    return typeof value;
-  }
+const UINT32_MAXIMUM = 4294967295;
+
+/** The value as an integer, by value: a `number`, a `bigint`, an `Int128` or a `UInt128`. */
+function integerOf(value: unknown): bigint | null {
+  if (typeof value === "number") return Number.isInteger(value) ? BigInt(value) : null;
+  if (typeof value === "bigint") return value;
+  if (value instanceof Int128 || value instanceof UInt128) return value.value;
+  return null;
 }
 
 /**
- * Rule 0 for one field: the value, whatever type it was decoded as, is an integer from 0 to
- * `maximum` (`Null` too where `nullable`). A `number`, a `bigint`, and an `Int128` or `UInt128`
- * pass by value; the result is a plain number.
+ * Rule 0 for `Packing` or `Width`: the field was sent as an integer type and its value is from 0
+ * to `maximum`. An integer out of range is named in decimal; anything else (a float, a decimal,
+ * a `Bool`, a string, `Null`) gets the message with no tail, the same in every library. The wire
+ * type is judged first, so a float is never named, whatever its value.
  */
-function integerField(name: string, value: unknown, maximum: number, nullable: boolean): number | null {
-  const range = `${nullable ? "null or " : ""}an integer from 0 to ${maximum}`;
-  if (value === null || value === undefined) {
-    if (nullable) return null;
-    fail(`\`${name}\` must be ${range}, not Null.`);
-  }
-  let integer: bigint | null = null;
-  if (typeof value === "number") {
-    if (Number.isInteger(value)) integer = BigInt(value);
-  } else if (typeof value === "bigint") {
-    integer = value;
-  } else if (value instanceof Int128 || value instanceof UInt128) {
-    integer = value.value;
-  }
-  if (integer !== null && integer >= 0n && integer <= BigInt(maximum)) return Number(integer);
-  fail(`\`${name}\` must be ${range}, not ${integer !== null ? integer.toString() : describeValue(value)}.`);
+function integerField(record: QuantizedTensor, name: "Packing" | "Width", maximum: number): number {
+  const value = (record as unknown as { [name: string]: unknown })[name];
+  const integer = wireFieldNote(record, name) ? null : integerOf(value);
+  if (integer === null) fail(`\`${name}\` must be an integer from 0 to ${maximum}.`);
+  if (integer < 0n || integer > BigInt(maximum))
+    fail(`\`${name}\` must be an integer from 0 to ${maximum}, not ${integer.toString()}.`);
+  return Number(integer);
 }
 
 /**
- * Rule 0 of "Validation": `Axis`, `BlockSize`, `Packing` and `Width` in that order, by value, so a
- * field a peer sent as another integer type passes when its value is in range.
+ * Rule 0 for `Blocks`: `Null`, or a list sent as a typed list of an integer type whose items are
+ * from 0 to 4294967295. Every failure has the one message.
+ */
+function blocksField(record: QuantizedTensor): readonly number[] | null {
+  const value: unknown = record.Blocks;
+  if (value === null || value === undefined) return null;
+  const refuse = (): never => fail(`\`Blocks\` must be null or a list of integers from 0 to ${UINT32_MAXIMUM}.`);
+  if (wireFieldNote(record, "Blocks")) refuse();
+  const list =
+    Array.isArray(value) ||
+    (ArrayBuffer.isView(value) &&
+      !(value instanceof DataView) &&
+      !(value instanceof Float32Array) &&
+      !(value instanceof Float64Array));
+  if (!list) refuse();
+  const blocks: number[] = [];
+  for (const item of Array.from(value as ArrayLike<unknown>)) {
+    const integer = integerOf(item);
+    if (integer === null || integer < 0n || integer > BigInt(UINT32_MAXIMUM)) refuse();
+    blocks.push(Number(integer));
+  }
+  return blocks;
+}
+
+/**
+ * Rule 0 of "Validation": `Packing`, `Width` and `Blocks` in that order. A decoded field is
+ * judged by the type it was sent as, which the record parser noted, then by value; a field set
+ * in code by value alone, since a TypeScript number has no type.
  */
 function integerFields(record: QuantizedTensor): IntegerFields {
-  const fields = record as unknown as { [name: string]: unknown };
-  const axis = integerField("Axis", fields.Axis, 255, true);
-  const blockSize = integerField("BlockSize", fields.BlockSize, 4294967295, false)!;
-  const packing = integerField("Packing", fields.Packing, 255, false)!;
-  const width = integerField("Width", fields.Width, 4294967295, false)!;
-  return { axis, blockSize, packing, width };
+  const packing = integerField(record, "Packing", 255);
+  const width = integerField(record, "Width", UINT32_MAXIMUM);
+  const blocks = blocksField(record);
+  return { blocks, packing, width };
+}
+
+/**
+ * The shape `Scale` has for these blocks of the logical shape: every dimension whose block is 0
+ * dropped, and `ceil(D[d] / Blocks[d])` in each that is left. `null` blocks give rank 0.
+ */
+function scaleShapeOf(logical: readonly number[], blocks: readonly number[] | null): number[] {
+  const shape: number[] = [];
+  if (blocks) logical.forEach((size, d) => blocks[d] !== 0 && shape.push(Math.ceil(size / blocks[d])));
+  return shape;
 }
 
 /** A reader of a tensor's elements as numbers, every element type widened exactly. */
@@ -226,24 +256,29 @@ function float4E2M1ToNumber(code: number): number {
  *
  * The fields are named as on the wire and declared in the order of the definition, which is
  * frozen at 4.0: a later form is a new definition with a new id, never a change to this one. The
- * class has no other own property, so `JSON.stringify` writes exactly the seven keys.
+ * class has no other own property, so `JSON.stringify` writes exactly the six keys.
  *
  * A record is checked by {@link validate} where a value meets a member, never by the parser, and
  * it is not copied when it is set: it must not be changed in place afterwards.
  *
- * A decoded record keeps its fields as the wire gave them: a peer may send `BlockSize` as a
- * `UInt64` (a `bigint` here), `Packing` as an `Int16`, or `Null` in a field the definition does
- * not make nullable. Rule 0 of {@link validate} checks them by value, and the helpers read them
- * as plain numbers only after it.
+ * A decoded record keeps its fields as the wire gave them: a peer may send `Width` as a `UInt64`
+ * (a `bigint` here), `Packing` as an `Int16`, or `Null` in a field the definition does not make
+ * nullable. Rule 0 of {@link validate} checks them by the type they were sent as, then by value,
+ * and the helpers read them as plain numbers only after it.
  */
 export class QuantizedTensor extends Record {
-  /** The dimension of the logical shape the scale runs along; `null` when the scale is per tensor. */
-  Axis: number | null = null;
-  /** Elements per block along `Axis` for blocked quantization; 0 when not blocked. */
-  BlockSize = 0;
+  /**
+   * One item per dimension of the logical shape: the elements one scale covers along that
+   * dimension, or 0 when one scale covers all of it. `null` when the scale is per tensor.
+   */
+  Blocks: readonly number[] | null = null;
   /** How `Values` is packed ({@link QuantizedPacking}); 0 when it is not. */
   Packing = 0;
-  /** The scale: a `Float32` tensor of rank 0 (per tensor), 1 (per axis) or the logical rank (blocked). */
+  /**
+   * The scale: a tensor of `Float16`, `BFloat16`, `Float32` or `Float64` with one element per
+   * block: the logical shape without the dimensions whose block is 0, and
+   * `ceil(D[d] / Blocks[d])` in each of the others.
+   */
   Scale: QuantizedTensorField = null;
   /** The quantized values: a tensor of `Int8`, `UInt8`, `Int16`, `UInt16`, `Int32` or an FP8 type. */
   Values: QuantizedTensorField = null;
@@ -254,8 +289,7 @@ export class QuantizedTensor extends Record {
 
   constructor(init: QuantizedTensorInit = {}) {
     super();
-    if (init.Axis !== undefined) this.Axis = init.Axis;
-    if (init.BlockSize !== undefined) this.BlockSize = init.BlockSize;
+    if (init.Blocks !== undefined) this.Blocks = init.Blocks;
     if (init.Packing !== undefined) this.Packing = init.Packing;
     if (init.Scale !== undefined) this.Scale = init.Scale;
     if (init.Values !== undefined) this.Values = init.Values;
@@ -264,23 +298,50 @@ export class QuantizedTensor extends Record {
   }
 
   /**
+   * The `Blocks` of a per-axis record: one scale per element along `axis` of a logical shape of
+   * `rank` dimensions, 1 at `axis` and 0 elsewhere. `Scale` then has rank 1 and the size of that
+   * dimension. A per-tensor record has `Blocks` `null`.
+   *
+   * @throws RangeError `Axis 3 is outside rank 2.`
+   */
+  static perAxis(rank: number, axis: number): number[] {
+    return QuantizedTensor.blocked(rank, axis, 1).map((block, d) => (d === axis ? block : 0));
+  }
+
+  /**
+   * The `Blocks` of a record blocked along one axis: one scale per `blockSize` elements along
+   * `axis` and per element along every other dimension, `blockSize` at `axis` and 1 elsewhere.
+   * `Scale` then has the logical shape except at `axis`, where it is `ceil(D / blockSize)`.
+   *
+   * @throws RangeError `Axis 3 is outside rank 2.`
+   * @throws RangeError `Block size 0 is not from 1 to 4294967295.`
+   */
+  static blocked(rank: number, axis: number, blockSize: number): number[] {
+    if (!Number.isInteger(axis) || axis < 0 || axis >= rank) throw new RangeError(`Axis ${axis} is outside rank ${rank}.`);
+    if (!Number.isInteger(blockSize) || blockSize < 1 || blockSize > UINT32_MAXIMUM)
+      throw new RangeError(`Block size ${blockSize} is not from 1 to ${UINT32_MAXIMUM}.`);
+    return Array.from({ length: rank }, (_, d) => (d === axis ? blockSize : 1));
+  }
+
+  /**
    * Checks the record by the rules of "Validation", in their order, from the element types and
-   * shapes alone: no element is read. Rule 0 comes first: `Axis` (`null` or 0 to 255),
-   * `BlockSize` (0 to 4294967295), `Packing` (0 to 255) and `Width` (0 to 4294967295) hold
-   * integers in range, of whatever integer type they were decoded as. A field that is a
-   * `TensorLease` or a `LeaseRef` is checked by the element and shape of its head. For a packing code this library does not know, the
-   * check is reduced to rule 1, `Values` of `UInt8` with rank 1 or more, `Width` 0 only for an
-   * empty last dimension, and rule 3.
+   * shapes alone: no element is read. Rule 0 comes first: `Packing` (0 to 255), `Width` (0 to
+   * 4294967295) and `Blocks` (`null` or a list of integers from 0 to 4294967295) hold integers,
+   * sent as integer types. A field that is a `TensorLease` or a `LeaseRef` is checked by the
+   * element and shape of its head. For a packing code this library does not know, the check is
+   * reduced to rule 1, `Values` of `UInt8` with rank 1 or more, `Width` 0 only for an empty last
+   * dimension, and rule 3.
    *
    * @throws QuantizedTensorError with the message of the first rule that fails
    */
   validate(): void {
-    // Rule 0: the integer fields, whatever integer type they were decoded as.
-    const { axis, blockSize, packing, width } = integerFields(this);
+    // Rule 0: the integer fields, by the type they were sent as and then by value.
+    const { blocks, packing, width } = integerFields(this);
 
     // Rule 1: the element of Values.
     const values = shapeOf(this.Values);
     if (values === null) fail("`Values` must be a tensor of a quantized element type, not Null.");
+    if (values === undefined) fail("`Values` must be a tensor of a quantized element type.");
     if (typeof values === "string") fail(`\`Values\` must be a tensor of a quantized element type, not ${values}.`);
     if (!QUANTIZED_ELEMENTS.has(values.element))
       fail(`\`Values\` must be a tensor of a quantized element type, not ${TruIdentifier[values.element]}.`);
@@ -305,35 +366,25 @@ export class QuantizedTensor extends Record {
       fail(`\`Width\` must be 0 without a packing, not ${width}.`);
     }
 
-    // Rule 3: a scale, and an axis inside the values.
+    // Rule 3: a scale of a floating element, and a block for each dimension.
     const scale = shapeOf(this.Scale);
+    const elements = "Float16, BFloat16, Float32 or Float64";
     if (scale === null) fail("`Scale` must not be null.");
-    if (typeof scale === "string") fail(`\`Scale\` must be a tensor of Float32, not ${scale}.`);
-    // The field is declared Tensor<Float32>; a scale of another element, which only a record built
-    // in code can hold, is refused with the same message rather than widened unrounded.
-    if (scale.element !== TruIdentifier.Float32) fail(`\`Scale\` must be a tensor of Float32, not ${scale.text}.`);
-    if (axis !== null && axis >= logical.length)
-      fail(`\`Axis\` ${axis} is outside values of rank ${logical.length}.`);
+    if (scale === undefined) fail(`\`Scale\` must be a tensor of ${elements}.`);
+    if (typeof scale === "string") fail(`\`Scale\` must be a tensor of ${elements}, not ${scale}.`);
+    if (!SCALE_ELEMENTS.has(scale.element)) fail(`\`Scale\` must be a tensor of ${elements}, not ${scale.text}.`);
+    if (blocks !== null && blocks.length !== logical.length)
+      fail(`\`Blocks\` has ${blocks.length} items and the values have rank ${logical.length}.`);
 
     if (!known) return;
 
-    // Rule 4: the scale has one of the three forms, chosen by its rank and the block size.
-    if (scale.shape.length === 0) {
-      if (axis !== null || blockSize !== 0)
-        fail("`Scale` of rank 0 must have a null `Axis` and block size 0.");
-    } else if (axis === null) {
-      fail(`\`Scale\` of rank ${scale.shape.length} needs an \`Axis\`.`);
-    } else if (blockSize === 0) {
-      if (scale.shape.length !== 1 || scale.shape[0] !== logical[axis])
-        fail(`\`Scale\` is ${scale.text} and the values have ${logical[axis]} along axis ${axis}.`);
-    } else {
-      const needed = logical.map((size, i) => (i === axis ? Math.ceil(size / blockSize) : size));
-      if (!sameShape(scale.shape, needed))
-        fail(
-          `\`Scale\` is ${scale.text}; block size ${blockSize} on axis ${axis} of [${logical.join(",")}] ` +
-            `needs [${needed.join(",")}].`,
-        );
-    }
+    // Rule 4: one scale per block.
+    const needed = scaleShapeOf(logical, blocks);
+    if (!sameShape(scale.shape, needed))
+      fail(
+        `\`Scale\` is ${scale.text}; blocks ${blocks === null ? "null" : `[${blocks.join(",")}]`} of ` +
+          `[${logical.join(",")}] need [${needed.join(",")}].`,
+      );
 
     // Rule 5: the zero point.
     const zeroPoint = shapeOf(this.ZeroPoint);
@@ -349,7 +400,10 @@ export class QuantizedTensor extends Record {
           : values.element;
     if (
       zeroPoint !== null &&
-      (typeof zeroPoint === "string" || zeroPoint.element !== element || !sameShape(zeroPoint.shape, scale.shape))
+      (zeroPoint === undefined ||
+        typeof zeroPoint === "string" ||
+        zeroPoint.element !== element ||
+        !sameShape(zeroPoint.shape, scale.shape))
     )
       fail(
         `\`ZeroPoint\` must be null or a tensor of ${TruIdentifier[element]} with shape [${scale.shape.join(",")}].`,
@@ -367,7 +421,7 @@ export class QuantizedTensor extends Record {
    */
   dequantize(): Tensor {
     this.validate();
-    const { axis, blockSize, packing, width } = integerFields(this);
+    const { blocks, packing, width } = integerFields(this);
     if (packing >= PACKING_NAMES.length) throw new Error(`Packing ${packing} is not known here.`);
 
     const values = loaded(this.Values, "Values")!;
@@ -402,29 +456,26 @@ export class QuantizedTensor extends Record {
     const scaleAt = numbersOf(scale);
     const zeroAt = zeroPoint ? numbersOf(zeroPoint) : () => 0;
 
-    // Strides of the logical shape and of the scale, for j from i.
+    // j from i: the dimensions whose block is 0 dropped, floor(i[d] / Blocks[d]) in the others.
+    // Each kept dimension is [stride in the logical shape, size, block, stride in the scale].
     const rank = logical.length;
-    const strides = new Array<number>(rank);
-    for (let d = rank - 1, stride = 1; d >= 0; d--) {
-      strides[d] = stride;
-      stride *= logical[d];
-    }
-    const scaleShape = scale.shape;
-    const scaleStrides = new Array<number>(scaleShape.length);
-    for (let d = scaleShape.length - 1, stride = 1; d >= 0; d--) {
-      scaleStrides[d] = stride;
-      stride *= scaleShape[d];
-    }
-
-    const scaleIndex = (index: number): number => {
-      if (scaleShape.length === 0) return 0; // per tensor
-      const along = Math.floor(index / strides[axis!]) % logical[axis!];
-      if (blockSize === 0) return along; // per axis
-      let j = 0; // blocked: i with i[Axis] replaced by floor(i[Axis] / BlockSize)
-      for (let d = 0; d < rank; d++) {
-        const at = Math.floor(index / strides[d]) % logical[d];
-        j += (d === axis ? Math.floor(at / blockSize) : at) * scaleStrides[d];
+    const kept: Array<readonly [number, number, number, number]> = [];
+    if (blocks) {
+      const strides = new Array<number>(rank);
+      for (let d = rank - 1, stride = 1; d >= 0; d--) {
+        strides[d] = stride;
+        stride *= logical[d];
       }
+      for (let d = rank - 1, stride = 1; d >= 0; d--) {
+        if (blocks[d] === 0) continue;
+        kept.push([strides[d], logical[d], blocks[d], stride]);
+        stride *= Math.ceil(logical[d] / blocks[d]);
+      }
+    }
+    const scaleIndex = (index: number): number => {
+      let j = 0;
+      for (const [stride, size, block, scaleStride] of kept)
+        j += Math.floor((Math.floor(index / stride) % size) / block) * scaleStride;
       return j;
     };
 
@@ -461,8 +512,7 @@ export class QuantizedTensor extends Record {
       load(record.ZeroPoint, "ZeroPoint"),
     ]);
     return new QuantizedTensor({
-      Axis: record.Axis,
-      BlockSize: record.BlockSize,
+      Blocks: record.Blocks,
       Packing: record.Packing,
       Scale,
       Values,

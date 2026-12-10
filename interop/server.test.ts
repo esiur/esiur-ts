@@ -79,7 +79,7 @@ class QuantizedResource extends Resource {
   );
   // The first example under "Bytes": per-channel Int8 weights.
   @Export(t.quantizedTensor) accessor weights: QuantizedTensor = new QuantizedTensor({
-    Axis: 0,
+    Blocks: [1, 0],
     Scale: new Tensor(t.f32, [2], new Float32Array([0.5, 0.25])),
     Values: new Tensor(t.i8, [2, 3], new Int8Array([1, -2, 3, -4, 5, -6])),
   });
@@ -89,8 +89,7 @@ class QuantizedResource extends Resource {
     const fp8 = values.element === TruIdentifier.Float8E4M3 || values.element === TruIdentifier.Float8E5M2;
     const scale = value.Scale as Tensor;
     return new QuantizedTensor({
-      Axis: value.Axis,
-      BlockSize: value.BlockSize,
+      Blocks: value.Blocks,
       Packing: value.Packing,
       Scale: new Tensor(t.f32, scale.shape, (scale.data as Float32Array).map((x) => x * 2)),
       Values: fp8

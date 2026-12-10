@@ -4782,15 +4782,15 @@ const recordOf = (typeDefId) => Object.entries(RECORDS).find(([, record]) => rec
 // The well-known Esiur.QuantizedTensor (docs/tensor-quantized.md, "Heads and leases"): its
 // definition is built into every library, so an entry that holds one names no record type in
 // `records`, and its id is read from the built-in table, never from the fixture. Its other
-// fields take three value kinds of their own: {"null":true}, {"uint8":n} and {"uint32":n}, each
-// written as its declared TRU in the narrowest form that holds it.
+// fields take four value kinds of their own: {"null":true}, {"uint8":n} and {"uint32":n}, each
+// written as its declared TRU in the narrowest form that holds it, and {"uint32List":[n, ...]}
+// for `Blocks`, written as TypeOfTarget with the content of the declared TypedList<UInt32>.
 const LEASE_QUANTIZED_ID = 0xffffffffffffff01n;
 const LEASE_QUANTIZED = String(LEASE_QUANTIZED_ID);
 const LEASE_QUANTIZED_FIELDS = [
-  ["Axis", "UInt8?"],
-  ["BlockSize", "UInt32"],
+  ["Blocks", "UInt32List?"],
   ["Packing", "UInt8"],
-  ["Scale", declaredTensor("Float32", null)],
+  ["Scale", "Dynamic"],
   ["Values", "Dynamic"],
   ["Width", "UInt32"],
   ["ZeroPoint", "Dynamic"],
@@ -4822,6 +4822,7 @@ const quantizedV = (fields) => ({
 const nullV = { null: true };
 const uint8V = (value) => ({ uint8: value });
 const uint32V = (value) => ({ uint32: value });
+const uint32ListV = (values) => ({ uint32List: values });
 const tupleV = (types, elements) => ({ tuple: { types: types.map((type) => hex(referenceDeclared(type))), elements, declared: types } });
 /** A List<Int32> (TypedList<Int32>); the reference writes values 0 to 63, one zigzag byte each. */
 const int32ListV = (values) => ({ int32List: values });
@@ -4879,6 +4880,10 @@ function fitsDeclared(type, value) {
 
 /** Reference encoding of a member (a field or a tuple element) declared as `type`. A head is always complete. */
 function referenceMember(type, value) {
+  if ("uint32List" in value) {
+    if (type !== "UInt32List?") throw new Error("A uint32List is the value of a field declared TypedList<UInt32>.");
+    return tdu(TYPE_OF_TARGET, groupUInt32(value.uint32List));
+  }
   if (fitsDeclared(type, value)) return tdu(TYPE_OF_TARGET, bytesOf(value.tensor.data));
   return referenceArgument(value);
 }
@@ -4922,6 +4927,8 @@ function libArgument(value) {
   // A plain number: the record composer writes it as the field's declared TRU.
   if ("uint8" in value) return value.uint8;
   if ("uint32" in value) return value.uint32;
+  // A plain array: the record composer writes it as the declared TypedList<UInt32>.
+  if ("uint32List" in value) return [...value.uint32List];
   if ("record" in value && value.record.typeDefId === LEASE_QUANTIZED) {
     const record = new lib.QuantizedTensor();
     LEASE_QUANTIZED_FIELDS.forEach(([field], at) => (record[field] = libArgument(value.record.fields[at])));
@@ -4948,6 +4955,7 @@ function taggedArgument(value) {
           const read = value[field];
           if (read === null) return [field, nullV];
           if (typeof read === "number") return [field, type.startsWith("UInt8") ? uint8V(read) : uint32V(read)];
+          if (type === "UInt32List?") return [field, uint32ListV([...read])];
           return [field, taggedArgument(read)];
         }),
       ),
@@ -5239,19 +5247,18 @@ for (const [name, values] of Object.entries(continuationCalls))
 // record is named: the definition is built in.
 const quantizedLeased = (fields) =>
   quantizedV({
-    Axis: nullV,
-    BlockSize: uint32V(0),
+    Blocks: nullV,
     Packing: uint8V(0),
     Scale: tensorV("Float32", [], elements("Float32", [0.25])),
     Width: uint32V(0),
     ZeroPoint: nullV,
     ...fields,
   });
-// The 41 bytes of that record: the reference, the seven fields, the head of `Values`.
+// The 39 bytes of that record: the reference, the six fields, the head of `Values`.
 const DOC_QUANTIZED_RECORD =
-  "8827" + "4601ffffffffffffff" + "00" + "0800" + "0800" + "8807490a00" + "0000803e" +
+  "8825" + "4601ffffffffffffff" + "00" + "0800" + "8807490a00" + "0000803e" +
   "880b490402" + "00100000" + "00100000" + "0800" + "00";
-const DOC_QUANTIZED_CALL = "6005000000" + "4a34" + "0807" + "0800" + "4a29" + DOC_QUANTIZED_RECORD + "8803480802";
+const DOC_QUANTIZED_CALL = "6005000000" + "4a32" + "0807" + "0800" + "4a27" + DOC_QUANTIZED_RECORD + "8803480802";
 const quantizedCall = await addLeasedCall("quantized-values-leased", {
   target: INVOKE_7_0,
   args: at0(quantizedLeased({ Values: leaseV(2, "Int8", [4096, 4096]) })),
@@ -5259,13 +5266,12 @@ const quantizedCall = await addLeasedCall("quantized-values-leased", {
 if (quantizedCall !== DOC_QUANTIZED_CALL)
   throw new Error(`leasedCalls/quantized-values-leased: the document has ${DOC_QUANTIZED_CALL}, the rules give ${quantizedCall}.`);
 // `Scale` may be a head too, counted in byte order with `Values`: a blocked scale
-// Tensor<Float32>[4096,128] (block size 32 on axis 1) leased as 2, before `Values` as 4.
+// Tensor<Float32>[4096,128] (blocks [1,32]) leased as 2, before `Values` as 4.
 await addLeasedCall("quantized-scale-and-values-leased", {
   target: INVOKE_7_0,
   args: at0(
     quantizedLeased({
-      Axis: uint8V(1),
-      BlockSize: uint32V(32),
+      Blocks: uint32ListV([1, 32]),
       Scale: leaseV(2, "Float32", [4096, 128]),
       Values: leaseV(4, "Int8", [4096, 4096]),
     }),
@@ -5338,7 +5344,7 @@ await addLeasedReply("return-to-owner", { value: leaseV(2, "Float32", [2048, 102
 await addLeasedReply("from-the-opening-side", { opened: true, callbackId: 1, value: leaseV(2, "BFloat16", [3 * MIB]) });
 // docs/tensor-quantized.md, "Bytes": the record of quantized-values-leased as the value of a
 // Leased reply (position 7), its `Values` (position 8) leased as 1.
-const DOC_QUANTIZED_LEASED = "a305000000" + "4a2e" + DOC_QUANTIZED_RECORD + "8803480801";
+const DOC_QUANTIZED_LEASED = "a305000000" + "4a2c" + DOC_QUANTIZED_RECORD + "8803480801";
 const quantizedReply = await addLeasedReply("quantized-values-leased", {
   value: quantizedLeased({ Values: leaseV(1, "Int8", [4096, 4096]) }),
 });
@@ -5346,8 +5352,7 @@ if (quantizedReply !== DOC_QUANTIZED_LEASED)
   throw new Error(`leasedReplies/quantized-values-leased: the document has ${DOC_QUANTIZED_LEASED}, the rules give ${quantizedReply}.`);
 await addLeasedReply("quantized-scale-and-values-leased", {
   value: quantizedLeased({
-    Axis: uint8V(1),
-    BlockSize: uint32V(32),
+    Blocks: uint32ListV([1, 32]),
     Scale: leaseV(1, "Float32", [4096, 128]),
     Values: leaseV(3, "Int8", [4096, 4096]),
   }),
@@ -6119,16 +6124,16 @@ if (QUANTIZED_TENSOR_TYPEDEF_ID !== QUANTIZED_ID) throw new Error("The library's
 
 /** The fields of Esiur.QuantizedTensor in order, with the TRU each is declared as. */
 const QUANTIZED_FIELDS = [
-  ["Axis", [0x83]], // UInt8?
-  ["BlockSize", [0x08]], // UInt32
+  ["Blocks", [0xc8, 0x08]], // TypedList<UInt32>?
   ["Packing", [0x03]], // UInt8
-  ["Scale", [0x49, 0x0a, 0xff]], // Tensor<Float32>, any rank
+  ["Scale", [0x01]], // Dynamic
   ["Values", [0x01]], // Dynamic
   ["Width", [0x08]], // UInt32
   ["ZeroPoint", [0x01]], // Dynamic
 ];
 const PACKINGS = ["none", "Int4", "UInt4", "Float4E2M1"];
 const QUANTIZED_ELEMENTS = ["Int8", "UInt8", "Int16", "UInt16", "Int32", "Float8E4M3", "Float8E5M2"];
+const SCALE_ELEMENTS = ["Float16", "BFloat16", "Float32", "Float64"];
 
 const referenceTypeDefRef = (identifier, id, nullable = false) => [(nullable ? 0x80 : 0) | identifier, ...littleEndian(id, 8)];
 /** SHA-256 of the bytes, first 8 bytes little-endian; 0 is reserved for "unknown" (docs/typedef-sync.md). */
@@ -6238,11 +6243,13 @@ const wellKnown = [];
 
 const qTensor = (element, shape, values) => ({ dtype: DTYPES[element], shape, data: hex(elements(element, values)) });
 const qBits = (element, shape, bits) => ({ dtype: DTYPES[element], shape, data: hex(bits) });
-const qRecord = (fields) => ({ Axis: null, BlockSize: 0, Packing: 0, Scale: null, Values: null, Width: 0, ZeroPoint: null, ...fields });
+const qRecord = (fields) => ({ Blocks: null, Packing: 0, Scale: null, Values: null, Width: 0, ZeroPoint: null, ...fields });
 
 /**
- * Reference encoding of a record: Typed, LocalType64 and the id, then the fields in order. `raw`
- * gives the bytes of an integer field written as some other TDU than its declared type (rule 0).
+ * Reference encoding of a record: Typed, LocalType64 and the id, then the fields in order.
+ * `Blocks` is Null or TypeOfTarget with the content of the declared TypedList<UInt32>; `Packing`
+ * and `Width` are the narrowest unsigned TDU. `raw` gives the bytes of a field written as some
+ * other TDU than that (rules 0, 1 and 3).
  */
 function referenceQuantized(record, raw = {}) {
   // A field with `offsets` is a ragged value (docs/tensor-ragged.md, "Inside other values").
@@ -6256,11 +6263,10 @@ function referenceQuantized(record, raw = {}) {
     TYPED,
     concat(
       referenceTypeDefRef(LOCAL_TYPE64, QUANTIZED_ID),
-      raw.Axis ?? (record.Axis === null ? [0x00] : unsigned(BigInt(record.Axis))),
-      raw.BlockSize ?? unsigned(BigInt(record.BlockSize)),
+      raw.Blocks ?? (record.Blocks === null ? [0x00] : tdu(TYPE_OF_TARGET, groupUInt32(record.Blocks))),
       raw.Packing ?? unsigned(BigInt(record.Packing)),
-      field(record.Scale),
-      field(record.Values),
+      raw.Scale ?? field(record.Scale),
+      raw.Values ?? field(record.Values),
       raw.Width ?? unsigned(BigInt(record.Width)),
       field(record.ZeroPoint),
     ),
@@ -6275,8 +6281,7 @@ function libQuantized(record) {
         ? libRagged(ELEMENT_OF_DTYPE[tensor.dtype], tensor.shape, tensor.offsets, bytesOf(tensor.data))
         : tensorOfV(tensor);
   return new QuantizedTensor({
-    Axis: record.Axis,
-    BlockSize: record.BlockSize,
+    Blocks: record.Blocks,
     Packing: record.Packing,
     Scale: field(record.Scale),
     Values: field(record.Values),
@@ -6298,10 +6303,11 @@ function taggedQuantized(value) {
             offsets: tensor.offsets.map((list) => Array.from(list)),
             data: hex(tensor.values.toBytes()),
           }
-        : { dtype: DTYPES[TruIdentifier[tensor.element]], shape: [...tensor.shape], data: hex(tensor.toBytes()) };
+        : !Array.isArray(tensor.shape)
+          ? { other: typeof tensor } // not a tensor: a field of `quantizedFields`
+          : { dtype: DTYPES[TruIdentifier[tensor.element]], shape: [...tensor.shape], data: hex(tensor.toBytes()) };
   return {
-    Axis: value.Axis,
-    BlockSize: value.BlockSize,
+    Blocks: value.Blocks,
     Packing: value.Packing,
     Scale: field(value.Scale),
     Values: field(value.Values),
@@ -6324,12 +6330,34 @@ function referenceNumbers(tensor) {
       case "UInt16": return view.getUint16(i * 2, true);
       case "Int32": return view.getInt32(i * 4, true);
       case "Float32": return view.getFloat32(i * 4, true);
+      case "Float64": return view.getFloat64(i * 8, true);
+      case "Float16":
+      case "BFloat16": return referenceFloat16Value(element, view.getUint16(i * 2, true));
       case "Float8E4M3":
       case "Float8E5M2": return referenceFloat8Value(element, bytes[i]);
       default: throw new Error(`No quantized ${element} here.`);
     }
   });
 }
+
+/** A Float16 or BFloat16 bit pattern as a number, by its fields: exact, since binary64 holds both. */
+function referenceFloat16Value(element, bits) {
+  const [exponentBits, fractionBits] = FLOAT_FORMATS[element];
+  const sign = bits >> 15 ? -1 : 1;
+  const exponent = (bits >> fractionBits) & ((1 << exponentBits) - 1);
+  const fraction = bits & ((1 << fractionBits) - 1);
+  const bias = (1 << (exponentBits - 1)) - 1;
+  if (exponent === (1 << exponentBits) - 1) return fraction === 0 ? sign * Infinity : NaN;
+  if (exponent === 0) return sign * fraction * 2 ** (1 - bias - fractionBits);
+  return sign * (1 + fraction / 2 ** fractionBits) * 2 ** (exponent - bias);
+}
+
+/**
+ * The shape of `Scale` (docs/tensor-quantized.md, "QuantizedTensor"): the logical shape without
+ * the dimensions whose block is 0, and ceil(D[d] / Blocks[d]) in each of the others.
+ */
+const referenceScaleShape = (logical, blocks) =>
+  blocks === null ? [] : logical.flatMap((size, d) => (blocks[d] === 0 ? [] : [Math.ceil(size / blocks[d])]));
 
 /** OCP MX FP4 E2M1 by its fields: bias 1, one fraction bit, no NaN or infinity. */
 const referenceFloat4 = (code) => {
@@ -6367,13 +6395,13 @@ function referenceDequantize(record) {
   const scales = referenceNumbers(record.Scale);
   const zeros = record.ZeroPoint === null ? null : referenceNumbers(record.ZeroPoint);
   const scaleShape = record.Scale.shape;
+  if (!same(scaleShape, referenceScaleShape(logical, record.Blocks))) throw new Error("The scale has another shape than its blocks give.");
+  const blocks = record.Blocks ?? logical.map(() => 0);
   const out = [];
   for (let index = 0; index < count; index++) {
     const coordinates = coordinatesOf(index, logical);
-    let at;
-    if (scaleShape.length === 0) at = [];
-    else if (record.BlockSize === 0) at = [coordinates[record.Axis]];
-    else at = coordinates.map((c, d) => (d === record.Axis ? Math.floor(c / record.BlockSize) : c));
+    // j is i without the dimensions whose block is 0, and floor(i[d] / Blocks[d]) in the others.
+    const at = coordinates.flatMap((c, d) => (blocks[d] === 0 ? [] : [Math.floor(c / blocks[d])]));
     const j = at.reduce((flat, c, d) => flat * scaleShape[d] + c, 0);
     const real = (valueAt(index) - (zeros ? zeros[j] : 0)) * scales[j];
     out.push(...littleEndian(referenceFloatBits(real, 8, 23), 4));
@@ -6440,20 +6468,20 @@ const scalar = (value) => qTensor("Float32", [], [value]);
 // The three examples under "Bytes".
 addQuantized(
   "per-channel-int8",
-  { Axis: 0, Scale: qTensor("Float32", [2], [0.5, 0.25]), Values: qTensor("Int8", [2, 3], [1, -2, 3, -4, 5, -6]) },
-  "88 36 46 01 FF FF FF FF FF FF FF 08 00 08 00 08 00 88 0F 49 0A 01 02 00 00 00 00 00 00 3F 00 00 80 3E" +
+  { Blocks: [1, 0], Scale: qTensor("Float32", [2], [0.5, 0.25]), Values: qTensor("Int8", [2, 3], [1, -2, 3, -4, 5, -6]) },
+  "88 36 46 01 FF FF FF FF FF FF FF C9 02 01 00 08 00 88 0F 49 0A 01 02 00 00 00 00 00 00 3F 00 00 80 3E" +
     "88 11 49 04 02 02 00 00 00 03 00 00 00 01 FE 03 FC 05 FA 08 00 00",
 );
 addQuantized(
   "packed-int4",
   { Packing: 1, Width: 3, Scale: scalar(0.125), Values: qBits("UInt8", [2, 2], [0xe1, 0x03, 0x78, 0x00]) },
-  "88 2B 46 01 FF FF FF FF FF FF FF 00 08 00 08 01 88 07 49 0A 00 00 00 00 3E" +
+  "88 29 46 01 FF FF FF FF FF FF FF 00 08 01 88 07 49 0A 00 00 00 00 3E" +
     "88 0F 49 03 02 02 00 00 00 02 00 00 00 E1 03 78 00 08 03 00",
 );
 addQuantized(
   "per-tensor-float8e4m3",
   { Scale: scalar(0.25), Values: qBits("Float8E4M3", [2, 2], [0x38, 0xc0, 0x30, 0x7e]) },
-  "88 2B 46 01 FF FF FF FF FF FF FF 00 08 00 08 00 88 07 49 0A 00 00 00 80 3E" +
+  "88 29 46 01 FF FF FF FF FF FF FF 00 08 00 88 07 49 0A 00 00 00 80 3E" +
     "88 0F 49 1A 02 02 00 00 00 02 00 00 00 38 C0 30 7E 08 00 00",
 );
 // Per tensor UInt8 with a zero point of 128.
@@ -6464,22 +6492,21 @@ addQuantized("per-tensor-uint8-zero-point", {
 });
 // Per axis on the last axis, with a zero point per channel.
 addQuantized("per-axis-last-axis", {
-  Axis: 1,
+  Blocks: [0, 1],
   Scale: qTensor("Float32", [3], [1, 0.5, 0.1]),
   Values: qTensor("Int8", [2, 3], [10, -20, 30, -40, 50, -60]),
   ZeroPoint: qTensor("Int8", [3], [0, 2, -3]),
 });
-// Blocked: [4, 6] on axis 1, block size 4, a scale of [4, 2].
+// Blocked: [4, 6] by 4 along axis 1, a scale of [4, 2].
 addQuantized("blocked-axis-1", {
-  Axis: 1,
-  BlockSize: 4,
+  Blocks: [1, 4],
   Scale: qTensor("Float32", [4, 2], [0.5, 2, 0.25, 4, 1, 0.125, 3, 0.1]),
   Values: qTensor("Int8", [4, 6], Array.from({ length: 24 }, (_, i) => i * 5 - 60)),
   ZeroPoint: qTensor("Int8", [4, 2], [0, 1, -1, 2, -2, 3, -3, 4]),
 });
 // Per channel Float8E5M2 on axis 1 of a rank-3 tensor.
 addQuantized("per-channel-float8e5m2-rank-3", {
-  Axis: 1,
+  Blocks: [0, 1, 0],
   Scale: qTensor("Float32", [3], [2, 0.5, 0.3]),
   Values: qBits("Float8E5M2", [2, 3, 2], [0x3c, 0xc0, 0x7b, 0x01, 0x04, 0x80, 0x38, 0x45, 0xbc, 0x3e, 0x00, 0x7c]),
 });
@@ -6507,14 +6534,14 @@ addQuantized("packed-uint4-even-width", {
 addQuantized("packed-float4e2m1-even-width", {
   Packing: 3,
   Width: 8,
-  Axis: 0,
+  Blocks: [1, 0],
   Scale: qTensor("Float32", [2], [1, 0.25]),
   Values: qBits("UInt8", [2, 4], [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe]),
 });
 // A rank-0 Values.
 addQuantized("rank-0-values", { Scale: scalar(0.5), Values: qTensor("Int8", [], [-7]) });
 // An empty Values with a rank-1 scale of size 0.
-addQuantized("empty-values-empty-scale", { Axis: 0, Scale: qTensor("Float32", [0], []), Values: qTensor("Int8", [0], []) });
+addQuantized("empty-values-empty-scale", { Blocks: [1], Scale: qTensor("Float32", [0], []), Values: qTensor("Int8", [0], []) });
 // An empty packed Int4 Values with Width 0 and a rank-0 scale.
 addQuantized("empty-packed-int4", { Packing: 1, Width: 0, Scale: scalar(1), Values: qBits("UInt8", [2, 0], []) });
 // An unknown packing code: it passes the reduced check and round-trips; dequantize refuses it.
@@ -6526,14 +6553,65 @@ addQuantized(
 );
 // UInt16, the one element of rule 1 the document's list leaves out.
 addQuantized("per-axis-uint16", {
-  Axis: 0,
+  Blocks: [1, 0],
   Scale: qTensor("Float32", [2], [0.25, 0.75]),
   Values: qTensor("UInt16", [2, 2], [0, 65535, 32768, 1]),
   ZeroPoint: qTensor("UInt16", [2], [32768, 0]),
 });
+// Two-dimensional blocks: [4, 6] in blocks of 2 by 3, a scale and a zero point of [2, 2].
+addQuantized("blocks-2-by-3", {
+  Blocks: [2, 3],
+  Scale: qTensor("Float32", [2, 2], [0.5, 2, 0.25, 0.1]),
+  Values: qTensor("Int8", [4, 6], Array.from({ length: 24 }, (_, i) => i * 7 - 80)),
+  ZeroPoint: qTensor("Int8", [2, 2], [0, 1, -1, 2]),
+});
+// Blocks that do not divide the sizes: [5, 7] in blocks of 2 by 3 has a scale of [3, 3], and the
+// last block of each dimension is short.
+addQuantized("blocks-2-by-3-short-last-block", {
+  Blocks: [2, 3],
+  Scale: qTensor("Float32", [3, 3], [1, 2, 3, 0.5, 0.25, 0.125, 10, 100, 0.1]),
+  Values: qTensor("Int16", [5, 7], Array.from({ length: 35 }, (_, i) => i * 1000 - 17000)),
+});
+// A dimension one scale covers, one with a scale per element and one in blocks of 2: [2, 3, 4]
+// has a scale of [3, 2].
+addQuantized("blocks-rank-3-mixed", {
+  Blocks: [0, 1, 2],
+  Scale: qTensor("Float32", [3, 2], [1, 0.5, 2, 0.25, 4, 0.1]),
+  Values: qTensor("Int8", [2, 3, 4], Array.from({ length: 24 }, (_, i) => 11 * i - 127)),
+  ZeroPoint: qTensor("Int8", [3, 2], [0, 1, 2, 3, -4, -5]),
+});
+// A list of zeros means what Null means: one scale of rank 0.
+addQuantized("blocks-all-zero", {
+  Blocks: [0, 0],
+  Scale: scalar(0.5),
+  Values: qTensor("Int8", [2, 3], [1, -2, 3, -4, 5, -6]),
+});
+// A Float64 scale is used as it is: 0.001 as binary64 is not the Float32 nearest to 0.001, and
+// 32767 × 0.001 rounds to another Float32 than 32767 × Float32(0.001) does.
+addQuantized("scale-float64", {
+  Blocks: [1, 0],
+  Scale: qTensor("Float64", [2], [0.001, 1 / 3]),
+  Values: qTensor("Int16", [2, 2], [32767, -32768, 1000, 30000]),
+});
+if (quantized.at(-1).dequantized.data.slice(0, 8) === hex(littleEndian(referenceFloatBits(32767 * Math.fround(0.001), 8, 23), 4)))
+  throw new Error("quantized/scale-float64: the vector does not tell a Float64 scale from a narrowed one.");
+// Float16 and BFloat16 scales (bit patterns): 1, 0.5 and about 1/3; 0.5, 2, about 1/3 and -1.
+addQuantized("scale-float16", {
+  Blocks: [0, 1],
+  Scale: qBits("Float16", [3], elements("Float16", [0x3c00, 0x3800, 0x3555])),
+  Values: qTensor("Int8", [2, 3], [10, -20, 30, -40, 50, -60]),
+  ZeroPoint: qTensor("Int8", [3], [0, 2, -3]),
+});
+addQuantized("scale-bfloat16", {
+  Blocks: [1, 2],
+  Scale: qBits("BFloat16", [2, 2], elements("BFloat16", [0x3f00, 0x4000, 0x3eab, 0xbf80])),
+  Values: qBits("Float8E4M3", [2, 4], [0x38, 0xc0, 0x30, 0x7e, 0x01, 0x80, 0x45, 0xbc]),
+});
 for (const element of QUANTIZED_ELEMENTS)
   if (!quantized.some((entry) => entry.fields.Packing === 0 && entry.fields.Values.dtype === DTYPES[element]))
     throw new Error(`quantized: no vector has Values of ${element}.`);
+for (const element of SCALE_ELEMENTS)
+  if (!quantized.some((entry) => entry.fields.Scale.dtype === DTYPES[element])) throw new Error(`quantized: no vector has a Scale of ${element}.`);
 PACKINGS.forEach((packing, code) => {
   if (!quantized.some((entry) => entry.fields.Packing === code)) throw new Error(`quantized: no vector packs ${packing}.`);
 });
@@ -6606,25 +6684,39 @@ addQuantizedReject("width-without-packing", { Width: 3, Scale: scalar(1), Values
   "`Width` must be 0 without a packing, not 3.");
 // Rule 3.
 addQuantizedReject("scale-null", { Values: int8x3 }, "`Scale` must not be null.");
-addQuantizedReject("axis-outside", { Axis: 3, Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]) },
-  "`Axis` 3 is outside values of rank 2.");
+addQuantizedReject("scale-int8", { Blocks: [1], Scale: qTensor("Int8", [2], [1, 2]), Values: qTensor("Int8", [2], [1, 2]) },
+  "`Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Tensor<Int8>[2].");
+// A ragged scale is named by its descriptor, as a ragged `Values` is.
+addQuantizedReject(
+  "scale-ragged",
+  { Scale: { dtype: "float32", shape: [2, RAGGED], offsets: [[0, 1, 3]], data: hex(elements("Float32", [1, 2, 3])) }, Values: int8x3 },
+  "`Scale` must be a tensor of Float16, BFloat16, Float32 or Float64, not Ragged<Float32>[2,~].",
+);
+addQuantizedReject("blocks-count", { Blocks: [1, 0, 0], Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]) },
+  "`Blocks` has 3 items and the values have rank 2.");
+// An empty list is not Null: it has no item for either dimension.
+addQuantizedReject("blocks-empty-rank-2", { Blocks: [], Scale: scalar(1), Values: rows([2, 3]) },
+  "`Blocks` has 0 items and the values have rank 2.");
 // Rule 4.
-addQuantizedReject("scale-rank-0-with-axis", { Axis: 0, Scale: scalar(1), Values: int8x3 },
-  "`Scale` of rank 0 must have a null `Axis` and block size 0.");
-addQuantizedReject("scale-rank-0-with-block-size", { BlockSize: 2, Scale: scalar(1), Values: int8x3 },
-  "`Scale` of rank 0 must have a null `Axis` and block size 0.");
-addQuantizedReject("scale-rank-1-without-axis", { Scale: qTensor("Float32", [3], [1, 2, 3]), Values: int8x3 },
-  "`Scale` of rank 1 needs an `Axis`.");
-addQuantizedReject("scale-rank-2-without-axis", { Scale: qTensor("Float32", [2, 1], [1, 2]), Values: rows([2, 3]) },
-  "`Scale` of rank 2 needs an `Axis`.");
-addQuantizedReject("per-axis-scale-size", { Axis: 0, Scale: qTensor("Float32", [3], [1, 2, 3]), Values: rows([4, 2]) },
-  "`Scale` is Tensor<Float32>[3] and the values have 4 along axis 0.");
-addQuantizedReject("blocked-scale-shape", { Axis: 1, BlockSize: 4, Scale: qTensor("Float32", [4, 1], [1, 2, 3, 4]), Values: rows([4, 6]) },
-  "`Scale` is Tensor<Float32>[4,1]; block size 4 on axis 1 of [4,6] needs [4,2].");
+addQuantizedReject("scale-shape-per-tensor", { Scale: qTensor("Float32", [3], [1, 2, 3]), Values: int8x3 },
+  "`Scale` is Tensor<Float32>[3]; blocks null of [3] need [].");
+addQuantizedReject("scale-shape-all-zero-blocks", { Blocks: [0, 0], Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]) },
+  "`Scale` is Tensor<Float32>[2]; blocks [0,0] of [2,3] need [].");
+addQuantizedReject("scale-rank-0-with-blocks", { Blocks: [1, 0], Scale: scalar(1), Values: rows([2, 3]) },
+  "`Scale` is Tensor<Float32>[]; blocks [1,0] of [2,3] need [2].");
+addQuantizedReject("scale-shape-per-axis", { Blocks: [1, 0], Scale: qTensor("Float32", [3], [1, 2, 3]), Values: rows([4, 2]) },
+  "`Scale` is Tensor<Float32>[3]; blocks [1,0] of [4,2] need [4].");
+addQuantizedReject("scale-shape-blocked", { Blocks: [1, 4], Scale: qTensor("Float32", [4, 1], [1, 2, 3, 4]), Values: rows([4, 6]) },
+  "`Scale` is Tensor<Float32>[4,1]; blocks [1,4] of [4,6] need [4,2].");
+addQuantizedReject("scale-shape-2-by-3", { Blocks: [2, 3], Scale: qTensor("Float64", [4, 2], [1, 2, 3, 4, 5, 6, 7, 8]), Values: rows([4, 6]) },
+  "`Scale` is Tensor<Float64>[4,2]; blocks [2,3] of [4,6] need [2,2].");
+// With a packing the blocks are those of the logical shape, [2, 6] here, not of the bytes.
+addQuantizedReject("scale-shape-packed", { Packing: 1, Width: 6, Blocks: [0, 4], Scale: qTensor("Float32", [1], [1]), Values: qTensor("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
+  "`Scale` is Tensor<Float32>[1]; blocks [0,4] of [2,6] need [2].");
 // Rule 5.
-addQuantizedReject("zero-point-element", { Axis: 0, Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]), ZeroPoint: qTensor("UInt8", [2], [1, 2]) },
+addQuantizedReject("zero-point-element", { Blocks: [1, 0], Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]), ZeroPoint: qTensor("UInt8", [2], [1, 2]) },
   "`ZeroPoint` must be null or a tensor of Int8 with shape [2].");
-addQuantizedReject("zero-point-shape", { Axis: 0, Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]), ZeroPoint: qTensor("Int8", [], [1]) },
+addQuantizedReject("zero-point-shape", { Blocks: [1, 0], Scale: qTensor("Float32", [2], [1, 2]), Values: rows([2, 3]), ZeroPoint: qTensor("Int8", [], [1]) },
   "`ZeroPoint` must be null or a tensor of Int8 with shape [2].");
 addQuantizedReject("zero-point-int4-is-int8", { Packing: 1, Width: 2, Scale: scalar(1), Values: qTensor("UInt8", [3, 1], [1, 2, 3]), ZeroPoint: qTensor("UInt8", [], [1]) },
   "`ZeroPoint` must be null or a tensor of Int8 with shape [].");
@@ -6635,8 +6727,9 @@ addQuantizedReject("packing-9-values-int8", { Packing: 9, Width: 3, Scale: scala
   "`Values` with packing 9 must be a tensor of UInt8 of rank 1 or more, not Tensor<Int8>[3].");
 addQuantizedReject("packing-9-width-0", { Packing: 9, Width: 0, Scale: scalar(1), Values: qTensor("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
   "`Width` 0 with packing 9 needs 0 in the last dimension of `Values`, not 3.");
-addQuantizedReject("packing-9-axis-outside", { Packing: 9, Width: 5, Axis: 2, Scale: qTensor("Float32", [2], [1, 2]), Values: qTensor("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
-  "`Axis` 2 is outside values of rank 2.");
+// The reduced check keeps rule 3 and skips rule 4: the number of blocks is checked, the scale shape is not.
+addQuantizedReject("packing-9-blocks-count", { Packing: 9, Width: 5, Blocks: [1, 1, 1], Scale: qTensor("Float32", [2], [1, 2]), Values: qTensor("UInt8", [2, 3], [1, 2, 3, 4, 5, 6]) },
+  "`Blocks` has 3 items and the values have rank 2.");
 
 // The same record inside a list: no boundary checks a nested record, so the list is accepted.
 {
@@ -6681,46 +6774,77 @@ addQuantizedReject(
 
 // ---- quantizedFields ------------------------------------------------------------
 
-// docs/tensor-quantized.md, rule 0 of "Validation": a record of a `quantized` entry with integer
-// fields written as other types than the declared ones. Rule 0 goes by value: a field in range
-// is the record it would be with the declared types, and one out of range, or a Null where the
-// field is not nullable, is refused by rule 0 before any other rule. Each record is otherwise
-// valid (its `quantized` entry is), so rule 0 is its first failure.
+// docs/tensor-quantized.md, rule 0 of "Validation": a record of a `quantized` entry with a field
+// written as another TDU than a conforming writer's. An entry is the bytes alone, decoded and
+// checked. Rule 0 goes by wire type, then by value: `Packing` and `Width` sent as any integer type
+// and in range, and `Blocks` sent as a typed list of any integer type, are the record it would be
+// with the declared types; an integer out of range is named in decimal; anything else (a float,
+// a decimal, a Bool, a string, a Null outside `Blocks`) is refused with the message that has no
+// tail, the same in every library. Each record is otherwise valid (its `quantized` entry is), so
+// the rule named is its first failure. Two entries pin the same cure in rules 1 and 3: a `Values`
+// and a `Scale` that are no tensor.
 
-/** The TDUs an integer field is written as here. */
+/** The TDUs a field is written as here. */
 const fieldTdu = {
   null: () => [0x00],
+  false: () => [0x01],
+  true: () => [0x02],
   int8: (value) => [0x09, ...littleEndian(BigInt.asUintN(8, BigInt(value)), 1)],
+  uint8: (value) => [0x08, value],
   uint16: (value) => [0x10, ...littleEndian(BigInt(value), 2)],
+  int64: (value) => [0x21, ...littleEndian(BigInt.asUintN(64, BigInt(value)), 8)],
   uint64: (value) => [0x20, ...littleEndian(BigInt(value), 8)],
+  float32: (value) => [0x1a, ...elements("Float32", [value])],
+  float64: (value) => [0x22, ...elements("Float64", [value])],
+  /** Decimal128 of a small non-negative integer: flags (scale 0), high, low and middle words. */
+  decimal: (value) => [0x2a, ...u32(0), ...u32(0), ...u32(value), ...u32(0)],
+  string: (text) => tdu(0x41, [...Buffer.from(text, "utf8")]),
+  /** TypedList<UInt32> in its complete typed form, not the TypeOfTarget a writer uses. */
+  uint32List: (values) => referenceUInt32List(values),
+  /** TypedList<UInt8>: each item a UInt8 TDU. */
+  uint8List: (values) => tdu(TYPED, concat([LIST_DESCRIPTOR, 0x03], values.flatMap((value) => [0x08, value]))),
+  /** TypedList<Int32> of small values: one zigzag byte each. */
+  int32List: (values) => tdu(TYPED, concat([LIST_DESCRIPTOR, INT32], values.map((value) => (value < 0 ? -2 * value - 1 : 2 * value)))),
+  /** TypedList<UInt64>; a value below 128 is one byte, 2^32 a run of one value of five bytes. */
+  uint64List: (values) =>
+    tdu(TYPED, concat([LIST_DESCRIPTOR, 0x0b], values.flatMap((value) => (value <= 0x7f ? [value] : [0x84, ...littleEndian(BigInt(value), 5)])))),
+  /** TypedList<Float32>: the elements packed. */
+  float32List: (values) => tdu(TYPED, concat([LIST_DESCRIPTOR, ELEMENTS.Float32[0]], elements("Float32", values))),
+  /** A List of UInt8 items: a list, but not a typed list of an integer type. */
+  list: (values) => tdu(LIST, values.flatMap((value) => [0x08, value])),
 };
 
 const quantizedFields = [];
 /**
  * `base` names the `quantized` entry; `raw` gives the bytes of each changed field, `decoded` what
- * the library reads it as, and `message` the refusal (without its prefix) or null.
+ * the library reads `Blocks`, `Packing` or `Width` as, and `message` the refusal (without its
+ * prefix) or null. `relayed` is false for a record a relay does not pass on byte for byte; what
+ * it passes on is then refused the same.
  */
-function addQuantizedField(name, base, raw, decoded, message) {
+function addQuantizedField(name, base, raw, decoded, message, relayed = true) {
   const entry = quantized.find((candidate) => candidate.name === base);
   if (!entry || entry.dequantized === null) throw new Error(`quantizedFields/${name}: no quantized entry ${base}.`);
   const bytes = referenceQuantized(entry.fields, raw);
   const encoded = hex(bytes);
   if (encoded === entry.hex) throw new Error(`quantizedFields/${name}: the bytes are those of ${base}.`);
-  // The parser keeps each field as the wire gave it.
+  // The parser keeps each field as the wire gave it, and refuses nothing.
   const read = Codec.parse(Uint8Array.from(bytes));
-  const tagged = taggedQuantized(read);
+  if (!(read instanceof QuantizedTensor)) throw new Error(`quantizedFields/${name}: reads as something else.`);
   for (const key of ["Scale", "Values", "ZeroPoint"])
-    if (!same(tagged[key], entry.fields[key])) throw new Error(`quantizedFields/${name}: the library reads another ${key}.`);
-  for (const key of ["Axis", "BlockSize", "Packing", "Width"]) {
+    if (!(key in raw) && !same(taggedQuantized(read)[key], entry.fields[key])) throw new Error(`quantizedFields/${name}: the library reads another ${key}.`);
+  const text = (value) => JSON.stringify(value, (_, item) => (typeof item === "bigint" ? `${item}n` : item));
+  for (const key of ["Blocks", "Packing", "Width"]) {
     const expected = key in decoded ? decoded[key] : entry.fields[key];
-    if (read[key] !== expected) throw new Error(`quantizedFields/${name}: the library reads ${key} as ${String(read[key])}.`);
+    if (text(read[key]) !== text(expected)) throw new Error(`quantizedFields/${name}: the library reads ${key} as ${text(read[key])}.`);
   }
   if (message !== null) {
     const said = thrownNow(() => read.validate());
     if (said !== `QuantizedTensor ${message}`) throw new Error(`quantizedFields/${name}: the library says ${said}.`);
     if (thrownNow(() => read.dequantize()) !== said) throw new Error(`quantizedFields/${name}: dequantize does not validate first.`);
     // A relay forwards the record as it was received, never narrowed to the declared types.
-    if (hex(Codec.compose(read)) !== encoded) throw new Error(`quantizedFields/${name}: the library composes it otherwise.`);
+    const forwarded = Codec.compose(read);
+    if (relayed ? hex(forwarded) !== encoded : thrownNow(() => Codec.parse(forwarded).validate()) !== said)
+      throw new Error(`quantizedFields/${name}: the library composes it otherwise.`);
   } else {
     if (thrownNow(() => read.validate()) !== null) throw new Error(`quantizedFields/${name}: the library refuses it: ${thrownNow(() => read.validate())}`);
     const produced = read.dequantize();
@@ -6738,26 +6862,52 @@ function addQuantizedField(name, base, raw, decoded, message) {
   });
 }
 
-// Out of range, each in a record where the field matters.
-addQuantizedField("axis-uint16-300", "per-channel-int8", { Axis: fieldTdu.uint16(300) }, { Axis: 300 },
-  "`Axis` must be null or an integer from 0 to 255, not 300.");
-// Read as an unknown packing code, 300 would pass the reduced rules.
-addQuantizedField("packing-uint16-300", "packed-int4", { Packing: fieldTdu.uint16(300) }, { Packing: 300 },
-  "`Packing` must be an integer from 0 to 255, not 300.");
-addQuantizedField("blocksize-int8-minus-1", "blocked-axis-1", { BlockSize: fieldTdu.int8(-1) }, { BlockSize: -1 },
-  "`BlockSize` must be an integer from 0 to 4294967295, not -1.");
-addQuantizedField("width-uint64-2pow32", "packed-int4", { Width: fieldTdu.uint64(2 ** 32) }, { Width: 2n ** 32n },
-  "`Width` must be an integer from 0 to 4294967295, not 4294967296.");
-// Null where the field is not nullable: never read as 0, which would fail a later rule.
-addQuantizedField("blocksize-null", "blocked-axis-1", { BlockSize: fieldTdu.null() }, { BlockSize: null },
-  "`BlockSize` must be an integer from 0 to 4294967295, not Null.");
-addQuantizedField("width-null", "packed-int4", { Width: fieldTdu.null() }, { Width: null },
-  "`Width` must be an integer from 0 to 4294967295, not Null.");
-addQuantizedField("packing-null", "packed-int4", { Packing: fieldTdu.null() }, { Packing: null },
-  "`Packing` must be an integer from 0 to 255, not Null.");
+const PACKING_RULE = "`Packing` must be an integer from 0 to 255";
+const WIDTH_RULE = "`Width` must be an integer from 0 to 4294967295";
+const BLOCKS_RULE = "`Blocks` must be null or a list of integers from 0 to 4294967295.";
+
+// An integer out of range, named in decimal. Read as an unknown packing code, 300 would pass the
+// reduced rules.
+addQuantizedField("packing-uint16-300", "packed-int4", { Packing: fieldTdu.uint16(300) }, { Packing: 300 }, `${PACKING_RULE}, not 300.`);
+addQuantizedField("width-uint64-2pow32", "packed-int4", { Width: fieldTdu.uint64(2 ** 32) }, { Width: 2n ** 32n }, `${WIDTH_RULE}, not 4294967296.`);
+addQuantizedField("width-int8-minus-1", "packed-int4", { Width: fieldTdu.int8(-1) }, { Width: -1 }, `${WIDTH_RULE}, not -1.`);
+// Null outside `Blocks`: never read as 0, which would fail a later rule.
+addQuantizedField("packing-null", "packed-int4", { Packing: fieldTdu.null() }, { Packing: null }, `${PACKING_RULE}.`);
+addQuantizedField("width-null", "packed-int4", { Width: fieldTdu.null() }, { Width: null }, `${WIDTH_RULE}.`);
+// A float is refused whatever its value: 1 is the packing of the entry, and 300 is not named.
+addQuantizedField("packing-float32", "packed-int4", { Packing: fieldTdu.float32(1) }, { Packing: 1 }, `${PACKING_RULE}.`);
+addQuantizedField("packing-float32-300", "packed-int4", { Packing: fieldTdu.float32(300) }, { Packing: 300 }, `${PACKING_RULE}.`);
+addQuantizedField("packing-float64-fraction", "packed-int4", { Packing: fieldTdu.float64(1.5) }, { Packing: 1.5 }, `${PACKING_RULE}.`);
+addQuantizedField("width-float64", "packed-int4", { Width: fieldTdu.float64(3) }, { Width: 3 }, `${WIDTH_RULE}.`);
+// A decimal, a Bool and a string.
+{
+  const one = Codec.parse(Uint8Array.from(fieldTdu.decimal(1)));
+  if (String(one) !== "1") throw new Error("quantizedFields: the reference decimal is not 1.");
+  addQuantizedField("packing-decimal", "packed-int4", { Packing: fieldTdu.decimal(1) }, { Packing: one }, `${PACKING_RULE}.`);
+}
+addQuantizedField("packing-bool", "packed-int4", { Packing: fieldTdu.true() }, { Packing: true }, `${PACKING_RULE}.`);
+addQuantizedField("width-bool", "packed-int4", { Width: fieldTdu.false() }, { Width: false }, `${WIDTH_RULE}.`);
+addQuantizedField("width-string", "packed-int4", { Width: fieldTdu.string("3") }, { Width: "3" }, `${WIDTH_RULE}.`);
+// `Packing` is checked before `Width`, and `Width` before `Blocks`.
+addQuantizedField("packing-and-width", "packed-int4", { Packing: fieldTdu.float32(1), Width: fieldTdu.null() }, { Packing: 1, Width: null }, `${PACKING_RULE}.`);
+addQuantizedField("width-and-blocks", "blocked-axis-1", { Width: fieldTdu.float32(0), Blocks: fieldTdu.float32List([1, 4]) }, { Width: 0 }, `${WIDTH_RULE}.`);
+// `Blocks`: one message for whatever is not Null or a typed list of an integer type in range.
+addQuantizedField("blocks-float32-list", "blocked-axis-1", { Blocks: fieldTdu.float32List([1, 4]) }, {}, BLOCKS_RULE);
+addQuantizedField("blocks-list", "blocked-axis-1", { Blocks: fieldTdu.list([1, 4]) }, {}, BLOCKS_RULE);
+addQuantizedField("blocks-uint8", "blocked-axis-1", { Blocks: fieldTdu.uint8(4) }, { Blocks: 4 }, BLOCKS_RULE);
+addQuantizedField("blocks-string", "blocked-axis-1", { Blocks: fieldTdu.string("1,4") }, { Blocks: "1,4" }, BLOCKS_RULE);
+addQuantizedField("blocks-int32-list-negative", "blocked-axis-1", { Blocks: fieldTdu.int32List([1, -1]) }, { Blocks: [1, -1] }, BLOCKS_RULE, false);
+addQuantizedField("blocks-uint64-list-2pow32", "blocked-axis-1", { Blocks: fieldTdu.uint64List([1, 2 ** 32]) }, { Blocks: [1n, 2n ** 32n] }, BLOCKS_RULE, false);
+// Rules 1 and 3: a `Values` and a `Scale` that are no tensor, refused with no tail either.
+addQuantizedField("values-uint8", "per-channel-int8", { Values: fieldTdu.uint8(5) }, {}, "`Values` must be a tensor of a quantized element type.", false);
+addQuantizedField("scale-string", "per-channel-int8", { Scale: fieldTdu.string("0.5") }, {}, "`Scale` must be a tensor of Float16, BFloat16, Float32 or Float64.");
 // In range as other integer types: the record of the entry, which validates and dequantizes the same.
-addQuantizedField("axis-int8-blocksize-uint64", "blocked-axis-1", { Axis: fieldTdu.int8(1), BlockSize: fieldTdu.uint64(4) }, { Axis: 1, BlockSize: 4n }, null);
 addQuantizedField("width-uint16", "packed-int4", { Width: fieldTdu.uint16(3) }, { Width: 3 }, null);
+addQuantizedField("packing-int64-width-uint64", "packed-int4", { Packing: fieldTdu.int64(1), Width: fieldTdu.uint64(3) }, { Packing: 1n, Width: 3n }, null);
+addQuantizedField("blocks-typed", "blocked-axis-1", { Blocks: fieldTdu.uint32List([1, 4]) }, {}, null);
+addQuantizedField("blocks-uint8-list", "blocked-axis-1", { Blocks: fieldTdu.uint8List([1, 4]) }, {}, null);
+addQuantizedField("blocks-int32-list", "blocked-axis-1", { Blocks: fieldTdu.int32List([1, 4]) }, {}, null);
+addQuantizedField("blocks-uint64-list", "blocked-axis-1", { Blocks: fieldTdu.uint64List([1, 4]) }, { Blocks: [1n, 4n] }, null);
 
 // ---- raggedDescriptors (docs/tensor-ragged.md, "Type descriptor") ---------------
 //

@@ -16,6 +16,12 @@ import { RaggedTensor, parseRaggedContent } from "./RaggedTensor.js";
 import { TensorHead } from "./TensorHead.js";
 import { TruIdentifier } from "./TruIdentifier.js";
 import { TypeDefKind, type ITypeDef } from "./types/ITypeDef.js";
+import {
+  arrivedOutsideIntegerDeclaration,
+  isWellKnownTypeDef,
+  noteWireField,
+  type WireFieldNote,
+} from "./wellKnown.js";
 import { fromIndexedMap } from "./IndexedStructureCodec.js";
 import { TypeDefInfo } from "./types/TypeDefInfo.js";
 import { PropertyDefInfo } from "./types/PropertyDefInfo.js";
@@ -330,10 +336,13 @@ function recordParser(tdu: ParsedTdu, typeDef: ITypeDef, warehouse: unknown): ob
   let length = tdu.payloadLength;
   const ends = offset + length;
   let previous: ParsedTdu | null = null;
+  const wellKnown = isWellKnownTypeDef(typeDef);
+  const notes: Array<[string, WireFieldNote]> = [];
 
   for (let i = 0; i < typeDef.properties.length; i++) {
     const current = ParsedTdu.parseSync(tdu.data, offset, ends, warehouse);
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
+    const short = current.tduClass === TduClass.Extension;
 
     if (current.identifier === TduIdentifier.TypeContinuation && previous) {
       current.tduClass = previous.tduClass;
@@ -350,6 +359,7 @@ function recordParser(tdu: ParsedTdu, typeDef: ITypeDef, warehouse: unknown): ob
 
     if (current.totalLength <= 0)
       throw new Error("Error while parsing structured data.");
+    if (wellKnown) noteField(notes, typeDef, i, current, short, tdu.data, offset, values[i]);
     offset += current.totalLength;
     length -= current.totalLength;
     previous = current;
@@ -358,7 +368,31 @@ function recordParser(tdu: ParsedTdu, typeDef: ITypeDef, warehouse: unknown): ob
   const instance = typeDef.createInstance();
   for (let i = 0; i < typeDef.properties.length; i++)
     typeDef.setProperty(instance, typeDef.properties[i].name, values[i]);
+  for (const [name, note] of notes) noteWireField(instance, name, note);
   return instance;
+}
+
+/**
+ * Rule 0 of docs/tensor-quantized.md, "Validation", goes by wire type: for a well-known record,
+ * an integer field that arrived as anything but an integer is noted with the record, and its
+ * `validate` reads the note. The parser itself refuses nothing.
+ */
+function noteField(
+  notes: Array<[string, WireFieldNote]>,
+  typeDef: ITypeDef,
+  index: number,
+  current: ParsedTdu,
+  short: boolean,
+  data: Uint8Array,
+  offset: number,
+  value: unknown,
+): void {
+  const property = typeDef.properties[index];
+  if (!arrivedOutsideIntegerDeclaration(property.valueType, current.identifier, current.metadata)) return;
+  notes.push([
+    property.name,
+    { value, bytes: short ? null : data.slice(offset, offset + current.totalLength) },
+  ]);
 }
 
 /** Decode an enum TDU: a single constant-index byte resolved via the typedef. */
@@ -705,6 +739,8 @@ async function recordParserAsync(
   let length = tdu.payloadLength;
   const ends = offset + length;
   let previous: ParsedTdu | null = null;
+  const wellKnown = isWellKnownTypeDef(typeDef);
+  const notes: Array<[string, WireFieldNote]> = [];
 
   for (let i = 0; i < typeDef.properties.length; i++) {
     const current = await ParsedTdu.parseAsync(
@@ -716,6 +752,7 @@ async function recordParserAsync(
       requestSequence,
     );
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
+    const short = current.tduClass === TduClass.Extension;
 
     // A field of a record in a position that leases (docs/tensor-arguments.md) may be a head,
     // in its complete typed form only: it is read before a short form takes another's type.
@@ -738,6 +775,8 @@ async function recordParserAsync(
 
     if (current.totalLength <= 0)
       throw new Error("Error while parsing structured data.");
+    // A head is a tensor, which the value itself says; only a decoded field is noted.
+    if (wellKnown && !head) noteField(notes, typeDef, i, current, short, tdu.data, offset, values[i]);
     offset += current.totalLength;
     length -= current.totalLength;
     previous = current;
@@ -746,6 +785,7 @@ async function recordParserAsync(
   const instance = typeDef.createInstance();
   for (let i = 0; i < typeDef.properties.length; i++)
     typeDef.setProperty(instance, typeDef.properties[i].name, values[i]);
+  for (const [name, note] of notes) noteWireField(instance, name, note);
   return instance;
 }
 

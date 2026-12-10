@@ -1,3 +1,4 @@
+import { copyWireNotes } from "../data/wellKnown.js";
 import { LeaseRef } from "../data/LeaseRef.js";
 import { RaggedTensor } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
@@ -89,6 +90,8 @@ export function leasePositions(
             enumerable: true,
             configurable: true,
           });
+        // A relayed built-in record keeps the fields that arrived outside their declaration.
+        copyWireNotes(value, copy);
         return copy;
       },
     };

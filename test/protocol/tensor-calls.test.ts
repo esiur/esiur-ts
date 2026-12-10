@@ -18,7 +18,7 @@ import { EpPacketReply } from "../../src/net/packets/EpPacketReply.js";
 import { EpPacketRequest } from "../../src/net/packets/EpPacketRequest.js";
 import { EpConnection, type EpConnectionOptions } from "../../src/protocol/EpConnection.js";
 import type { LeaseHost } from "../../src/protocol/EpConnectionLeases.js";
-import { TensorLease } from "../../src/protocol/index.js";
+import { LeaseCopies, TensorLease } from "../../src/protocol/index.js";
 import type { EpResource } from "../../src/protocol/EpResource.js";
 import { EpServer } from "../../src/protocol/EpServer.js";
 import { Export, event, Historical, type EventSource } from "../../src/resource/decorators.js";
@@ -180,6 +180,23 @@ class Model extends Resource {
   fail(_x: Tensor): number {
     throw new Error("The model refuses.");
   }
+
+  /** The weights the model serves and keeps training. */
+  @Export(t.tensor(t.f32)) accessor weights: Tensor = counting([2, 2]);
+
+  /** The property's own tensor, not a copy of it. */
+  @Export(t.tensor(t.f32))
+  current(): Tensor {
+    this.calls++;
+    return this.weights;
+  }
+
+  /** A plain list where a tensor is declared: the library makes the tensor. */
+  @Export(t.tensor(t.f32), [t.i32])
+  listed(count: number): number[] {
+    this.calls++;
+    return Array.from({ length: count }, (_, i) => i);
+  }
 }
 
 type ModelProxy = EpResource & {
@@ -195,6 +212,8 @@ type ModelProxy = EpResource & {
   makeLayer(rows: number): AsyncReply<Layer>;
   pair(rows: number): AsyncReply<unknown[]>;
   fail(x: unknown): AsyncReply<number>;
+  current(): AsyncReply<Tensor>;
+  listed(count: number): AsyncReply<Tensor>;
 };
 
 const open: (() => Promise<void>)[] = [];
@@ -584,6 +603,111 @@ describe("handles", () => {
     expect(back).toBe(argument);
     expect(reads.reads).toBe(0);
     expect(node.client.leases.ownedCount).toBe(0);
+  });
+});
+
+describe("leaseCopies", () => {
+  /** The tensors a side serves its leases from. */
+  const served = (connection: EpConnection): Array<Tensor | null> =>
+    [...(connection.leases as unknown as { owned: Map<number, { tensor: Tensor | null }> }).owned.values()].map(
+      (lease) => lease.tensor,
+    );
+
+  it("gives the caller the old bytes of a property's own tensor that is written while it loads", async () => {
+    const node = await startNode({ serverInline: 1024 });
+    expect(node.server.leaseCopies).toBe(LeaseCopies.Results);
+    const weights = (node.model.weights = counting([64, 64]));
+    const handle = (await node.remote.invokeLeased(node.index("current"), [])) as TensorLease;
+    expect(served(node.server)).toHaveLength(1);
+    expect(served(node.server)[0]).not.toBe(weights);
+
+    // The caller has read the first rows; the model trains on, in place, and then replaces the property.
+    expect(floats(await handle.getRegion([0, 0], [1, 4]))).toEqual([0, 1, 2, 3]);
+    (weights.data as Float32Array).fill(-1);
+    node.model.weights = counting([2, 2]);
+    expect(floats(await handle.getRegion([63, 60], [1, 4]))).toEqual([4092, 4093, 4094, 4095]);
+    const loaded = await handle.load<Tensor>();
+    expect(sum(loaded)).toBe(triangle(64 * 64));
+    handle.release();
+    await waitFor(() => node.server.leases.ownedCount === 0, "the release");
+
+    // The same through a plain call: the write lands as soon as the lease is registered, before
+    // the reply is sent and so before any read of the caller's load.
+    const next = (node.model.weights = counting([64, 64]));
+    const leases = node.server.leases;
+    const register = leases.registerOwnedLeases.bind(leases);
+    let written = 0;
+    vi.spyOn(leases, "registerOwnedLeases").mockImplementation((...args) => {
+      const ids = register(...args);
+      (next.data as Float32Array).fill(-1);
+      written++;
+      return ids;
+    });
+    expect(sum(await node.remote.current())).toBe(triangle(64 * 64));
+    expect(written).toBe(1);
+    expect(floats(next).slice(0, 2)).toEqual([-1, -1]);
+  });
+
+  it("serves a result by reference with none", async () => {
+    const node = await startNode({ serverInline: 1024 });
+    node.server.leaseCopies = LeaseCopies.None;
+    const weights = (node.model.weights = counting([64, 64]));
+    const handle = (await node.remote.invokeLeased(node.index("current"), [])) as TensorLease;
+    expect(served(node.server)).toEqual([weights]);
+    expect(served(node.server)[0]).toBe(weights);
+    (weights.data as Float32Array).fill(-1);
+    // The operator's statement was false here, and the caller reads what was written.
+    expect(floats(await handle.getRegion([0, 0], [1, 4]))).toEqual([-1, -1, -1, -1]);
+    handle.release();
+    await waitFor(() => node.server.leases.ownedCount === 0, "the release");
+  });
+
+  it("does not copy an argument lease by default, and copies it with all", async () => {
+    const node = await startNode({ clientInline: 1024 });
+    expect(node.client.leaseCopies).toBe(LeaseCopies.Results);
+    const argument = counting([64, 64]);
+    const release = gate(node.model);
+
+    const first = node.remote.sum(argument);
+    await waitFor(() => node.model.calls === 1, "the function to run");
+    expect(served(node.client)).toHaveLength(1);
+    expect(served(node.client)[0]).toBe(argument);
+    release();
+    expect(await first).toBe(triangle(64 * 64));
+
+    node.client.leaseCopies = LeaseCopies.All;
+    const hold = gate(node.model);
+    const second = node.remote.sum(argument);
+    await waitFor(() => node.model.calls === 2, "the function to run again");
+    expect(served(node.client)).toHaveLength(1);
+    expect(served(node.client)[0]).not.toBe(argument);
+    hold();
+    expect(await second).toBe(triangle(64 * 64));
+    expect(node.client.leases.ownedCount).toBe(0);
+  });
+
+  it("does not copy again a tensor the library made from a returned list", async () => {
+    const node = await startNode({ serverInline: 1024 });
+    const register = vi.spyOn(node.server.leases, "registerOwnedLeases");
+    const handle = (await node.remote.invokeLeased(node.index("listed"), [4096])) as TensorLease;
+    const [sources, , options] = register.mock.calls[0];
+    expect(options?.converted?.has(sources[0] as Tensor)).toBe(true);
+    expect(served(node.server)[0]).toBe(sources[0]);
+    expect(floats(await handle.getRegion([4092], [4]))).toEqual([4092, 4093, 4094, 4095]);
+    handle.release();
+    await waitFor(() => node.server.leases.ownedCount === 0, "the release");
+  });
+
+  it("takes the three values, and the boolean of the first previews", async () => {
+    const all = await startNode({ options: { leaseCopies: true } });
+    expect(all.client.leaseCopies).toBe("all");
+    const none = await startNode({ options: { leaseCopies: false } });
+    expect(none.client.leaseCopies).toBe("none");
+    const results = await startNode({ options: { leaseCopies: "results" } });
+    expect(results.client.leaseCopies).toBe("results");
+    await expect(startNode({ options: { leaseCopies: "some" as never } })).rejects.toThrow(
+      'leaseCopies is "none", "results" or "all", not some.',
+    );
   });
 });
 

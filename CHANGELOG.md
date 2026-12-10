@@ -32,7 +32,7 @@
   argument before any read.
 - **Settings**, connection options and properties: `maximumArgumentLoad`, `maximumResultLoad` and
   `maximumLeasedBytes` (256 MiB each), `maximumLeases` (1024), `leaseIdleTimeout` (60,000 ms),
-  `maximumPendingLeaseReads` (64), `leaseCopies` (false), `leaseReadWindow` (4) and
+  `maximumPendingLeaseReads` (64), `leaseCopies` (`"results"`), `leaseReadWindow` (4) and
   `leaseStallTimeout` (30,000 ms); `WarehouseConfiguration.maximumLeasedBytes` (0) bounds the
   process. 0 is no bound, or never for a timeout. `inlineTensorLimit` is a setting of every
   connection; a server's value is the default of its connections, and a client sets its own.
@@ -60,20 +60,32 @@
   `0xFFFFFFFFFFFFFFFF` are reserved for definitions built into every library
   (`isWellKnownTypeDefId`, `wellKnownTypeDefById`); `QuantizedTensor`, exported from the package
   root, is `0xFFFFFFFFFFFFFF01` (`QUANTIZED_TENSOR_TYPEDEF_ID`), a record of the quantized values
-  and their parameters with the fields `Axis`, `BlockSize`, `Packing` (`QuantizedPacking.Int4`,
-  `UInt4`, `Float4E2M1`), `Scale` (a `Float32` tensor), `Values`, `Width` and `ZeroPoint`, named as
-  on the wire. It covers per-tensor, per-axis and blocked quantization and 4-bit values packed two
-  to a byte. `t.quantizedTensor` declares a member of it. It is written as `LocalType64` on a
+  and their parameters with the fields `Blocks` (one block size per dimension, or `null`),
+  `Packing` (`QuantizedPacking.Int4`, `UInt4`, `Float4E2M1`), `Scale` (a tensor of `Float16`,
+  `BFloat16`, `Float32` or `Float64`), `Values`, `Width` and `ZeroPoint`, named as
+  on the wire. It covers per-tensor, per-axis and blocked quantization, blocks in several
+  dimensions, and 4-bit values packed two to a byte; `QuantizedTensor.perAxis` and
+  `QuantizedTensor.blocked` give the `Blocks` of the common forms. `t.quantizedTensor` declares a member of it. It is written as `LocalType64` on a
   connection too, with its integer fields as `UInt8` and `UInt32`, and a client without a
   warehouse composes and leases it. It is never fetched, cached or synced, `LinkTypeDefs` leaves it
   out, and `TypeDefById` answers it with a fixed `TypeDefInfo`. A definition a peer sends for an id
   in the range is refused (`TypeDef 18446744073709551361 is well-known and is never taken from a
   peer.`), and so are `RemoteType64` with such an id and an id with no built-in definition. A class
   or enum named `Esiur.QuantizedTensor` is refused.
-- **Rule 0 of `QuantizedTensor` validation.** `Axis`, `BlockSize`, `Packing` and `Width` are
-  judged by value before the other rules: any integer type in its declared range passes, and
-  anything else is refused with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not
-  300.`` and the like. The fixture gains `quantizedFields` (9 entries, 1019 in all). This also fixes a `TypeError` on a `BlockSize` received as `UInt64`, and the record composer now writes a decoded field that is out of range as it was received instead of wrapping it.
+- **Rule 0 of `QuantizedTensor` validation.** `Packing`, `Width` and `Blocks` are judged before
+  the other rules, by the type they were sent as and then by value: any integer type in its
+  declared range passes (for `Blocks`, a typed list of one), an integer out of range is refused
+  with ``QuantizedTensor `Packing` must be an integer from 0 to 255, not 300.``, and a float, a
+  decimal, a `Bool`, a string or `Null` with ``QuantizedTensor `Packing` must be an integer from 0
+  to 255.`` A record built in code is judged by value. The fixture section `quantizedFields` has
+  29 entries, and a record decoded and sent on keeps a refused field as it was received.
+- **The pre-freeze changes of 2026-12-10** (`docs/pre-freeze-changes.md`), breaking for earlier
+  4.0 previews: `QuantizedTensor` has six fields instead of seven (`Blocks` replaces `Axis` and
+  `BlockSize`; a per-axis record on axis 0 of rank 2 is `Blocks: [1, 0]`), with a new fixed
+  `TypeDefInfo` and signature under the same id; and `leaseCopies` is `"none"`, `"results"` or
+  `"all"` (`LeaseCopies`), default `"results"`: a leased result is copied when it is leased, so a
+  caller reads the bytes it had then, and a node that returns only fresh tensors can set
+  `"none"`. The boolean is still taken in the options (`true` is `"all"`, `false` is `"none"`).
 - **Validation at the member boundary.** `validate()` checks the shapes and element types of the
   fields, never the elements, and throws `QuantizedTensorError` (a `TensorDeclarationError`) with
   the rule's message. It runs on a top-level record when a property is set, an event is emitted, a
