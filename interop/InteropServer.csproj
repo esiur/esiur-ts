@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\esiur-dotnet\Libraries\Esiur\Esiur.csproj" OutputItemType="Analyzer" />
+    <ProjectReference Include="..\..\esiur-dotnet\Libraries\Esiur.Serving\Esiur.Serving.csproj" />
   </ItemGroup>
 
 </Project>

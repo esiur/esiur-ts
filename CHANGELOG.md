@@ -185,6 +185,10 @@
   `InvocationContext.signal` aborted, and is not run if it still waits for admission or loads its
   arguments; then the request is answered `Completed`. A running stream still ends `Completed`.
   A relay cancels the call it sent on. An older node answers `NotAllowed`, which is ignored.
+- **`ExceptionCode.Busy` (52)** (`docs/serving.md`): a node too busy to take a call, a full
+  queue of a served model or one that is stopping, answers an Execution error with this code.
+  TypeScript nodes do not serve models. The interop suite calls the model the C# node serves
+  behind a batcher, reads its `ServingStatus` and is told `Busy` (`interop/serving.test.ts`).
 
 ## 4.0.0-preview.1
 
