@@ -4,7 +4,8 @@ import { ExceptionCode } from "../core/ExceptionCode.js";
 import { LeaseErrors, MAXIMUM_CALL_DEADLINE } from "../data/Leases.js";
 
 // The deadlines of calls (docs/call-deadline.md): the clock and the timer both sides use, what a
-// node keeps of a call it serves, and what a function is told of it.
+// node keeps of a call it serves, which a deadline or a cancel ends, and what a function is told
+// of it.
 
 /** Milliseconds of a clock that never goes back. */
 export function monotonicNow(): number {
@@ -18,6 +19,11 @@ export function deadlineExceeded(milliseconds: number): AsyncException {
     ExceptionCode.DeadlineExceeded,
     LeaseErrors.deadlineExceeded(milliseconds),
   );
+}
+
+/** The error of a call its caller cancelled (docs/call-deadline.md, "Cancel"). */
+export function callCancelled(): AsyncException {
+  return new AsyncException(ErrorType.Management, ExceptionCode.Cancelled, LeaseErrors.cancelled);
 }
 
 /**
@@ -43,8 +49,9 @@ export function startDeadlineTimer(endsAt: number, callback: () => void): () => 
  */
 export interface InvocationContext {
   /**
-   * Aborted at the deadline of the call, and when a stream is terminated; its `reason` at the
-   * deadline is the `DeadlineExceeded` error. The result of a function that runs on is dropped.
+   * Aborted at the deadline of the call, when its caller cancels it, and when a stream is
+   * terminated; its `reason` at the deadline is the `DeadlineExceeded` error, at a cancel the
+   * `Cancelled` error. The result of a function that runs on is dropped.
    */
   readonly signal: AbortSignal;
   /**
@@ -56,7 +63,9 @@ export interface InvocationContext {
 
 /**
  * The deadline of one call this node serves, made as the request is read off the connection,
- * which starts its clock. It does nothing until the request turns out to carry a deadline.
+ * which starts its clock. Its timer does nothing until the request turns out to carry a deadline.
+ * It is also what ends the call when its caller cancels it ({@link cancel}): a deadline and a
+ * cancel end a call the same way, once, with their own error.
  */
 export class ServedDeadline {
   private readonly arrivedAt = monotonicNow();
@@ -65,9 +74,18 @@ export class ServedDeadline {
   private controller: AbortController | undefined;
   private hasPassed = false;
   private cleared = false;
+  /** The error that ended the call. */
+  private ending: AsyncException | undefined;
 
-  /** @param answer answers the call with `DeadlineExceeded`; run once, and not once {@link clear}ed */
-  constructor(private readonly answer: (milliseconds: number) => void) {}
+  /**
+   * @param answer answers the call with `ending`: `DeadlineExceeded`, with the `Deadline` the
+   *   request carried, or `Cancelled`, with `null`; run once, and not once {@link clear}ed
+   * @param done runs once the call is answered or {@link clear}ed: it is no longer in progress
+   */
+  constructor(
+    private readonly answer: (milliseconds: number | null, ending: AsyncException) => void,
+    private readonly done?: () => void,
+  ) {}
 
   /** The request carries this `Deadline`. */
   start(milliseconds: number): void {
@@ -81,9 +99,14 @@ export class ServedDeadline {
     return this.milliseconds !== null;
   }
 
-  /** Whether the deadline ended the call, which is then answered. */
+  /** Whether the deadline or a cancel ended the call, which is then answered. */
   get passed(): boolean {
     return this.hasPassed;
+  }
+
+  /** Whether a cancel, not the deadline, ended the call. */
+  get cancelled(): boolean {
+    return this.ending?.code === ExceptionCode.Cancelled;
   }
 
   private get left(): number {
@@ -99,7 +122,7 @@ export class ServedDeadline {
   get abort(): AbortController {
     if (!this.controller) {
       this.controller = new AbortController();
-      if (this.hasPassed) this.controller.abort(deadlineExceeded(this.milliseconds!));
+      if (this.hasPassed) this.controller.abort(this.ending);
     }
     return this.controller;
   }
@@ -119,17 +142,37 @@ export class ServedDeadline {
 
   /** The deadline: the call is answered, then everything that works for it is told. */
   pass(): void {
+    this.end(this.milliseconds!, deadlineExceeded(this.milliseconds!));
+  }
+
+  /**
+   * Its caller cancels the call (docs/call-deadline.md, "Cancel"): it ends as at its deadline,
+   * with `Cancelled`. False when the call has already ended or been answered, its deadline
+   * included when it has passed by the clock and its timer is late: that ends it here.
+   */
+  cancel(): boolean {
+    if (this.check() || this.cleared) return false;
+    this.end(null, callCancelled());
+    return true;
+  }
+
+  /** Ends the call once: it is answered, then everything that works for it is told. */
+  private end(milliseconds: number | null, ending: AsyncException): void {
     if (this.hasPassed || this.cleared) return;
     this.hasPassed = true;
+    this.ending = ending;
     this.stopTimer?.();
-    this.answer(this.milliseconds!);
-    this.controller?.abort(deadlineExceeded(this.milliseconds!));
+    this.answer(milliseconds, ending);
+    this.done?.();
+    this.controller?.abort(ending);
   }
 
   /** The call ended another way. */
   clear(): void {
+    const first = !this.cleared && !this.hasPassed;
     this.cleared = true;
     this.stopTimer?.();
+    if (first) this.done?.();
   }
 
   /** What a function that asks for its context is given. */

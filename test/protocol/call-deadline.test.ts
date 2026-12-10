@@ -403,7 +403,7 @@ const big = (): Tensor => Tensor.zeros(t.f32, [64, 64]); // 16 KiB
 describe("the clock of a deadline", () => {
   it("answers once, at the deadline and never before, and not once it was cleared", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
-    const answers: number[] = [];
+    const answers: Array<number | null> = [];
     const passed = new ServedDeadline((milliseconds) => answers.push(milliseconds));
     const signal = passed.signal;
     expect(passed.timeLeft).toBeUndefined();

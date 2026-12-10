@@ -157,7 +157,7 @@ import {
 } from "../data/wellKnown.js";
 import { adaptContract } from "./contractBinding.js";
 import { TypedMap } from "../data/descriptors.js";
-import { ServedDeadline, deadlineExceeded, monotonicNow, startDeadlineTimer } from "./CallDeadline.js";
+import { ServedDeadline, callCancelled, deadlineExceeded, monotonicNow, startDeadlineTimer } from "./CallDeadline.js";
 import { ServerInvocationContext, isIterableResult } from "./ServerInvocationContext.js";
 import { normalizeEsiurEndpoint } from "./EpProtocol.js";
 import {
@@ -290,6 +290,14 @@ export interface EpCallOptions {
    */
   deadline?: number;
   /**
+   * Cancels the call (docs/call-deadline.md, "Cancel"). When it is aborted before the call is
+   * answered, the call fails here at once with Management `Cancelled`, whatever the signal's
+   * reason, its argument leases end as they do when a caller gives up, and the node is sent a
+   * `TerminateExecution` for it, whose answer is not waited for. A signal that is already aborted
+   * fails the call and sends nothing. A stream that has started is ended this way too.
+   */
+  signal?: AbortSignal;
+  /**
    * @internal A relay: a handle of another connection is composed as a forwarding lease and
    * not loaded, and the result's handles are kept unloaded (docs/tensor-arguments.md, "Relay").
    */
@@ -316,6 +324,8 @@ interface CallState {
     waited: boolean;
     readonly stopTimer: () => void;
   } | null;
+  /** Whether the request was sent: a call cancelled before it sends nothing. */
+  sent: boolean;
 }
 
 /** What the node does at the end of a call it serves (docs/tensor-arguments.md, "Node"). */
@@ -706,6 +716,13 @@ export class EpConnection extends NetworkConnection {
    * counterpart that keys these the same way).
    */
   private readonly invocations = new Map<number, ServerInvocationContext>();
+  /**
+   * The calls this node serves that are in progress, by callback id: waiting for their managers
+   * or admission, loading their arguments or running, until they are answered. What a
+   * `TerminateExecution` that names a call that is not a running stream cancels
+   * (docs/call-deadline.md, "Cancel").
+   */
+  private readonly servedCalls = new Map<number, ServedDeadline>();
   /** Preserves property/event delivery order while async decoding attaches referenced resources. */
   private notificationQueue: Promise<void> = Promise.resolve();
   private notificationGeneration = 0;
@@ -1840,9 +1857,12 @@ export class EpConnection extends NetworkConnection {
     makeReply: (callbackId: number) => R,
   ): R {
     let deadline: number | null;
+    const { signal } = payload.options;
     try {
       deadline = callDeadline(payload.options.deadline);
       if (deadline === 0) throw deadlineExceeded(0);
+      // A call cancelled before it is sent sends nothing (docs/call-deadline.md, "Cancel").
+      if (signal?.aborted) throw callCancelled();
     } catch (error) {
       const reply = makeReply(0);
       reply.triggerError(AsyncException.from(error));
@@ -1862,10 +1882,11 @@ export class EpConnection extends NetworkConnection {
 
     const callbackId = this.nextCallbackId();
     const reply = makeReply(callbackId);
-    const state: CallState = { action, call: {}, options: payload.options, pinned: [], deadline: null };
+    const state: CallState = { action, call: {}, options: payload.options, pinned: [], deadline: null, sent: false };
     this.requests.set(callbackId, reply);
     this.calls.set(callbackId, state);
     if (deadline !== null) this.startCallDeadline(callbackId, reply, state, deadline);
+    if (signal) this.watchCallSignal(callbackId, reply, state, signal);
     // A reply that fails here while the request is still pending is the caller giving up.
     reply.error(() => {
       if (this.requests.get(callbackId) === reply) this.giveUpCall(callbackId);
@@ -1971,6 +1992,7 @@ export class EpConnection extends NetworkConnection {
 
     this.runtimeMetrics?.sentRequest();
     try {
+      state.sent = true;
       this.send(EpPacket.composeRequest(state.action, callbackId, value));
     } catch (error) {
       // A browser WebSocket can become CLOSING between the isConnected check and the send.
@@ -1994,6 +2016,31 @@ export class EpConnection extends NetworkConnection {
     });
     state.deadline = { endsAt, milliseconds, waited: false, stopTimer };
     reply.onReady(stopTimer).error(stopTimer);
+  }
+
+  /**
+   * Cancels a call when `signal` is aborted before it resolves (docs/call-deadline.md, "Cancel"):
+   * it fails here with `Cancelled` and is given up, as at its deadline, and a call that was sent
+   * and is not answered is ended at the node with `TerminateExecution`. Neither answer is waited
+   * for: the call's is one to an id that is forgotten, and that of the request, `NotAllowed` from
+   * a node that cancels only streams, is ignored.
+   */
+  private watchCallSignal(callbackId: number, reply: AsyncReply, state: CallState, signal: AbortSignal): void {
+    const cancel = (): void => {
+      const pending = this.requests.get(callbackId) === reply;
+      reply.triggerError(callCancelled());
+      // A stream that was terminated here has no error to take, and is given up all the same.
+      if (this.requests.get(callbackId) === reply) this.giveUpCall(callbackId);
+      if (!pending || !state.sent || !this.isConnected) return;
+      try {
+        this.sendRequest(EpPacketRequest.TerminateExecution, callbackId).error(() => undefined);
+      } catch {
+        /* the connection cannot send: the node is told nothing, as at a close */
+      }
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    const settled = (): void => signal.removeEventListener("abort", cancel);
+    reply.onReady(settled).error(settled);
   }
 
   /**
@@ -3503,6 +3550,8 @@ export class EpConnection extends NetworkConnection {
 
   /** Send an error/warning reply. */
   sendError(type: ErrorType, callbackId: number, code: number, message = ""): void {
+    // An error answers a call this node serves: it can no longer be cancelled.
+    if (type !== ErrorType.Warning) this.servedCalls.get(callbackId)?.clear();
     if (type === ErrorType.Management)
       this.sendReply(EpPacketReply.PermissionError, callbackId, code, message);
     else if (type === ErrorType.Exception)
@@ -5448,15 +5497,21 @@ export class EpConnection extends NetworkConnection {
    */
   private async serveCall(callbackId: number, serve: (deadline: ServedDeadline) => Promise<boolean>): Promise<void> {
     const session = this.leases.sessionToken;
-    const deadline = new ServedDeadline((milliseconds) => {
-      if (!this.leases.isSession(session)) return;
-      const { type, code, message } = deadlineExceeded(milliseconds);
-      try {
-        this.sendError(type, callbackId, code, message);
-      } catch {
-        /* the connection is gone, and the request with it */
-      }
-    });
+    // The call is in progress, and can be cancelled, until it is answered or ends.
+    const deadline: ServedDeadline = new ServedDeadline(
+      (_milliseconds, { type, code, message }) => {
+        if (!this.leases.isSession(session)) return;
+        try {
+          this.sendError(type, callbackId, code, message);
+        } catch {
+          /* the connection is gone, and the request with it */
+        }
+      },
+      () => {
+        if (this.servedCalls.get(callbackId) === deadline) this.servedCalls.delete(callbackId);
+      },
+    );
+    this.servedCalls.set(callbackId, deadline);
     let bound = false;
     try {
       bound = await serve(deadline);
@@ -5552,6 +5607,7 @@ export class EpConnection extends NetworkConnection {
               forward: true,
               countAgainst: this,
               deadline: deadline.timeLeft,
+              signal: relayCancel(deadline),
             })
           : (resource as unknown as Record<string, (...a: unknown[]) => unknown>)[ft.name](
               ...withInvocationContext(ft, args, deadline),
@@ -5719,10 +5775,11 @@ export class EpConnection extends NetworkConnection {
       );
     }
     for (const { ref, handle } of held) bound.set(ref, handle);
-    // At the deadline the loads fail, and what a running function reads from its handles.
-    const signal = deadline.isSet ? deadline.signal : undefined;
+    // At the deadline or a cancel the loads fail, the wait for admission ends, and what a running
+    // function reads from its handles fails.
+    const signal = deadline.signal;
     if (held.length > 0)
-      signal?.addEventListener("abort", () => this.leases.stopReads(held.map(({ handle }) => handle)), { once: true });
+      signal.addEventListener("abort", () => this.leases.stopReads(held.map(({ handle }) => handle)), { once: true });
 
     // Admission and loads; a handle parameter allocates only what it reads.
     const loads = held.filter(({ ref }) => !asHandle(ref));
@@ -6142,7 +6199,14 @@ export class EpConnection extends NetworkConnection {
     }
   }
 
-  /** Server handler (TerminateExecution): stop a stream and release its iterator. */
+  /**
+   * Server handler (TerminateExecution): stop a stream and release its iterator, or cancel any
+   * other call in progress (docs/call-deadline.md, "Cancel"). A running stream ends `Completed`,
+   * as it always has. Any other call, and a call of a stream function that has not started its
+   * stream, ends as at its deadline, answered `Cancelled`. Then the request itself is answered
+   * `Completed`. A call that is not in progress, or that ended while the managers judged the
+   * request, is answered `NotAllowed`.
+   */
   private async epRequestTerminateExecution(callbackId: number, tdu: PlainTdu | null): Promise<void> {
     if (!tdu || !this.warehouse) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
@@ -6150,8 +6214,7 @@ export class EpConnection extends NetworkConnection {
     }
 
     const executionCallbackId = Number(this.decode(tdu));
-    const context = this.invocations.get(executionCallbackId);
-    if (!context) {
+    if (!this.invocations.has(executionCallbackId) && !this.servedCalls.has(executionCallbackId)) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAllowed);
       return;
     }
@@ -6167,15 +6230,28 @@ export class EpConnection extends NetworkConnection {
       ))
     )
       return;
-    // The stream may have ended meanwhile, and its ending reply is sent.
-    if (context.isTerminated || this.invocations.get(executionCallbackId) !== context) {
-      this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAllowed);
+
+    // What the request names now: the call may have started its stream, or ended, meanwhile.
+    const context = this.invocations.get(executionCallbackId);
+    if (context) {
+      // A stream that ended meanwhile has sent its ending reply.
+      if (context.isTerminated || this.invocations.get(executionCallbackId) !== context) {
+        this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAllowed);
+        return;
+      }
+      this.invocations.delete(executionCallbackId);
+      void this.terminateQuietly(context);
+      this.sendReply(EpPacketReply.Completed, executionCallbackId);
+      this.sendReply(EpPacketReply.Completed, callbackId);
       return;
     }
 
-    this.invocations.delete(executionCallbackId);
-    void this.terminateQuietly(context);
-    this.sendReply(EpPacketReply.Completed, executionCallbackId);
+    // Answers the call `Cancelled`, stops its argument reads and tells its function; false for a
+    // call that was answered meanwhile.
+    if (!this.servedCalls.get(executionCallbackId)?.cancel()) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAllowed);
+      return;
+    }
     this.sendReply(EpPacketReply.Completed, callbackId);
   }
 
@@ -7644,6 +7720,9 @@ export class EpConnection extends NetworkConnection {
 
     for (const invocation of this.invocations.values()) void this.terminateQuietly(invocation);
     this.invocations.clear();
+    // The calls of the closed session go on as they did (docs/call-deadline.md, "A closed
+    // connection"); a TerminateExecution of the next session does not reach them.
+    this.servedCalls.clear();
 
     if (this.shouldAutoReconnect()) this.scheduleReconnect();
   }
@@ -7936,6 +8015,25 @@ function callDeadline(value: number | null | undefined): number | null {
 function withInvocationContext(ft: FunctionTemplate, args: unknown[], deadline: ServedDeadline): unknown[] {
   if (!ft.context) return args;
   return [...ft.args.map((_, i) => args[i]), deadline.context()];
+}
+
+/**
+ * What cancels the call a relay sends on: a cancel of the call it serves, and nothing else. At
+ * its deadline the next node has a deadline of its own, and the end of a stream is not a cancel
+ * (docs/call-deadline.md, "Cancel").
+ */
+function relayCancel(deadline: ServedDeadline): AbortSignal {
+  const controller = new AbortController();
+  if (deadline.cancelled) controller.abort();
+  else
+    deadline.signal.addEventListener(
+      "abort",
+      () => {
+        if (deadline.cancelled) controller.abort();
+      },
+      { once: true },
+    );
+  return controller.signal;
 }
 
 /**
