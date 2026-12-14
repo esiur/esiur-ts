@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **JSON of received values.** `Uuid`, `Decimal128`, `Int128`, `UInt128` and `ResourceLink` have a
+  `toJSON` that writes their text, so `JSON.stringify` of a record holding one no longer writes
+  their internals. The new `esiurJsonReplacer` writes a `bigint` (an `Int64`/`UInt64` beyond what a
+  number holds exactly, which `JSON.stringify` refuses) as its decimal text, a `Map` as an object
+  (or `[key, value]` pairs when a key is neither a string nor a number) and a `Set` as an array.
+
 - **Property writes can be awaited, and a refused write is rolled back** (`docs/property-writes.md`).
   `EpResource.setProperty(name, value, { optimistic })` resolves when the node accepted the write
   and rejects with its error. `proxy.Name = value` still writes optimistically, but its answer is no

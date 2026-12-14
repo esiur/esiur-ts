@@ -32,6 +32,11 @@ export class Int128 {
     return (this.value >> 64n) & MASK64;
   }
 
+  /** `JSON.stringify` writes the decimal text: a JSON number cannot hold 128 bits. */
+  toJSON(): string {
+    return this.toString();
+  }
+
   toString(): string {
     return this.value.toString();
   }

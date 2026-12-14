@@ -13,6 +13,7 @@ export * from "./NotModified.js";
 export * from "./ResourceId.js";
 export * from "./ResourceLink.js";
 export * from "./widths.js";
+export * from "./json.js";
 export * from "./TruIdentifier.js";
 export * from "./Tru.js";
 export * from "./Tensor.js";

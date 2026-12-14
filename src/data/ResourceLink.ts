@@ -4,6 +4,11 @@
  */
 export class ResourceLink {
   constructor(readonly link: string) {}
+  /** `JSON.stringify` writes the link. */
+  toJSON(): string {
+    return this.toString();
+  }
+
   toString(): string {
     return this.link;
   }

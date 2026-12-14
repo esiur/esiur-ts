@@ -16,6 +16,11 @@ export class Uuid {
     this.data = data.slice(offset, offset + 16);
   }
 
+  /** `JSON.stringify` writes the canonical 8-4-4-4-12 text. */
+  toJSON(): string {
+    return this.toString();
+  }
+
   toString(): string {
     return (
       `${DC.toHex(this.data, 0, 4)}-${DC.toHex(this.data, 4, 2)}-` +

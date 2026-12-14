@@ -86,6 +86,11 @@ export class Decimal128 {
     return Decimal128.parse(value.toString());
   }
 
+  /** `JSON.stringify` writes the exact decimal text, never a rounded number. */
+  toJSON(): string {
+    return this.toString();
+  }
+
   toString(): string {
     let digits = this.mantissa.toString();
     let result: string;
