@@ -942,9 +942,15 @@ export class EpConnection extends NetworkConnection {
     return this.remoteIdentity;
   }
 
-  /** Derived session key, when the selected authentication protocol creates one. */
+  /**
+   * A copy of the derived session key, when the selected authentication protocol creates one.
+   *
+   * @deprecated The key of a session derives the secrets of the session tokens issued in it
+   * (docs/session-token.md): code that reads it can sign in as the account. The library needs no
+   * caller to have it; this accessor is kept for 4.0 previews and returns a copy.
+   */
   get authenticationSessionKey(): Uint8Array | null {
-    return this.sessionKey;
+    return this.sessionKey ? this.sessionKey.slice() : null;
   }
 
   private reconnectUrl?: string;

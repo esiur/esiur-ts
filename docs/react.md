@@ -76,6 +76,61 @@ function Folder({ path }: { path: string }) {
 - `useResourceEvent(resource, event, handler)` subscribes once per resource and event. An inline
   handler does not resubscribe on each render: the latest one is called.
 
+## Signing in with a session token
+
+A browser should not keep the user's password. A node that lists `SessionToken` (esiur-dotnet
+with `UseSessionTokens`) issues a token on a password session. The app keeps the token and signs
+in with it on every reconnect and page load (docs/session-token.md).
+
+```tsx
+import { LocalStorageSessionTokenStorage, SessionTokenSignIn } from "esiur";
+import { EsiurProvider, sameOriginWebSocketUrl, useSignIn } from "esiur/react";
+
+const signIn = new SessionTokenSignIn({
+  url: "ep://mail",
+  storage: new LocalStorageSessionTokenStorage("mail.session"),
+  connectionOptions: { webSocketUri: sameOriginWebSocketUrl("/esiur") },
+  lifetimeSeconds: remember ? 14 * 86400 : 8 * 3600,
+  label: "Mail in the browser",
+  autoRenew: true,
+});
+
+function App() {
+  const { state, connection, error } = useSignIn(signIn);
+  useEffect(() => void signIn.restore(), []); // StrictMode-safe: one restore at a time
+  if (state === "restoring") return <Splash />;
+  if (connection)
+    return (
+      <EsiurProvider connection={connection}>
+        <Mail onSignOut={() => signIn.signOut()} />
+      </EsiurProvider>
+    );
+  return <Login error={error} busy={state === "signingIn"} onSubmit={(user, password) => signIn.signIn(user, password)} />;
+}
+```
+
+- **Sign in**: `signIn(user, password)` opens a connection with the password, asks for a token,
+  stores it, and makes the connection reconnect with the token. The password is not kept. It
+  fails with `AccessDenied` for a wrong password and with `NotSupported` for a node without
+  tokens. A node that cannot be reached fails it at once; nothing retries a password.
+- **On load**: `restore()` signs in with the stored token. While the node cannot be reached the
+  state stays `restoring` and the connection keeps retrying, so `useConnectionState` can show
+  "offline". A token the node refuses is deleted and the state becomes `signedOut`. That is
+  `AccessDenied`, the same as a wrong password: expired, revoked, or renewed by a tab whose
+  storage this one does not share.
+- **Several tabs** share `localStorage`. When one tab renews the token, the others' copies stop
+  working. A tab whose token is refused reads the storage again before it gives up, and goes on
+  with the renewed token.
+- **Sign out**: `signOut()` revokes the token on the node, deletes it and closes the connection.
+  The node closes the other sessions of that token too (other tabs), which then come to
+  `signedOut`.
+- **Renewal**: with `autoRenew`, a session opened with the token renews it when less than a fifth
+  of its lifetime is left. Without it the token ends at its expiry, and the user signs in again.
+- The token in `localStorage` can be read by any script in the page, as a JWT kept there can.
+  Its expiry, revocation and the node's idle timeout bound the damage. Serve the page with a
+  strict Content Security Policy, and over `https:`/`wss:`, since nothing here encrypts traffic.
+- `EsiurProvider` with a `connection` never closes it: the sign-in object owns it.
+
 ## Records and attached resources
 
 Two kinds of values come back from a node:

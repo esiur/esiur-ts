@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Session tokens, client side** (`docs/session-token.md`; the specification is esiur-dotnet's).
+  `EpConnection.requestToken({ lifetimeSeconds, label })`, `renewToken()` and `revokeToken(id?)`,
+  sent only to a node that lists `SessionToken` (feature 5), and `token-sha3-v1` through
+  `SessionTokenCredentialProvider`, on the `password-sha3-v1` handshake. The derivations are
+  exported and pinned to the .NET conformance vectors. `SessionTokenStorage` (with `localStorage`
+  and in-memory implementations): a renewed token is saved, a revoked one deleted, and a refused
+  one read again from the storage once before the connection gives up in `authFailed`. Optional
+  renewal at a fifth of the lifetime. `SessionTokenSignIn` and `useSignIn` (`esiur/react`): sign
+  in with the password once, then with the token (`docs/react.md`).
+- **A TypeScript node answers `Token` with `NotSupported`**, with or without arguments, even when
+  an `onRequest` hook is set, and does not list `SessionToken`.
+- **Authentication.** A provider with no credential to offer fails the open with `AccessDenied`
+  "Authentication initialization failed." (was "Authentication failed."). `PasswordAuthenticationProvider`
+  has `supportsMode`, `proveCredential` and `credentialsAreCopies`, and the handler's `protocol` is
+  its provider's name. `EpConnection.authenticationSessionKey` is deprecated and returns a copy: a
+  session's key derives the secrets of the tokens issued in it.
+
 - **Packaging.** The package is `"sideEffects": false` (each entry point is one bundled file, which a
   build test keeps so). The README describes Esiur 4, links the React guide and shows how to
   install a local tarball from `npm pack`.

@@ -229,6 +229,13 @@ const connection = await warehouse.get(
 );
 ```
 
+A client can trade the password for a **session token** once, keep the token,
+and sign in with it on every reconnect and page load (`requestToken`,
+`renewToken`, `revokeToken`, `SessionTokenCredentialProvider`,
+`SessionTokenSignIn`); see [docs/session-token.md](docs/session-token.md) and
+"Signing in with a session token" in [docs/react.md](docs/react.md). The node
+side is esiur-dotnet's; a TypeScript node answers `Token` with `NotSupported`.
+
 Servers register password providers on the served warehouse the same way:
 
 ```ts
