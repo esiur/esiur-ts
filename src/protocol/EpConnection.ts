@@ -62,6 +62,15 @@ import type { IEncryptionProvider } from "../security/cryptography/IEncryptionPr
 import type { ISymetricCipher } from "../security/cryptography/ISymetricCipher.js";
 import type { EncryptionContext } from "../security/cryptography/EncryptionContext.js";
 import { randomBytes } from "../security/random.js";
+import { SessionToken } from "../security/providers/sessionTokens/SessionToken.js";
+import {
+  SESSION_TOKEN_PROTOCOL,
+  SessionTokenCredentialProvider,
+} from "../security/providers/sessionTokens/SessionTokenCredentialProvider.js";
+import {
+  decodeSessionTokenId,
+  deriveSessionTokenSecret,
+} from "../security/providers/sessionTokens/SessionTokenDerivation.js";
 import { ResourceManagerContext } from "../security/management/ResourceManagerContext.js";
 import { ActionType } from "../security/permissions/ActionType.js";
 import type { Warehouse } from "../resource/Warehouse.js";
@@ -883,6 +892,8 @@ export class EpConnection extends NetworkConnection {
     const previous = this.connectionState;
     if (previous === state && state !== "offline") return;
     this.connectionState = state;
+    if (state === "ready") this.scheduleTokenRenewal();
+    else this.clearTokenRenewal();
     this.onStateChange.emit({
       state,
       previous,
@@ -938,6 +949,11 @@ export class EpConnection extends NetworkConnection {
 
   private reconnectUrl?: string;
   private reconnectUsesEsiurDefaultPort = true;
+  /** A refused token login is waiting for the storage to be read again. */
+  private tokenRecheckPending = false;
+  /** The current session was opened with `token-sha3-v1`. */
+  private openedWithToken = false;
+  private tokenRenewalTimer?: ReturnType<typeof setTimeout>;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectReply?: AsyncReply<boolean>;
   private manualClose = false;
@@ -1048,7 +1064,7 @@ export class EpConnection extends NetworkConnection {
     this.setState("connecting");
     this.opening = true;
     try {
-      await this.openClientSocket(url, useEsiurDefaultPort);
+      await this.openAuthenticated(url, useEsiurDefaultPort);
       this.opening = false;
       this.setState("ready");
     } catch (error) {
@@ -1095,6 +1111,12 @@ export class EpConnection extends NetworkConnection {
     if (encryptionMode != null) this.encryptionMode = encryptionMode;
     if (authenticationProtocol != null) this.authenticationProtocol = authenticationProtocol;
     if (authenticationProvider != null) this.authenticationProvider = authenticationProvider;
+    // A token provider names its protocol and takes the identity from its token; it runs in the
+    // one mode it supports unless another is given (which then fails the handshake).
+    if (authenticationProvider instanceof SessionTokenCredentialProvider) {
+      this.authenticationProtocol = authenticationProvider.defaultName;
+      if (authenticationMode == null) this.authenticationMode = AuthenticationMode.InitializerIdentity;
+    }
     if (identity != null) this.localIdentity = identity;
     if (responderIdentity != null) this.responderIdentity = responderIdentity;
     if (domain != null) this.domain = domain;
@@ -1181,11 +1203,13 @@ export class EpConnection extends NetworkConnection {
       if (this.authenticationMode !== AuthenticationMode.None) {
         const handler = this.getOrCreateInitiatorAuthenticationHandler();
         const initAuthResult = handler.process(null);
+        // No credential to offer (a provider without the password, a token that was revoked or
+        // cleared): the open fails as for wrong credentials, and a reconnect does not try again.
         if (initAuthResult.ruling === AuthenticationRuling.Failed)
           throw new AsyncException(
             ErrorType.Management,
             ExceptionCode.AccessDenied,
-            "Authentication failed.",
+            "Authentication initialization failed.",
           );
         headers.set(EpAuthPacketHeader.AuthenticationProtocol, handler.protocol);
         headers.set(EpAuthPacketHeader.AuthenticationData, initAuthResult.authenticationData);
@@ -1563,7 +1587,10 @@ export class EpConnection extends NetworkConnection {
       mode: this.authenticationMode,
       domain: this.domain,
       hostName: this.hostName,
-      initiatorIdentity: this.localIdentity,
+      // A token connection names the id of the token its provider holds now: a renewed one, or
+      // one read again from storage (docs/session-token.md).
+      initiatorIdentity:
+        provider instanceof SessionTokenCredentialProvider ? (provider.token?.id ?? null) : this.localIdentity,
       responderIdentity: this.responderIdentity,
     });
     if (!handler)
@@ -1681,6 +1708,9 @@ export class EpConnection extends NetworkConnection {
   }
 
   private storeAuthenticationResult(result: AuthenticationResult): void {
+    this.openedWithToken =
+      this.direction === "initiator" && this.authenticationHandler?.protocol === SESSION_TOKEN_PROTOCOL;
+    this.authenticationHandler?.dispose?.();
     this.authSessionEstablished = true;
     this.localIdentity = result.localIdentity;
     this.remoteIdentity = result.remoteIdentity;
@@ -1761,13 +1791,23 @@ export class EpConnection extends NetworkConnection {
       error instanceof AsyncException
         ? error
         : new AsyncException(ErrorType.Management, ExceptionCode.AccessDenied, String(error));
+    this.authenticationHandler?.dispose?.();
     // A handshake that ran out of time is a transport failure, retried like a lost connection;
     // any other refusal (wrong credentials, a refused Login, a missing provider) is final.
     const refused = exception.code !== ExceptionCode.Timeout;
-    if (refused && this.direction === "initiator") this.setState("authFailed", exception);
+    // A refused token whose provider has storage is not final yet: another tab may have renewed
+    // it there. openAuthenticated reads the storage once and tries again before it gives up.
+    const recheck =
+      refused &&
+      this.direction === "initiator" &&
+      this.opening &&
+      this.authenticationProvider instanceof SessionTokenCredentialProvider &&
+      this.authenticationProvider.storage != null;
+    if (recheck) this.tokenRecheckPending = true;
+    if (refused && !recheck && this.direction === "initiator") this.setState("authFailed", exception);
     this.readyReply?.triggerError(exception);
     if (!suppressSend) this.sendAuthData(EpAuthPacketMethod.ErrorTerminate, exception.message);
-    if (refused) this.close();
+    if (refused && !recheck) this.close();
     else this.closeTransport();
   }
 
@@ -3074,6 +3114,258 @@ export class EpConnection extends NetworkConnection {
     return this.get(path, target);
   }
 
+  // ---- session tokens (docs/session-token.md) ------------------------------------------------
+
+  /**
+   * Open the socket and authenticate. When a token login is refused and the token's provider
+   * has storage, the storage is read once more: a different token there (another tab renewed or
+   * signed in) is tried. When that fails too, or there is none, the token is deleted from the
+   * storage and from the provider, and the connection ends in `authFailed`.
+   */
+  private async openAuthenticated(url: string, useEsiurDefaultPort: boolean): Promise<void> {
+    try {
+      await this.openClientSocket(url, useEsiurDefaultPort);
+      return;
+    } catch (error) {
+      if (!this.tokenRecheckPending) throw error;
+      this.tokenRecheckPending = false;
+      const provider = this.authenticationProvider as SessionTokenCredentialProvider;
+      const failed = provider.token;
+      let stored: SessionToken | null = null;
+      try {
+        stored = await provider.storage!.load();
+      } catch {
+        /* unreadable storage: nothing else to try */
+      }
+      if (!stored || stored.sameAs(failed))
+        return this.abandonToken(provider, failed, AsyncException.from(error));
+      provider.token = stored;
+      try {
+        await this.openClientSocket(url, useEsiurDefaultPort);
+      } catch (second) {
+        if (!this.tokenRecheckPending) throw second;
+        this.tokenRecheckPending = false;
+        return this.abandonToken(provider, stored, AsyncException.from(second));
+      }
+    }
+  }
+
+  /** The end of a refused token: deleted, and the connection in `authFailed`. */
+  private async abandonToken(
+    provider: SessionTokenCredentialProvider,
+    failed: SessionToken | null,
+    error: AsyncException,
+  ): Promise<never> {
+    try {
+      // Only the token that failed: one another tab stored meanwhile is left for it.
+      const stored = await provider.storage!.load();
+      if (!stored || stored.sameAs(failed)) await provider.storage!.remove();
+    } catch {
+      /* the storage is the application's; a failure there does not change the outcome */
+    }
+    if (!provider.token || provider.token.sameAs(failed)) provider.token = null;
+    this.setState("authFailed", error);
+    this.close();
+    throw error;
+  }
+
+  /**
+   * Make later reconnects of this connection use a session token instead of the credentials it
+   * was opened with, typically right after {@link requestToken} on a password session: the
+   * password provider is dropped and the connection keeps no reference to it. The session stays
+   * as it is; only the next handshake changes.
+   */
+  useSessionToken(provider: SessionTokenCredentialProvider): void {
+    this.authenticationProvider = provider;
+    this.authenticationProtocol = provider.defaultName;
+    this.authenticationMode = AuthenticationMode.InitializerIdentity;
+    this.scheduleTokenRenewal();
+  }
+
+  /** The token provider of this connection, if it connects with one. */
+  get sessionTokenProvider(): SessionTokenCredentialProvider | undefined {
+    return this.authenticationProvider instanceof SessionTokenCredentialProvider
+      ? this.authenticationProvider
+      : undefined;
+  }
+
+  /** Whether the current session was opened with a session token. */
+  get sessionOpenedWithToken(): boolean {
+    return this.openedWithToken;
+  }
+
+  /**
+   * Ask the node for a session token (`Token` Issue) and compute its secret from this session's
+   * key. Keep it (a {@link SessionTokenStorage}) and connect with it later through a
+   * {@link SessionTokenCredentialProvider}: the password is then no longer needed.
+   *
+   * Fails with `NotSupported`, sending nothing, when the node does not list `SessionToken`.
+   * @throws RangeError at once for a lifetime that is not positive or a label over 128 characters.
+   */
+  requestToken(options: { lifetimeSeconds?: number | null; label?: string | null } = {}): AsyncReply<SessionToken> {
+    let seconds: number | null = null;
+    if (options.lifetimeSeconds != null) {
+      const lifetime = options.lifetimeSeconds;
+      if (typeof lifetime !== "number" || Number.isNaN(lifetime) || lifetime <= 0)
+        throw new RangeError("A token lifetime must be a positive number of seconds.");
+      seconds = Math.min(0xffffffff, Math.ceil(lifetime));
+    }
+    const label = options.label ?? null;
+    if (label != null && label.length > MAXIMUM_TOKEN_LABEL_LENGTH)
+      throw new RangeError(`A token label is at most ${MAXIMUM_TOKEN_LABEL_LENGTH} characters.`);
+    return this.sendTokenRequest(TokenAction.Issue, seconds == null ? null : u32(seconds), label);
+  }
+
+  /**
+   * Replace the token this session was opened with by a new one (`Token` Renew), with the same
+   * label, attributes and lifetime; the old one stops working. The new secret is computed from
+   * this session's key. The connection's {@link SessionTokenCredentialProvider} (and its storage)
+   * gets the new token, so reconnects use it.
+   */
+  renewToken(): AsyncReply<SessionToken> {
+    return this.sendTokenRequest(TokenAction.Renew, null, undefined);
+  }
+
+  /**
+   * Revoke a token of this session's account (`Token` Revoke); with no id, the token this session
+   * was opened with, which signs out: the provider's token is cleared, the storage's deleted, and
+   * this connection closes (the node closes it too). Resolves with the number revoked, 0 or 1.
+   */
+  revokeToken(id: string | null = null): AsyncReply<number> {
+    const reply = new AsyncReply<number>();
+    if (!this.supports(EpFeature.SessionToken)) {
+      reply.triggerError(tokensNotSupported());
+      return reply;
+    }
+    const provider = this.sessionTokenProvider;
+    const own = provider?.token ?? null;
+    const signsOut = own != null && this.openedWithToken && (id == null || id === own.id);
+    this.sendRequest(EpPacketRequest.Token, u8(TokenAction.Revoke), id).then(
+      (result: unknown) => {
+        const count = Array.isArray(result) ? result[0] : undefined;
+        if (typeof count !== "number" && typeof count !== "bigint") {
+          reply.triggerError(malformedTokenReply("the count is missing"));
+          return;
+        }
+        const finish = () => {
+          if (signsOut) {
+            this.clearTokenRenewal();
+            this.close();
+          }
+          reply.trigger(Number(count));
+        };
+        if (provider && own && (id == null || id === own.id) && provider.token === own) {
+          provider.token = null;
+          Promise.resolve()
+            .then(() => provider.storage?.remove())
+            .catch(() => undefined)
+            .then(finish);
+        } else finish();
+      },
+      (error: AsyncException) => reply.triggerError(error),
+    );
+    return reply;
+  }
+
+  private sendTokenRequest(action: TokenAction, argument: unknown, label: string | null | undefined): AsyncReply<SessionToken> {
+    const reply = new AsyncReply<SessionToken>();
+    if (!this.supports(EpFeature.SessionToken)) {
+      reply.triggerError(tokensNotSupported());
+      return reply;
+    }
+    // The node derives the secret from the key of this session as it is when the request
+    // arrives; the copy is of the same key, and is overwritten once the secret is made.
+    const key = this.sessionKey ? this.sessionKey.slice() : null;
+    const request =
+      label === undefined
+        ? this.sendRequest(EpPacketRequest.Token, u8(action), argument)
+        : this.sendRequest(EpPacketRequest.Token, u8(action), argument, label);
+    request.then(
+      (result: unknown) => {
+        let secret: Uint8Array | null = null;
+        let idBytes: Uint8Array | null = null;
+        try {
+          if (!key || key.length === 0) {
+            reply.triggerError(
+              new AsyncException(
+                ErrorType.Management,
+                ExceptionCode.AccessDenied,
+                "This session has no session key to derive a token from.",
+              ),
+            );
+            return;
+          }
+          const items = Array.isArray(result) ? result : [];
+          const id = items[0];
+          const expiry = items[1];
+          idBytes = decodeSessionTokenId(id);
+          if (!idBytes) throw new Error("The token id is not 22 characters of base64url.");
+          if (!(expiry instanceof Date)) throw new Error("The expiry is not a DateTime.");
+          secret = deriveSessionTokenSecret(key, idBytes);
+          const token = new SessionToken(id as string, secret, expiry);
+          const provider = this.sessionTokenProvider;
+          if (action === TokenAction.Renew && provider) {
+            provider.token = token;
+            this.scheduleTokenRenewal();
+            Promise.resolve()
+              .then(() => provider.storage?.save(token))
+              .catch(() => undefined)
+              .then(() => reply.trigger(token));
+            return;
+          }
+          reply.trigger(token);
+        } catch (error) {
+          reply.triggerError(malformedTokenReply(error instanceof Error ? error.message : String(error)));
+        } finally {
+          secret?.fill(0);
+          idBytes?.fill(0);
+          key?.fill(0);
+        }
+      },
+      (error: AsyncException) => {
+        key?.fill(0);
+        reply.triggerError(error);
+      },
+    );
+    return reply;
+  }
+
+  /**
+   * With a provider that asks for it ({@link SessionTokenCredentialOptions.autoRenew}), renew the
+   * token of a session opened with it once less than a fifth of its lifetime is left.
+   */
+  private scheduleTokenRenewal(): void {
+    this.clearTokenRenewal();
+    const provider = this.sessionTokenProvider;
+    const token = provider?.token;
+    if (!provider?.autoRenew || !token || !this.openedWithToken || this.connectionState !== "ready") return;
+    const received = token.received.getTime();
+    const lifetime = token.expiry.getTime() - received;
+    if (lifetime <= 0) return;
+    const delay = Math.max(0, received + lifetime * 0.8 - Date.now());
+    // setTimeout holds at most 2^31 - 1 ms (about 24.8 days): a longer wait is taken in steps.
+    const step = Math.min(delay, 0x7fffffff);
+    this.tokenRenewalTimer = setTimeout(() => {
+      this.tokenRenewalTimer = undefined;
+      if (step < delay) {
+        this.scheduleTokenRenewal();
+        return;
+      }
+      if (provider.token !== token || this.connectionState !== "ready" || !this.openedWithToken) return;
+      // A renewal that fails leaves the token as it is: it works until it expires.
+      this.renewToken().then(
+        () => undefined,
+        () => undefined,
+      );
+    }, step);
+    (this.tokenRenewalTimer as { unref?: () => void }).unref?.();
+  }
+
+  private clearTokenRenewal(): void {
+    if (this.tokenRenewalTimer) clearTimeout(this.tokenRenewalTimer);
+    this.tokenRenewalTimer = undefined;
+  }
+
   /** Reopen the WebSocket session and reattach all known remote resources. */
   reconnect(): AsyncReply<boolean> {
     if (!this.reconnectUrl) {
@@ -3095,7 +3387,7 @@ export class EpConnection extends NetworkConnection {
     (async () => {
       const started = nowMs();
       try {
-        await this.openClientSocket(
+        await this.openAuthenticated(
           this.reconnectUrl!,
           this.reconnectUsesEsiurDefaultPort,
         );
@@ -4243,6 +4535,18 @@ export class EpConnection extends NetworkConnection {
     // manager sees it (docs/tensor-arguments.md, "Request: GetLeaseRegion").
     if (action === EpPacketRequest.GetLeaseRegion) {
       void this.leases.serveRead(callbackId, tdu);
+      return;
+    }
+    // This library keeps no session tokens and does not list SessionToken. The request is
+    // answered at once, with or without arguments, as esiur-dotnet answers it without a token
+    // store (docs/session-token.md).
+    if (action === EpPacketRequest.Token) {
+      this.sendError(
+        ErrorType.Management,
+        callbackId,
+        ExceptionCode.NotSupported,
+        "Session tokens are not supported.",
+      );
       return;
     }
     if (this.warehouse) {
@@ -7909,6 +8213,7 @@ export class EpConnection extends NetworkConnection {
   override close(): void {
     this.manualClose = true;
     this.clearReconnectTimer();
+    this.clearTokenRenewal();
     this.cancelAuthenticationDeadline();
     if (this.authSessionEstablished)
       this.authenticationProvider?.logout?.(this.getAuthenticationSession());
@@ -7919,6 +8224,7 @@ export class EpConnection extends NetworkConnection {
   override destroy(): void {
     this.manualClose = true;
     this.clearReconnectTimer();
+    this.clearTokenRenewal();
     this.cancelAuthenticationDeadline();
     if (this.connectionState !== "authFailed" && this.connectionState !== "idle") this.setState("closed");
     super.destroy();
@@ -8710,4 +9016,30 @@ function nowMs(): number {
 
 function closedError(): AsyncException {
   return new AsyncException(ErrorType.Management, ExceptionCode.HostNotReachable, "Connection closed.");
+}
+
+/** The actions of the `Token` request (docs/session-token.md, "Wire"). */
+const enum TokenAction {
+  Issue = 0,
+  Renew = 1,
+  Revoke = 2,
+}
+
+/** The longest label a node accepts, in UTF-16 code units. */
+const MAXIMUM_TOKEN_LABEL_LENGTH = 128;
+
+function tokensNotSupported(): AsyncException {
+  return new AsyncException(
+    ErrorType.Management,
+    ExceptionCode.NotSupported,
+    "The node does not list the SessionToken feature.",
+  );
+}
+
+function malformedTokenReply(reason: string): AsyncException {
+  return new AsyncException(
+    ErrorType.Management,
+    ExceptionCode.ParseError,
+    `The reply to Token could not be read: ${reason}`,
+  );
 }

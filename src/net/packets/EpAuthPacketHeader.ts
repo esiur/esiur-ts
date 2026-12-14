@@ -56,6 +56,12 @@ export enum EpFeature {
   Journal = 3,
   /** Answers `KeepAlive`. */
   KeepAlive = 4,
+  /**
+   * Answers `Token` and accepts the authentication protocol `token-sha3-v1`
+   * (docs/session-token.md). Listed only by a node with a token store, which this library is not:
+   * it is a client of session tokens and does not list it.
+   */
+  SessionToken = 5,
 }
 
 /** The features this library lists, in the order it sends them. */
