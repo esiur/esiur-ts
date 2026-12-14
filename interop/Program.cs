@@ -162,7 +162,12 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
 // Esiur default port unless the caller supplies an isolated test port.
 // AllowUnauthorizedAccess lets the TS client complete the anonymous handshake.
 var configuredPort = Environment.GetEnvironmentVariable("ESIUR_INTEROP_PORT");
-var server = new EpServer { AllowUnauthorizedAccess = true };
+var server = new EpServer
+{
+    AllowUnauthorizedAccess = true,
+    // interop/client-gaps.test.ts signs in with a password (LoginProbeProvider).
+    AllowedAuthenticationProviders = new[] { LoginProbeProvider.ProtocolName },
+};
 if (!string.IsNullOrWhiteSpace(configuredPort))
 {
     if (!ushort.TryParse(configuredPort, out var port) || port == 0)
@@ -171,6 +176,9 @@ if (!string.IsNullOrWhiteSpace(configuredPort))
 }
 
 var wh = new Warehouse();
+// interop/client-gaps.test.ts: a password account whose Login is refused. Anonymous clients
+// still connect, as AllowUnauthorizedAccess allows.
+wh.RegisterAuthenticationProvider(new LoginProbeProvider());
 await wh.Put("sys", new MemoryStore());
 await wh.Put("sys/server", server);
 await wh.Put("sys/hello", new Hello());

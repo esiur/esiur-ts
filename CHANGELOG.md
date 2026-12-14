@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Interop with the C# node's client-visible changes** (`interop/client-gaps.test.ts`). Checked
+  against esiur-dotnet: a property the session may not read arrives as `null` in an attach; a
+  resource's `link` is the node's link (`sys/args`); a failed call's error is the node's text
+  without the arguments; an attach whose getter throws fails with `GeneralFailure` and "Property
+  `X` of `link` could not be read."; a call returning 200 resources and 200 parallel attaches work
+  past the pending limit; refused writes roll back; a session the node's `Login` refuses ends in
+  `authFailed` with `AccessDenied` and is not retried, as wrong credentials are.
+
 - **Attaches beyond the pending limit wait instead of failing.** A top-level attach asked for while
   `maximumPendingAttachmentsPerConnection` attaches are in flight is queued and starts, in order,
   when one finishes, as the .NET client does; it fails with the connection if that closes first. An
