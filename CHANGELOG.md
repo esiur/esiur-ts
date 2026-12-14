@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Attaches beyond the pending limit wait instead of failing.** A top-level attach asked for while
+  `maximumPendingAttachmentsPerConnection` attaches are in flight is queued and starts, in order,
+  when one finishes, as the .NET client does; it fails with the connection if that closes first. An
+  attach within a chain (a resource a pending attach refers to) still goes ahead, so the queue
+  cannot deadlock. Queued attaches count toward `maximumAttachedResourcesPerConnection`, whose check
+  reads map sizes and does not walk the attached resources.
+
 - **JSON of received values.** `Uuid`, `Decimal128`, `Int128`, `UInt128` and `ResourceLink` have a
   `toJSON` that writes their text, so `JSON.stringify` of a record holding one no longer writes
   their internals. The new `esiurJsonReplacer` writes a `bigint` (an `Int64`/`UInt64` beyond what a

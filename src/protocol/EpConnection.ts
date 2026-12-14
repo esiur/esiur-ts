@@ -448,6 +448,15 @@ export class EpConnection extends NetworkConnection {
   private readonly resourceAttachRequests = new Map<number, ResourceAttachRequestInfo>();
   /** Wait-for graph used to distinguish independent duplicate attaches from real cycles. */
   private readonly resourcesFetchBlockedOn = new Map<number, Set<number>>();
+  /**
+   * Top-level attaches beyond `maximumPendingAttachmentsPerConnection`, in the order they were
+   * asked for: each starts when a pending attach finishes.
+   */
+  private readonly queuedAttaches: Array<{
+    instanceId: number;
+    target: EpResourceAttachTarget | undefined;
+    reply: AsyncReply;
+  }> = [];
 
   /** Connection-aware resolver used by async value decoding. */
   private readonly valueResolver: RemoteTypeDefResolver = Object.assign(
@@ -3176,23 +3185,32 @@ export class EpConnection extends NetworkConnection {
 
     const attachmentConfiguration = this.warehouse?.configuration.resourceAttachments
       ?? this.defaultResourceAttachmentConfiguration;
-    if (
-      attachmentConfiguration.maximumPendingAttachmentsPerConnection > 0
-      && this.resourceAttachRequests.size
-        >= attachmentConfiguration.maximumPendingAttachmentsPerConnection
-    )
-      return this.attachmentLimitError(
-        "The pending resource attachment limit for this connection was reached.",
-      );
-
+    // Queued and pending attaches count as attached: the limit is on what this connection would
+    // hold. Map sizes, so the check does not walk the resources.
     if (
       attachmentConfiguration.maximumAttachedResourcesPerConnection > 0
-      && this.attachedResources.size + this.resourceAttachRequests.size
+      && this.attachedResources.size + this.resourceAttachRequests.size + this.queuedAttaches.length
         >= attachmentConfiguration.maximumAttachedResourcesPerConnection
     )
       return this.attachmentLimitError(
         "The resource attachment limit for this connection was reached.",
       );
+
+    // A top-level attach beyond the pending limit waits in order for a slot, as the .NET client
+    // does. An attach within a chain (a resource a pending attach refers to) goes ahead: the
+    // attach holding the slot waits for it, so queueing it could never finish.
+    if (
+      parent == null
+      && attachmentConfiguration.maximumPendingAttachmentsPerConnection > 0
+      && this.resourceAttachRequests.size
+        >= attachmentConfiguration.maximumPendingAttachmentsPerConnection
+    ) {
+      const queued = this.queuedAttaches.find((entry) => entry.instanceId === instanceId);
+      if (queued) return queued.reply;
+      const reply = new AsyncReply();
+      this.queuedAttaches.push({ instanceId, target: target as EpResourceAttachTarget | undefined, reply });
+      return reply;
+    }
 
     const resolved = this.resolveAttachTarget(target);
     const sequence = requestSequence
@@ -3406,6 +3424,25 @@ export class EpConnection extends NetworkConnection {
     this.resourceAttachRequests.delete(instanceId);
     this.neededResources.delete(instanceId);
     this.clearResourceFetchNode(instanceId);
+    this.startQueuedAttaches();
+  }
+
+  /** Start the queued top-level attaches that the pending limit has room for, in order. */
+  private startQueuedAttaches(): void {
+    const configuration = this.warehouse?.configuration.resourceAttachments
+      ?? this.defaultResourceAttachmentConfiguration;
+    const limit = configuration.maximumPendingAttachmentsPerConnection;
+    while (
+      this.queuedAttaches.length > 0
+      && (limit <= 0 || this.resourceAttachRequests.size < limit)
+    ) {
+      const next = this.queuedAttaches.shift()!;
+      const started = this.attachResource(next.instanceId, next.target, null);
+      started.then(
+        (resource) => next.reply.trigger(resource),
+        (error: AsyncException) => next.reply.triggerError(error),
+      );
+    }
   }
 
   private addResourceFetchBlock(parent: number, child: number): void {
@@ -7928,6 +7965,8 @@ export class EpConnection extends NetworkConnection {
     for (const request of this.resourceAttachRequests.values())
       request.reply.triggerError(connectionClosed);
     this.resourceAttachRequests.clear();
+    // Queued attaches fail with the connection, as the pending ones do.
+    for (const queued of this.queuedAttaches.splice(0)) queued.reply.triggerError(connectionClosed);
     this.neededResources.clear();
     this.resourcesFetchBlockedOn.clear();
 
