@@ -26,7 +26,7 @@ class Settings extends Resource {
 class WriteManager implements IPermissionsManager {
   readonly managerCategory = "permissions" as const;
   readonly settings = undefined;
-  applicable(_resource: unknown, _session: unknown, action: ActionType, member?: { name?: string }): Ruling {
+  applicable(_resource: unknown, _session: unknown, action: ActionType, member: { name?: string } | null): Ruling {
     if (action !== ActionType.SetProperty) return Ruling.DontCare;
     return member?.name === "locked" ? Ruling.Denied : Ruling.Allowed;
   }
