@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Arguments and property writes are encoded by their declared types** (`docs/declared-types.md`).
+  A call through a remote proxy (`proxy.Name(...)`, `invoke`, `invokeLeased`, generated stubs), a
+  property write, and a `staticCall` whose TypeDef the connection holds now encode each value by
+  the type the node declares: a `number` or `bigint` becomes the declared integer width after a
+  range and integer check, a number where `Float32` or `Decimal` is declared becomes one, a plain
+  object becomes the declared record (fields matched by exact name, recursively), an array becomes
+  the declared typed list or tuple, a `Map` or string-keyed object the declared typed map, and
+  `null` for a non-nullable number, boolean or date is refused. A value the declaration refuses
+  throws the new `DeclaredTypeError` before anything is sent; .NET used to truncate a fraction
+  bound to an `int` silently, and a plain object could not be sent at all. `Dynamic` members and
+  the raw `EpConnection.invoke`, `invokeWith` and `set` send values as before. No wire change.
+
 - **React Native and Expo apps bundle again.** Metro resolves every `import()` at build time and
   allows a missing module only inside a `try`, so 4.0.0-preview.1 failed with "Unable to resolve
   module http" even in an app that only uses the client. The server-side imports of `ws`,

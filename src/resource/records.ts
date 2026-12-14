@@ -89,32 +89,77 @@ function isIntegerList(value: unknown): boolean {
 export function recordCompose(value: object, warehouse: Warehouse, connection: unknown): Tdu {
   const builtIn = wellKnownTypeDefByType(value.constructor);
   const typeDef = (builtIn ?? warehouse.getLocalTypeDefByType(value.constructor)) as LocalTypeDef;
-  const metadata = new TruTypeDef(false, typeDef);
-
   const bag = value as { [key: string]: unknown };
-  const parts: Uint8Array[] = [];
 
-  for (const pt of typeDef.template.properties) {
+  return composeRecord(typeDef, typeDef.template.properties, warehouse, connection, (pt) => {
     // A field declared as a tensor or as a list follows the tensor casting
     // rules (docs/tensor-type.md, "Casting").
     // A field of a well-known record that did not arrive as its declared integer type is written
     // as it arrived, so a relay passes on what the node that binds the record has to judge
     // (docs/tensor-quantized.md, rule 0 of "Validation").
     const arrived = builtIn ? wireFieldNote(value, pt.name)?.bytes : null;
-    if (arrived) {
-      parts.push(arrived);
+    if (arrived) return { bytes: arrived };
+    return {
+      value: builtIn
+        ? wellKnownField(pt.valueType, bag[pt.name])
+        : isCastDeclaration(pt.valueType)
+          ? castContained(
+              pt.valueType,
+              bag[pt.name],
+              () => `Property \`${pt.name}\` of record \`${typeDef.name}\``,
+            )
+          : bag[pt.name],
+    };
+  });
+}
+
+/**
+ * A record given as a plain object, encoded by the record type a member declares
+ * (docs/declared-types.md): the definition, local or the peer's, and the value of each of its
+ * fields in the definition's order. Made by `encodeDeclared`; composes as that record.
+ */
+export class DeclaredRecord {
+  constructor(
+    readonly typeDef: ITypeDef,
+    readonly fields: readonly unknown[],
+  ) {}
+}
+
+/** Compose a {@link DeclaredRecord} as a Typed TDU of its definition. */
+function declaredRecordCompose(value: DeclaredRecord, warehouse: unknown, connection: unknown): Tdu {
+  const properties = value.typeDef.properties;
+  return composeRecord(value.typeDef, properties, warehouse, connection, (pt) => {
+    const field = value.fields[properties.indexOf(pt)];
+    return {
+      value: isCastDeclaration(pt.valueType)
+        ? castContained(pt.valueType, field, () => `Property \`${pt.name}\` of record \`${value.typeDef.name}\``)
+        : field,
+    };
+  });
+}
+
+/**
+ * The Typed TDU of a record of `typeDef`: `TruTypeDef` metadata, then each field. A field whose
+ * type is the one declared is written as `TypeOfTarget`; `field` gives either the value of a
+ * field or the bytes it is written as.
+ */
+function composeRecord<P extends { name: string; valueType?: Tru }>(
+  typeDef: ITypeDef,
+  properties: ReadonlyArray<P>,
+  warehouse: unknown,
+  connection: unknown,
+  field: (property: P) => { bytes?: Uint8Array; value?: unknown },
+): Tdu {
+  const metadata = new TruTypeDef(false, typeDef);
+  const parts: Uint8Array[] = [];
+
+  for (const pt of properties) {
+    const given = field(pt);
+    if (given.bytes) {
+      parts.push(given.bytes);
       continue;
     }
-    const field = builtIn
-      ? wellKnownField(pt.valueType, bag[pt.name])
-      : isCastDeclaration(pt.valueType)
-        ? castContained(
-            pt.valueType,
-            bag[pt.name],
-            () => `Property \`${pt.name}\` of record \`${typeDef.name}\``,
-          )
-        : bag[pt.name];
-    const tdu = composeInternal(field, warehouse, connection);
+    const tdu = composeInternal(given.value, warehouse, connection);
     // A head is written in full, even where the declared field fixes every size
     // (docs/tensor-arguments.md, "Where a head is valid").
     if (
@@ -138,9 +183,10 @@ export function recordCompose(value: object, warehouse: Warehouse, connection: u
 // Wire records into the serializer:
 //  - compose: recognize record instances and produce their Typed TDU.
 //  - decode: resolve a TypeDef id to its definition via the warehouse.
-registerComposer((value, warehouse, connection) =>
-  isRecord(value) ? recordCompose(value, warehouse as Warehouse, connection) : undefined,
-);
+registerComposer((value, warehouse, connection) => {
+  if (value instanceof DeclaredRecord) return declaredRecordCompose(value, warehouse, connection);
+  return isRecord(value) ? recordCompose(value, warehouse as Warehouse, connection) : undefined;
+});
 registerTypeDefResolver((warehouse, id): ITypeDef =>
   (warehouse as Warehouse).getLocalTypeDefById(id),
 );

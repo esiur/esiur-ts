@@ -54,6 +54,29 @@ describe("StaticCall", () => {
     await server.close();
   });
 
+  it("encodes the arguments by their declared types once the connection holds the TypeDef", async () => {
+    const wh = new Warehouse();
+    wh.registerManager(new AllowManager(), true);
+    await wh.put("sys", new MemoryStore());
+    await wh.open();
+    const local = wh.getLocalTypeDefByType(MathUtil);
+    const addIndex = wh.getTypeDef(MathUtil).getFunctionByName("add")!.index;
+    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
+    try {
+      // Without the definition the value is sent as it is, and the TypeScript node binds 2.5.
+      expect(await client.staticCall(local.id, addIndex, 2.5, 1)).toBe(3.5);
+      await client.fetchTypeDefById(local.id);
+      expect(() => client.staticCall(local.id, addIndex, 2.5, 1)).toThrow(
+        "Argument `arg0` of `add` is declared Int32 and cannot hold 2.5: it is not an integer.",
+      );
+      expect(await client.staticCall(local.id, addIndex, 2n, 1)).toBe(3);
+    } finally {
+      client.close();
+      await server.close();
+    }
+  });
+
   it("rejects a StaticCall against a non-static function", async () => {
     const wh = new Warehouse();
     wh.registerManager(new AllowManager(), true);

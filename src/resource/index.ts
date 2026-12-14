@@ -10,6 +10,7 @@ export * from "./IDynamicResource.js";
 export * from "./Resource.js";
 export * from "./typedef.js";
 export * from "./records.js";
+export { DeclaredTypeError, encodeDeclared } from "./declaredEncoding.js";
 export * from "./QuantizedTensor.js";
 export * from "./enums.js";
 export * from "./resources.js";

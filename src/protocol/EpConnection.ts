@@ -81,7 +81,12 @@ import {
 import { LocalTypeDef } from "../resource/typedef.js";
 import { typeDefInfoFromTypeDef } from "../resource/typeDefInfoCompose.js";
 import { ResourceCursor } from "../resource/ResourceCursor.js";
-import { castArguments, castPropertyValue, castReturnValue } from "../resource/declaredValues.js";
+import {
+  castArguments,
+  castPropertyValue,
+  castReturnValue,
+  encodeArguments,
+} from "../resource/declaredValues.js";
 import {
   QuantizedTensorError,
   validateQuantizedArguments,
@@ -1800,21 +1805,25 @@ export class EpConnection extends NetworkConnection {
     );
   }
 
-  /** Invoke a `static` exported function `index` on TypeDef `typeId` — no resource instance involved. */
+  /**
+   * Invoke a `static` exported function `index` on TypeDef `typeId` — no resource instance
+   * involved. When this connection holds the definition (it fetched it, for example with
+   * {@link fetchTypeDefById}), the arguments are encoded by the declared types
+   * (docs/declared-types.md); otherwise they are sent as they are.
+   */
   staticCall(typeId: bigint, index: number, ...args: unknown[]): AsyncReply {
-    return this.sendRequest(EpPacketRequest.StaticCall, new CallPayload([u64(typeId), u16(index)], args));
+    return this.staticCallWith(typeId, index, args, {});
   }
 
   /** As {@link staticCall}, with the handle API of {@link invokeLeased}. */
   staticCallLeased(typeId: bigint, index: number, ...args: unknown[]): AsyncReply {
-    return this.sendRequest(
-      EpPacketRequest.StaticCall,
-      new CallPayload([u64(typeId), u16(index)], args, { leased: true }),
-    );
+    return this.staticCallWith(typeId, index, args, { leased: true });
   }
 
   /** As {@link staticCall}, with the arguments in either form and the options of the call. */
   staticCallWith(typeId: bigint, index: number, args: unknown, options: EpCallOptions): AsyncReply {
+    const fn = this.cachedTypeDefs.get(typeId)?.template.getFunctionByIndex(index);
+    if (fn && options.forward !== true) args = encodeArguments(fn, castArguments(fn, args));
     return this.sendRequest(EpPacketRequest.StaticCall, new CallPayload([u64(typeId), u16(index)], args, options));
   }
 

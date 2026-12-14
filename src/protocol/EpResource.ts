@@ -12,7 +12,12 @@ import { ResourceCursor } from "../resource/ResourceCursor.js";
 import type { TypeDefLayout } from "./TypeDefSync.js";
 import { EpMemberUnavailableError } from "./EpMemberUnavailableError.js";
 import { adaptContract } from "./contractBinding.js";
-import { castArguments, castPropertyValue } from "../resource/declaredValues.js";
+import {
+  castArguments,
+  castPropertyValue,
+  encodeArguments,
+  encodePropertyValue,
+} from "../resource/declaredValues.js";
 import { validateQuantizedArguments, validateQuantizedValue } from "../resource/QuantizedTensor.js";
 import type { ResourceJournalPage, ResourceJournalQuery } from "../resource/ResourceJournal.js";
 import type { EpCallOptions, EpConnection } from "./EpConnection.js";
@@ -1836,7 +1841,10 @@ export class EpResource implements IResource, IDynamicRegionResource {
   private castArguments(index: number, args: unknown, forward = false): unknown {
     if (!forward) validateQuantizedArguments(args);
     const fn = this.declaredTypeDef.getFunctionByIndex(index);
-    return fn ? castArguments(fn, args) : args;
+    if (!fn) return args;
+    const cast = castArguments(fn, args);
+    // Encoded by the declared types (docs/declared-types.md); a relay forwards what it was given.
+    return forward ? cast : encodeArguments(fn, cast);
   }
 
   /**
@@ -1846,7 +1854,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
   private castPropertyValue(index: number, value: unknown): unknown {
     validateQuantizedValue(value);
     const property = this.declaredTypeDef.getPropertyByIndex(index);
-    return property ? castPropertyValue(property, value) : value;
+    return property ? encodePropertyValue(property, castPropertyValue(property, value)) : value;
   }
 
   /** Invoke a remote function by index. Used by generated EpResource stubs. */

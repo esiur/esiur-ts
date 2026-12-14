@@ -198,6 +198,21 @@ await wh.Put("sys/serving/status", serving.Batcher.Status);
 // reads the state of a tensor before and after the oldest of them.
 await wh.Put("hist", new MemoryStore(new ResourceJournalBuffer(4)));
 await wh.Put("hist/journal", new JournalProbe());
+// Arguments encoded by their declared types, property writes, the error texts of a failed call
+// and attach, a property the client may not read, and more references in one reply than the
+// pending-attach limit: interop/arguments.test.ts.
+var argumentProbe = await wh.Put("sys/args", new ArgumentProbe());
+var argumentPermissions = new ArgumentProbePermissions();
+wh.RegisterManager(argumentPermissions);
+argumentProbe.Instance.Managers.Add(argumentPermissions);
+var argumentChildren = new ArgumentChild[200];
+for (var i = 0; i < argumentChildren.Length; i++)
+    argumentChildren[i] = await wh.Put($"sys/args/children/{i}", new ArgumentChild { Index = i });
+// Each even child refers to the odd one after it: an attach within a chain.
+for (var i = 0; i + 1 < argumentChildren.Length; i += 2)
+    argumentChildren[i].Next = argumentChildren[i + 1];
+argumentProbe.SetChildren(argumentChildren);
+await wh.Put("sys/broken", new BrokenProbe());
 var flowGraph = FlowGraphFixture.Create();
 await wh.Put("sys/workspace", flowGraph.Workspace);
 foreach (var block in flowGraph.Blocks)

@@ -1,5 +1,6 @@
 import { castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import type { EventTemplate, FunctionTemplate, PropertyTemplate } from "./template.js";
+import { encodeDeclared } from "./declaredEncoding.js";
 
 /**
  * The tensor casting rules and the shape validation of docs/tensor-type.md at
@@ -60,6 +61,51 @@ export function castArguments(fn: FunctionTemplate, args: unknown, receive = fal
   }
 
   return one(0, args);
+}
+
+/**
+ * Encode the arguments of a call about to be sent by the types `fn` declares
+ * (docs/declared-types.md): numbers to the declared width, plain objects to the declared record,
+ * arrays to the declared typed list. `args` is in any of the forms a call takes, and the same
+ * form is returned. A value the declaration refuses throws a `DeclaredTypeError` naming the
+ * argument. Apply after {@link castArguments}.
+ */
+export function encodeArguments(fn: FunctionTemplate, args: unknown): unknown {
+  const declared = fn.args;
+  if (args == null || declared.length === 0) return args;
+
+  const one = (index: number, value: unknown): unknown => {
+    const argument = Number.isInteger(index) ? declared[index] : undefined;
+    if (!argument || argument.variadic) return value;
+    // An optional argument left out is not sent as null.
+    if (value === undefined && argument.optional) return value;
+    return encodeDeclared(argument.type, value, () => declaredMember.argument(argument.name, fn.name));
+  };
+
+  if (Array.isArray(args)) {
+    let result: unknown[] | undefined;
+    for (let i = 0; i < args.length && i < declared.length; i++) {
+      const value = one(i, args[i]);
+      if (value !== args[i]) (result ??= args.slice())[i] = value;
+    }
+    return result ?? args;
+  }
+
+  if (args instanceof Map) {
+    let result: Map<unknown, unknown> | undefined;
+    for (const [key, item] of args) {
+      const value = one(memberIndex(key), item);
+      if (value !== item) (result ??= new Map(args)).set(key, value);
+    }
+    return result ?? args;
+  }
+
+  return one(0, args);
+}
+
+/** As {@link encodeArguments}, for a value about to be written to the property `property`. */
+export function encodePropertyValue(property: PropertyTemplate, value: unknown): unknown {
+  return encodeDeclared(property.valueType, value, () => declaredMember.property(property.name));
 }
 
 /** Cast a value of the property `property`. */
