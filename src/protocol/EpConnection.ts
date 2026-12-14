@@ -106,6 +106,7 @@ import {
 import { TensorDeclarationError, castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
+import { TensorSource } from "../data/TensorSource.js";
 import { RaggedTensor, raggedOfHead, raggedRegionValueMessage } from "../data/RaggedTensor.js";
 import { TensorChunks } from "../data/TensorChunks.js";
 import {
@@ -335,6 +336,14 @@ export interface EpCallOptions {
   forward?: boolean;
   /** @internal The connection whose `maximumLeases` forwarding leases count against. */
   countAgainst?: EpConnection;
+  /**
+   * Progress of the call's leased arguments, as the node reads them (docs/file-transfer.md): the
+   * bytes served so far and the bytes of every leased argument of the call. Served bytes are the
+   * highest offset each lease was read to, so they never go back when the node reads a region
+   * twice, and they reach the total only when the node read everything. Not called for a call
+   * whose arguments all went inline.
+   */
+  onLeaseProgress?: (servedBytes: number, totalBytes: number) => void;
 }
 
 /** A call this side sent and has no ending reply to (docs/tensor-arguments.md, "Caller"). */
@@ -2193,7 +2202,14 @@ export class EpConnection extends NetworkConnection {
         if (left <= 0) throw deadlineExceeded(state.deadline.milliseconds);
         deadline = state.deadline.milliseconds = Math.min(left, state.deadline.milliseconds);
       }
-      const prepared = this.prepareLeases(values, { call: state.call }, state.options.forward === true, state.options.countAgainst);
+      const prepared = this.prepareLeases(
+        values,
+        { call: state.call },
+        state.options.forward === true,
+        state.options.countAgainst,
+        undefined,
+        state.options.onLeaseProgress,
+      );
       // What is returned to its owner stays pinned until the call ends; the rest was pinned
       // only while the call waited for its loads.
       const early = state.pinned;
@@ -2371,10 +2387,13 @@ export class EpConnection extends NetworkConnection {
     forward: boolean,
     countAgainst?: EpConnection,
     converted?: ReadonlySet<Tensor | RaggedTensor>,
+    onProgress?: (servedBytes: number, totalBytes: number) => void,
   ): { values: unknown[]; registered: number[]; returned: TensorLease[] } {
     const positions = values.map((value) => leasePositions(value, this.recordFields));
     const tensors: Array<{ slot: LeaseSlot; tensor: Tensor | RaggedTensor }> = [];
     const forwarded: LeaseSlot[] = [];
+    // Sources are read on demand, so they are always heads (docs/file-transfer.md).
+    const sourced: LeaseSlot[] = [];
     const returned: TensorLease[] = [];
     // The offsets of the heads of returned and forwarded handles: their `LeaseRef` carries them
     // inline, so they count in rules 2 and 6 as items with no elements.
@@ -2385,6 +2404,12 @@ export class EpConnection extends NetworkConnection {
         const value = slot.value;
         if (value instanceof Tensor || value instanceof RaggedTensor) {
           tensors.push({ slot, tensor: value });
+          continue;
+        }
+        if (value instanceof TensorSource) {
+          // A source without elements has no head: it is the empty tensor it stands for.
+          if (value.length === 0) slot.replacement = Tensor.zeros(value.element, value.shape);
+          else sourced.push(slot);
           continue;
         }
         if (value.isDead)
@@ -2430,7 +2455,7 @@ export class EpConnection extends NetworkConnection {
         "The offsets of the ragged values of the message pass the peer's limits, whatever is leased.",
       );
     const leased = plan.leased;
-    const sources: Array<Tensor | RaggedTensor | TensorLease> = [];
+    const sources: Array<Tensor | RaggedTensor | TensorLease | TensorSource> = [];
     const targets: LeaseSlot[] = [];
     tensors.forEach(({ slot, tensor }, i) => {
       if (leased[i]) {
@@ -2438,12 +2463,13 @@ export class EpConnection extends NetworkConnection {
         targets.push(slot);
       } else slot.replacement = tensor;
     });
-    for (const slot of forwarded) {
+    for (const slot of [...forwarded, ...sourced]) {
       sources.push(slot.value);
       targets.push(slot);
     }
 
-    const ids = sources.length > 0 ? this.leases.registerOwnedLeases(sources, ownership, { countAgainst, converted }) : [];
+    const ids =
+      sources.length > 0 ? this.leases.registerOwnedLeases(sources, ownership, { countAgainst, converted, onProgress }) : [];
     targets.forEach((slot, i) => {
       const source = sources[i];
       slot.replacement = new LeaseRef(

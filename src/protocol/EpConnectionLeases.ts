@@ -10,6 +10,7 @@ import type { PlainTdu } from "../data/PlainTdu.js";
 import { RaggedTensor, raggedOfHead } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
+import { TensorSource } from "../data/TensorSource.js";
 import { TensorChunks, type TensorBox } from "../data/TensorChunks.js";
 import { TensorRegion, regionFits } from "../data/TensorRegion.js";
 import { RemoteParserLimitException } from "../data/ParserGuard.js";
@@ -132,6 +133,11 @@ export interface OwnedLeaseOptions {
    * relay's forwarding lease counts against the downstream connection that caused it.
    */
   countAgainst?: EpConnection;
+  /**
+   * Told the bytes served and the bytes of all the leases registered together, as reads of them
+   * are answered (`EpCallOptions.onLeaseProgress`).
+   */
+  onProgress?: (servedBytes: number, totalBytes: number) => void;
 }
 
 /** Options of {@link TensorLease.load}. */
@@ -243,6 +249,12 @@ interface OwnedLease {
   readonly ragged: RaggedTensor | null;
   /** The handle a forwarding lease reads from. */
   readonly forward: TensorLease | null;
+  /** The source a lease is read from on demand (docs/file-transfer.md); never copied. */
+  readonly source: TensorSource | null;
+  /** The progress the leases registered together report, if asked for. */
+  readonly progress: LeaseProgress | null;
+  /** Bytes up to the highest offset served, for {@link progress}. */
+  servedEnd: number;
   /** The call an argument lease belongs to; `null` for a lease with an idle deadline. */
   readonly call: object | null;
   /** Bytes counted against `maximumLeasedBytes` and the process bound. */
@@ -257,6 +269,26 @@ interface OwnedLease {
   ended: boolean;
   /** Stops listening to the end of the forwarded handle. */
   unlisten?: () => void;
+}
+
+/** The progress of the leases of one call (`EpCallOptions.onLeaseProgress`). */
+interface LeaseProgress {
+  readonly total: number;
+  served: number;
+  readonly report: (servedBytes: number, totalBytes: number) => void;
+}
+
+/**
+ * The bytes from the start of a lease to the end of a region, in row-major order: what has
+ * been served when the reads go from the start, as a load plans them.
+ */
+function regionEndBytes(head: TensorHead, offset: readonly number[], size: readonly number[]): number {
+  let last = 0;
+  for (let i = 0; i < head.shape.length; i++) {
+    if (size[i] === 0) return 0;
+    last = last * head.shape[i] + offset[i] + size[i] - 1;
+  }
+  return (last + 1) * elementSizeOf(head);
 }
 
 /** A read waiting behind the sender guard. */
@@ -581,7 +613,7 @@ export class ConnectionLeases {
    *   is not open: a lease registered then would outlive the session it was made for
    */
   registerOwnedLeases(
-    sources: ReadonlyArray<Tensor | RaggedTensor | TensorLease>,
+    sources: ReadonlyArray<Tensor | RaggedTensor | TensorLease | TensorSource>,
     ownership: LeaseOwnership,
     options: OwnedLeaseOptions = {},
   ): number[] {
@@ -601,6 +633,10 @@ export class ConnectionLeases {
           throw transferFailed(`${source.toString()} is no longer live; it cannot be forwarded.`);
         heads.push(record.head);
         counted++;
+      } else if (source instanceof TensorSource) {
+        // A source holds no bytes: it counts as a lease and never against the leased bytes.
+        heads.push(source.head);
+        if (idle) counted++;
       } else if (source instanceof Tensor || source instanceof RaggedTensor) {
         const head = TensorHead.of(source);
         heads.push(head);
@@ -610,7 +646,7 @@ export class ConnectionLeases {
           counted++;
         }
       } else {
-        throw new TypeError("A lease serves a tensor or a lease handle.");
+        throw new TypeError("A lease serves a tensor, a tensor source or a lease handle.");
       }
     }
 
@@ -642,8 +678,9 @@ export class ConnectionLeases {
     // the library made while converting the value is already a copy.
     const mode = leaseCopiesOf(connection.leaseCopies);
     const copied = mode === LeaseCopies.All || (mode === LeaseCopies.Results && idle);
+    // A source is never copied: it gives the same elements for as long as it is leased.
     const copies = sources.map((source) =>
-      source instanceof TensorLease
+      source instanceof TensorLease || source instanceof TensorSource
         ? null
         : !copied || options.converted?.has(source)
           ? source
@@ -653,10 +690,14 @@ export class ConnectionLeases {
     );
     const tensors = copies.map((copy) => (copy instanceof RaggedTensor ? copy.values : copy));
 
+    const progress: LeaseProgress | null = options.onProgress
+      ? { total: heads.reduce((total, head) => total + head.byteLength, 0), served: 0, report: options.onProgress }
+      : null;
     const registered: OwnedLease[] = [];
     try {
       sources.forEach((source, i) => {
         const forward = source instanceof TensorLease ? source : null;
+        const leasedSource = source instanceof TensorSource ? source : null;
         const tensor = tensors[i];
         const leaseBytes = tensor && idle ? leasedBytesOf(heads[i]) : 0;
         const copy = copies[i];
@@ -666,9 +707,12 @@ export class ConnectionLeases {
           tensor,
           ragged: copy instanceof RaggedTensor ? copy : null,
           forward,
+          source: leasedSource,
+          progress,
+          servedEnd: 0,
           call,
           bytes: leaseBytes,
-          countedBy: forward || idle ? countedBy : null,
+          countedBy: forward || (idle && (tensor || leasedSource)) ? countedBy : null,
           readsInFlight: 0,
           namedBy: 0,
           ended: false,
@@ -716,7 +760,7 @@ export class ConnectionLeases {
   }
 
   /** {@link registerOwnedLeases} for one source. */
-  registerOwnedLease(source: Tensor | RaggedTensor | TensorLease, ownership: LeaseOwnership, options: OwnedLeaseOptions = {}): number {
+  registerOwnedLease(source: Tensor | RaggedTensor | TensorLease | TensorSource, ownership: LeaseOwnership, options: OwnedLeaseOptions = {}): number {
     return this.registerOwnedLeases([source], ownership, options)[0];
   }
 
@@ -732,12 +776,12 @@ export class ConnectionLeases {
    * tensor, or the handle a forwarding lease reads. Its idle deadline starts again. `null` when
    * the lease is not live, which fails the message with `TransferFailed`.
    */
-  resolveReturned(leaseId: number): Tensor | RaggedTensor | TensorLease | null {
+  resolveReturned(leaseId: number): Tensor | RaggedTensor | TensorLease | TensorSource | null {
     const lease = this.owned.get(leaseId >>> 0);
     if (!lease) return null;
     this.touch(lease);
     // A ragged lease gives back the ragged value, not its values tensor.
-    return lease.ragged ?? lease.tensor ?? lease.forward;
+    return lease.ragged ?? lease.tensor ?? lease.source ?? lease.forward;
   }
 
   /**
@@ -1025,6 +1069,11 @@ export class ConnectionLeases {
       return;
     }
 
+    if (!read.region && lease.source) {
+      this.answerFromSource(read, lease.source);
+      return;
+    }
+
     let region: Tensor;
     try {
       region = read.region ?? lease.tensor!.copyRegion(read.offset, read.size);
@@ -1033,17 +1082,83 @@ export class ConnectionLeases {
       this.touch(lease);
       return;
     }
+    this.sendRegion(read, region);
+  }
 
+  /**
+   * Reads the region from a source, now that the guard admits it, and sends it
+   * (docs/file-transfer.md). The read stays in flight until then. A read that fails is answered
+   * `TransferFailed` and ends the lease; the source's error is not sent.
+   */
+  private answerFromSource(read: WaitingRead, source: TensorSource): void {
+    const { callbackId, lease } = read;
+    const session = this.session;
+    lease.readsInFlight++;
+    let reading: Promise<Tensor>;
+    try {
+      reading = source.read(read.offset, read.size);
+    } catch (error) {
+      reading = Promise.reject(error);
+    }
+    reading.then(
+      (region) => {
+        lease.readsInFlight--;
+        if (session !== this.session) return;
+        if (lease.ended) {
+          this.answerError(callbackId, ErrorType.Management, ExceptionCode.LeaseNotFound, LeaseErrors.leaseNotFound(lease.id));
+          return;
+        }
+        if (!(region instanceof Tensor) || region.element !== lease.head.element || !sameExtents(region.shape, read.size)) {
+          this.sourceFailed(callbackId, lease);
+          return;
+        }
+        this.sendRegion(read, region);
+      },
+      () => {
+        lease.readsInFlight--;
+        if (session !== this.session) return;
+        this.sourceFailed(callbackId, lease);
+      },
+    );
+  }
+
+  /** A source could not give a region: the read is answered `TransferFailed` and the lease ends. */
+  private sourceFailed(callbackId: number, lease: OwnedLease): void {
+    this.answerError(callbackId, ErrorType.Management, ExceptionCode.TransferFailed, `Lease ${lease.id} could not be read.`);
+    if (lease.ended) return;
+    this.endOwned(lease);
+    this.sendLeaseEnded([lease.id], ExceptionCode.TransferFailed);
+  }
+
+  private sendRegion(read: WaitingRead, region: Tensor): void {
+    const { callbackId, lease } = read;
     const connection = this.host.connection;
+    let sent = false;
     try {
       // The reply of GetPropertyRegion, `[Age, Value]`, with the age of a lease: 0. A value
       // the holder's limits refuse is answered ParserLimitExceeded by sendReply.
-      connection.sendReply(EpPacketReply.Completed, callbackId, u64(0n), region);
+      sent = connection.sendReply(EpPacketReply.Completed, callbackId, u64(0n), region) !== false;
     } catch (error) {
       // The socket refused the reply: it is answered, never dropped.
       this.answerError(callbackId, ErrorType.Exception, ExceptionCode.GeneralFailure, error);
     }
+    if (sent) this.reportServed(lease, read.offset, read.size);
     this.touch(lease);
+  }
+
+  /** Reports the bytes served, up to the highest offset read, which never goes back. */
+  private reportServed(lease: OwnedLease, offset: readonly number[], size: readonly number[]): void {
+    const progress = lease.progress;
+    if (!progress) return;
+    const end = regionEndBytes(lease.head, offset, size);
+    if (end <= lease.servedEnd) return;
+    progress.served += end - lease.servedEnd;
+    lease.servedEnd = end;
+    try {
+      progress.report(progress.served, progress.total);
+    } catch {
+      /* a callback that throws does not stop the transfer */
+    }
   }
 
   private answerError(callbackId: number, type: ErrorType, code: number, error: unknown): void {

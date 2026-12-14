@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, createWriteStream, openAsBlob, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AsyncException } from "../src/core/AsyncException.js";
 import { ExceptionCode } from "../src/core/ExceptionCode.js";
 import { RaggedTensor } from "../src/data/RaggedTensor.js";
 import { Tensor } from "../src/data/Tensor.js";
+import { TensorSource } from "../src/data/TensorSource.js";
 import { TruIdentifier } from "../src/data/TruIdentifier.js";
 import { EpPacketReply } from "../src/net/packets/EpPacketReply.js";
 import { EpConnection } from "../src/protocol/EpConnection.js";
@@ -26,7 +29,7 @@ function pattern(length: number, from = 0): Uint8Array {
 }
 
 /** Pseudo-random bytes, so a shifted or repeated region changes the hash. */
-function noise(length: number, seed = 1): Uint8Array {
+function noise(length: number, seed = 1): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(length);
   let x = seed >>> 0 || 1;
   for (let i = 0; i < length; i++) {
@@ -125,6 +128,8 @@ describe("files: TS client ↔ C# Esiur server", () => {
   }
 
   const indexOf = (probe: EpResource, name: string): number => probe.typeDef.getFunctionByName(name)!.index;
+  const call = async (probe: EpResource, name: string, ...args: unknown[]): Promise<unknown> =>
+    await probe.invoke(indexOf(probe, name), args);
 
   describe("today's path: an in-memory argument and result", () => {
     it("sends a 50 MiB Uint8Array to a TensorLease<byte> parameter, which arrives intact", async () => {
@@ -227,6 +232,107 @@ describe("files: TS client ↔ C# Esiur server", () => {
       expect(sha256(whole.data as Uint8Array)).toBe(sha256(pattern(MAXIMUM_UPLOAD)));
       handle.release();
       expect(client.leases.heldCount).toBe(0);
+    }, 60_000);
+  });
+
+  describe("Blob sources: read on demand", () => {
+    /** Writes `length` bytes of noise to a temp file, 1 MiB at a time, and gives its path and hash. */
+    async function noiseFile(length: number, seed: number): Promise<{ path: string; hash: string }> {
+      const path = join(tmpdir(), `esiur-file-transfer-${process.pid}-${seed}.bin`);
+      cleanup.push(() => rmSync(path, { force: true }));
+      const hash = createHash("sha256");
+      const out = createWriteStream(path);
+      const all = noise(length, seed);
+      for (let offset = 0; offset < length; offset += MiB) {
+        const part = all.subarray(offset, Math.min(length, offset + MiB));
+        hash.update(part);
+        if (!out.write(part)) await new Promise((resolve) => out.once("drain", resolve));
+      }
+      await new Promise<void>((resolve, reject) => out.end((error?: Error | null) => (error ? reject(error) : resolve())));
+      return { path, hash: hash.digest("hex") };
+    }
+
+    it("uploads a 50 MiB file-backed Blob without the page holding the file", async () => {
+      const { client, probe } = await attach();
+      const { path, hash } = await noiseFile(MAXIMUM_UPLOAD, 21);
+      const blob = await openAsBlob(path);
+
+      const base = process.memoryUsage();
+      let peakBuffers = 0;
+      let peakRss = 0;
+      const sampler = setInterval(() => {
+        const now = process.memoryUsage();
+        peakBuffers = Math.max(peakBuffers, now.arrayBuffers - base.arrayBuffers);
+        peakRss = Math.max(peakRss, now.rss - base.rss);
+      }, 5);
+      const progress: Array<[number, number]> = [];
+      const started = Date.now();
+      try {
+        const result = await probe.invoke(indexOf(probe, "Upload"), ["file.bin", blob], {
+          onLeaseProgress: (done, total) => progress.push([done, total]),
+        });
+        expect(result).toBe(`${MAXIMUM_UPLOAD}:${hash}`);
+      } finally {
+        clearInterval(sampler);
+      }
+      const seconds = (Date.now() - started) / 1000;
+      report(
+        `50 MiB file-backed Blob upload: ${seconds.toFixed(2)} s, ${(50 / seconds).toFixed(1)} MiB/s; ` +
+          `peak arrayBuffers +${(peakBuffers / MiB).toFixed(1)} MiB, peak rss +${(peakRss / MiB).toFixed(1)} MiB`,
+      );
+      // At most a few chunks are in memory at once, never the file.
+      expect(peakBuffers).toBeLessThan(16 * MiB);
+      expect(progress.at(-1)).toEqual([MAXIMUM_UPLOAD, MAXIMUM_UPLOAD]);
+      expect(client.leases.ownedCount).toBe(0);
+      expect(await call(probe, "FilesLeft")).toBe(0);
+    }, 120_000);
+
+    it("refuses a Blob one byte over the node's maximum before any region is served", async () => {
+      const { client, probe } = await attach();
+      const served = countServed(client);
+      const error = await failure(
+        probe.invoke(indexOf(probe, "Upload"), ["large.bin", TensorSource.fromBlob(new Blob([new Uint8Array(MAXIMUM_UPLOAD + 1)]))]),
+      );
+      expect(error.code).toBe(ExceptionCode.ParserLimitExceeded);
+      expect(served.served).toBe(0);
+      expect(client.leases.ownedCount).toBe(0);
+    }, 30_000);
+
+    it("runs two uploads at once, each with its own progress, and answers a small call meanwhile", async () => {
+      const { client, probe } = await attach();
+      const a = noise(20 * MiB, 31);
+      const b = noise(12 * MiB, 32);
+      const seen = { a: [] as number[], b: [] as number[] };
+      const upload = (name: "a" | "b", bytes: Uint8Array) =>
+        probe.invoke(indexOf(probe, "Upload"), [name, new Blob([bytes])], {
+          onLeaseProgress: (done, total) => seen[name].push(total === bytes.length ? done : -1),
+        });
+      const both = Promise.all([upload("a", a), upload("b", b)]);
+      await waitFor(() => seen.a.length > 0, "the first region");
+      const asked = Date.now();
+      await call(probe, "Started");
+      const smallCallMs = Date.now() - asked;
+      report(`a small call during two uploads was answered in ${smallCallMs} ms`);
+      expect(await both).toEqual([`${a.length}:${sha256(a)}`, `${b.length}:${sha256(b)}`]);
+      expect(seen.a.at(-1)).toBe(a.length);
+      expect(seen.b.at(-1)).toBe(b.length);
+      expect([...seen.a, ...seen.b]).not.toContain(-1);
+      expect(smallCallMs).toBeLessThan(5_000);
+      expect(client.leases.ownedCount).toBe(0);
+    }, 60_000);
+
+    it("gives up a Blob upload half way and leaves no lease and no file", async () => {
+      const { client, probe } = await attach();
+      const served = countServed(client);
+      const abort = new AbortController();
+      served.onServed = () => {
+        if (served.served === 10) abort.abort();
+      };
+      const reply = probe.invoke(indexOf(probe, "Upload"), ["half.bin", new Blob([noise(20 * MiB, 41)])], { signal: abort.signal });
+      expect((await failure(reply)).code).toBe(ExceptionCode.Cancelled);
+      expect(client.leases.ownedCount).toBe(0);
+      await waitFor(async () => String(await call(probe, "LastOutcome")).startsWith("failed:"), "the node to give up");
+      expect(await call(probe, "FilesLeft")).toBe(0);
     }, 60_000);
   });
 });

@@ -2,6 +2,7 @@ import { copyWireNotes } from "../data/wellKnown.js";
 import { LeaseRef } from "../data/LeaseRef.js";
 import { RaggedTensor } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
+import { TensorSource } from "../data/TensorSource.js";
 import { TypedTuple } from "../data/descriptors.js";
 import { isRecord } from "../resource/records.js";
 import { TensorLease } from "./EpConnectionLeases.js";
@@ -15,7 +16,7 @@ import { TensorLease } from "./EpConnectionLeases.js";
 /** A tensor or a handle where a head may be, and what is composed in its place. */
 export interface LeaseSlot {
   /** What the code gave. */
-  readonly value: Tensor | RaggedTensor | TensorLease;
+  readonly value: Tensor | RaggedTensor | TensorLease | TensorSource;
   /** What stands there when the value is rebuilt: the value itself until it is decided. */
   replacement: unknown;
 }
@@ -30,8 +31,13 @@ export interface LeasePositions {
   rebuild(): unknown;
 }
 
-function isLeasable(value: unknown): value is Tensor | RaggedTensor | TensorLease {
-  return value instanceof Tensor || value instanceof RaggedTensor || value instanceof TensorLease;
+function isLeasable(value: unknown): value is Tensor | RaggedTensor | TensorLease | TensorSource {
+  return (
+    value instanceof Tensor ||
+    value instanceof RaggedTensor ||
+    value instanceof TensorLease ||
+    value instanceof TensorSource
+  );
 }
 
 const NONE = (value: unknown): LeasePositions => ({ slots: [], rebuild: () => value });

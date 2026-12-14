@@ -1,3 +1,4 @@
+import { TensorSource } from "./TensorSource.js";
 import { Tensor, type TensorData } from "./Tensor.js";
 import { RaggedTensor } from "./RaggedTensor.js";
 import { TruComposite, TruPrimitive, TruRagged, TruTensor, isTensorOnly, type Tru } from "./Tru.js";
@@ -94,6 +95,18 @@ function cast(
             `${Array.isArray(value) ? "array" : value.constructor.name}: ${(error as Error).message}.`,
         );
       }
+    } else if (value instanceof TensorSource || (typeof Blob === "function" && value instanceof Blob)) {
+      // A source, or a Blob, which becomes the rank-1 UInt8 source over it (docs/file-transfer.md):
+      // checked as the tensor it stands for, never read here.
+      const source = value instanceof TensorSource ? value : TensorSource.fromBlob(value as Blob);
+      const fits = checkShape
+        ? declared.accepts(source.descriptor)
+        : source.element === declared.element.identifier;
+      if (!fits)
+        throw new TensorDeclarationError(
+          `${member()} is declared ${declaredText(declared)} and cannot hold ${source.toString()}.`,
+        );
+      return source;
     } else if (value instanceof RaggedTensor) {
       // Rule 4: a ragged value is not a tensor (docs/tensor-ragged.md, "Casting").
       throw new TensorDeclarationError(

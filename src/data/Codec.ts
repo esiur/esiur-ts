@@ -10,6 +10,8 @@ import { Tru, TruComposite, TruTypeDef, canUseTypeOfTarget, type RemoteTypeDefRe
 import { Tensor } from "./Tensor.js";
 import { RaggedTensor } from "./RaggedTensor.js";
 import { TensorHead } from "./TensorHead.js";
+import { TensorSource, misplacedSource } from "./TensorSource.js";
+import { RemoteParserLimitException } from "./ParserGuard.js";
 import { LeaseRef } from "./LeaseRef.js";
 import { castContained, isCastDeclaration } from "./TensorCast.js";
 import { TruIdentifier } from "./TruIdentifier.js";
@@ -188,6 +190,14 @@ function composeValue(value: unknown, warehouse: unknown, connection: unknown): 
   if (value instanceof Uint8Array) return S.rawDataComposer(value, connection);
   if (value instanceof Tensor) return S.tensorComposer(value, connection);
   if (value instanceof RaggedTensor) return S.raggedComposer(value, connection);
+  // A source is read on demand: it travels only as a head, which the call composers write in
+  // its place where a head is valid. Anywhere else it is refused as a tensor above the limits is.
+  if (value instanceof TensorSource) throw new RemoteParserLimitException(misplacedSource(value));
+  if (typeof Blob === "function" && value instanceof Blob)
+    throw new TypeError(
+      "A Blob is sent as a call argument or a result where a UInt8 tensor is declared, or as " +
+        "TensorSource.fromBlob(blob).",
+    );
   if (value instanceof TensorHead) return S.tensorHeadComposer(value, connection);
   if (value instanceof TypedList) return typedListComposer(value, warehouse, connection);
   if (value instanceof TypedMap) return typedMapComposer(value, warehouse, connection);

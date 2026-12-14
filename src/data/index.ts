@@ -20,6 +20,7 @@ export * from "./Tensor.js";
 export * from "./RaggedTensor.js";
 export { TensorRegion } from "./TensorRegion.js";
 export * from "./TensorHead.js";
+export * from "./TensorSource.js";
 export * from "./TensorChunks.js";
 export * from "./Leases.js";
 export * from "./TensorCast.js";
