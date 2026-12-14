@@ -17,3 +17,4 @@ export * from "./EpServer.js";
 export * from "./EpHost.js";
 export * from "./EpHttpHandler.js";
 export * from "./RemoteTypeDef.js";
+export * from "./SessionTokenSignIn.js";

@@ -17,3 +17,4 @@ export {
 } from "./EsiurProvider.js";
 export { useConnectionState, type ConnectionStatus } from "./useConnectionState.js";
 export { useRemoteResource, type RemoteProxy, type RemoteResourceState } from "./useRemoteResource.js";
+export { useSignIn } from "./useSignIn.js";
