@@ -4,6 +4,8 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const port = await freePort();
+// A second node on the same warehouse without session tokens (interop/session-token.test.ts).
+const plainPort = await freePort();
 
 await execFileAsync("dotnet", ["build", "interop/InteropServer.csproj", "-c", "Release"], {
   cwd: process.cwd(),
@@ -12,7 +14,7 @@ await execFileAsync("dotnet", ["build", "interop/InteropServer.csproj", "-c", "R
 
 const server = spawn("dotnet", ["interop/bin/Release/net10.0/InteropServer.dll"], {
   cwd: process.cwd(),
-  env: { ...process.env, ESIUR_INTEROP_PORT: String(port) },
+  env: { ...process.env, ESIUR_INTEROP_PORT: String(port), ESIUR_INTEROP_PLAIN_PORT: String(plainPort) },
   stdio: ["ignore", "pipe", "inherit"],
 });
 
@@ -23,7 +25,7 @@ try {
     ["node_modules/vitest/vitest.mjs", "run", "--config", "interop/vitest.config.ts"],
     {
     cwd: process.cwd(),
-    env: { ...process.env, ESIUR_INTEROP_PORT: String(port) },
+    env: { ...process.env, ESIUR_INTEROP_PORT: String(port), ESIUR_INTEROP_PLAIN_PORT: String(plainPort) },
     stdio: "inherit",
     },
   );

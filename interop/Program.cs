@@ -4,6 +4,7 @@ using Esiur.Resource;
 using Esiur.Stores;
 using Esiur.Data;
 using Esiur.Data.Types;
+using Esiur.Security.Authority.Providers;
 
 if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_JOURNAL_PORT") is { Length: > 0 } journalPort)
 {
@@ -165,8 +166,9 @@ var configuredPort = Environment.GetEnvironmentVariable("ESIUR_INTEROP_PORT");
 var server = new EpServer
 {
     AllowUnauthorizedAccess = true,
-    // interop/client-gaps.test.ts signs in with a password (LoginProbeProvider).
-    AllowedAuthenticationProviders = new[] { LoginProbeProvider.ProtocolName },
+    // interop/client-gaps.test.ts signs in with a password (LoginProbeProvider);
+    // interop/session-token.test.ts with a password and then a session token.
+    AllowedAuthenticationProviders = new[] { LoginProbeProvider.ProtocolName, SessionTokenAuthenticationProvider.ProtocolName },
 };
 if (!string.IsNullOrWhiteSpace(configuredPort))
 {
@@ -179,12 +181,25 @@ var wh = new Warehouse();
 // interop/client-gaps.test.ts: a password account whose Login is refused. Anonymous clients
 // still connect, as AllowUnauthorizedAccess allows.
 wh.RegisterAuthenticationProvider(new LoginProbeProvider());
+// interop/session-token.test.ts: session tokens kept in memory, with the default options. The
+// main server lists SessionToken; the plain one below does not.
+wh.RegisterAuthenticationProvider(new SessionTokenAuthenticationProvider(new InMemorySessionTokenStore()));
 // Every interop client connects from 127.0.0.1, and the whole suite opens more than the
 // default 120 connections a minute from one address: lift the per-address limits.
 wh.Configuration.Connections.MaximumConnectionAttemptsPerIpAddress = 0;
 wh.Configuration.Connections.MaximumConnectionsPerIpAddress = 0;
 await wh.Put("sys", new MemoryStore());
 await wh.Put("sys/server", server);
+// A node without session tokens on the same warehouse: its server does not allow token-sha3-v1,
+// so it does not list SessionToken and answers Token with NotSupported.
+if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_PLAIN_PORT") is { Length: > 0 } plainPort)
+    await wh.Put("sys/plain-server", new EpServer
+    {
+        Port = ushort.Parse(plainPort),
+        AllowUnauthorizedAccess = true,
+        AllowedAuthenticationProviders = new[] { LoginProbeProvider.ProtocolName },
+    });
+await wh.Put("sys/session", new SessionProbe());
 await wh.Put("sys/hello", new Hello());
 await wh.Put("sys/hello/kid", new Hello());
 await wh.Put("sys/tensor", new TensorProbe());

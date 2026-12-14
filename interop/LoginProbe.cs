@@ -1,5 +1,6 @@
 using System.Text;
 using Esiur.Core;
+using Esiur.Resource;
 using Esiur.Security.Authority;
 using Esiur.Security.Authority.Providers;
 
@@ -17,7 +18,7 @@ public class LoginProbeProvider : PasswordAuthenticationProvider
 
     public override PasswordHash GetHostedAccountCredential(string identity, string domain)
     {
-        if (identity == "accepted" || identity == "refused")
+        if (identity == "accepted" || identity == "refused" || identity == "other")
         {
             var material = new byte[Password.Length + Salt.Length];
             Buffer.BlockCopy(Password, 0, material, 0, Password.Length);
@@ -29,4 +30,14 @@ public class LoginProbeProvider : PasswordAuthenticationProvider
 
     public override AsyncReply<bool> Login(Session session)
         => new AsyncReply<bool>(session.RemoteIdentity != "refused");
+}
+
+/// <summary>What the node knows of the caller's session (interop/session-token.test.ts).</summary>
+[Resource]
+public partial class SessionProbe
+{
+    /// <summary>The session's account and the id of the token it was opened with, if any.</summary>
+    [Export]
+    public string WhoAmI(InvocationContext context)
+        => $"{context.Connection.Session.RemoteIdentity}|{context.Connection.Session.TokenId}";
 }
