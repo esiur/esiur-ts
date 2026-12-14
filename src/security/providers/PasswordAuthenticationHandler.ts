@@ -8,12 +8,15 @@ import { sha3 } from "../sha3.js";
 import { randomBytes } from "../random.js";
 import type { PasswordAuthenticationProvider } from "./PasswordAuthenticationProvider.js";
 
-/** Implements Esiur's `"password-sha3-v1"` SHA3 nonce/challenge-response authentication. */
+/**
+ * Implements Esiur's `"password-sha3-v1"` SHA3 nonce/challenge-response authentication, and the
+ * protocols that reuse its handshake with another proof of the credential (`token-sha3-v1`):
+ * see {@link PasswordAuthenticationProvider.proveCredential}.
+ */
 export class PasswordAuthenticationHandler implements IAuthenticationHandler {
   static readonly nonceLength = 20;
 
-  readonly protocol = "password-sha3-v1";
-  private readonly localNonce = randomBytes(PasswordAuthenticationHandler.nonceLength);
+  private readonly localNonce: Uint8Array;
   private remoteNonce: Uint8Array | null = null;
   private localSalt: Uint8Array | null = null;
   private remoteSalt: Uint8Array | null = null;
@@ -29,7 +32,34 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
     private readonly hostName: string | null,
     private readonly domain: string | null,
     readonly provider: PasswordAuthenticationProvider,
-  ) {}
+    /** The local nonce; random unless a conformance test fixes it. */
+    localNonce?: Uint8Array,
+  ) {
+    this.localNonce = localNonce ?? randomBytes(PasswordAuthenticationHandler.nonceLength);
+  }
+
+  /** The provider's name: `password-sha3-v1`, or a protocol that reuses this handshake. */
+  get protocol(): string {
+    return this.provider.defaultName;
+  }
+
+  /**
+   * Overwrites the credentials of the handshake when the provider handed out copies
+   * ({@link PasswordAuthenticationProvider.credentialsAreCopies}). The connection calls it when
+   * the handshake ends.
+   */
+  dispose(): void {
+    if (!this.provider.credentialsAreCopies) return;
+    this.initiatorPassword?.fill(0);
+    this.responderPassword?.fill(0);
+  }
+
+  /** The salted proof of a credential; a missing one fails the handshake through `process`. */
+  private prove(credential: Uint8Array | null, salt: Uint8Array | null): Uint8Array {
+    const proof = this.provider.proveCredential(credential, salt);
+    if (!proof) throw new Error("The credential cannot be proved.");
+    return proof;
+  }
 
   static computeSha3(data: Uint8Array, bitLength = 256): Uint8Array {
     return sha3(data, bitLength);
@@ -47,6 +77,11 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
   private processInternal(authData: unknown): AuthenticationResult {
     const remoteAuthData = asAuthArray(authData);
     const localAuthData: unknown[] = [];
+
+    if (!this.provider.supportsMode(this.mode)) {
+      this.step = -1;
+      return failed();
+    }
 
     if (this.direction === AuthenticationDirection.Initiator) {
       if (this.mode === AuthenticationMode.InitializerIdentity)
@@ -88,7 +123,7 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
     if (!this.validRemoteNonce(this.remoteNonce) || !this.remoteSalt || !remoteChallenge)
       return this.failedAndStop();
 
-    const hashedPassword = sha3(merge(this.initiatorPassword!, this.remoteSalt));
+    const hashedPassword = this.prove(this.initiatorPassword, this.remoteSalt);
     const expectedRemoteChallenge = sha3(merge(this.remoteNonce, hashedPassword, this.localNonce));
     if (!fixedTimeEquals(remoteChallenge, expectedRemoteChallenge)) return this.failedAndStop();
 
@@ -214,7 +249,7 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
     if (!this.remoteSalt || !remoteChallenge || !this.remoteNonce || !this.responderPassword)
       return this.failedAndStop();
 
-    const hashedPassword = sha3(merge(this.responderPassword, this.remoteSalt));
+    const hashedPassword = this.prove(this.responderPassword, this.remoteSalt);
     const expectedRemoteChallenge = sha3(merge(this.remoteNonce, hashedPassword, this.localNonce));
     if (!fixedTimeEquals(expectedRemoteChallenge, remoteChallenge)) return this.failedAndStop();
 
@@ -257,7 +292,7 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
       this.responderPassword = responderCredential.hash;
       if (!this.localSalt || !this.responderPassword) return this.failedAndStop();
 
-      const hashedPassword = sha3(merge(this.initiatorPassword!, this.remoteSalt));
+      const hashedPassword = this.prove(this.initiatorPassword, this.remoteSalt);
       const localChallenge = sha3(
         merge(this.localNonce, hashedPassword, this.responderPassword, this.remoteNonce),
       );
@@ -272,7 +307,7 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
     if (!remoteChallenge || !this.remoteNonce || !this.remoteSalt || !this.responderPassword)
       return this.failedAndStop();
 
-    const hashedPassword = sha3(merge(this.initiatorPassword!, this.remoteSalt));
+    const hashedPassword = this.prove(this.initiatorPassword, this.remoteSalt);
     const expectedRemoteChallenge = sha3(
       merge(this.remoteNonce, this.responderPassword, hashedPassword, this.localNonce),
     );
@@ -326,7 +361,7 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
     if (!remoteSalt || !remoteChallenge || !this.remoteNonce || !this.initiatorPassword)
       return this.failedAndStop();
 
-    const hashedPassword = sha3(merge(this.responderPassword!, remoteSalt));
+    const hashedPassword = this.prove(this.responderPassword, remoteSalt);
     const expectedRemoteChallenge = sha3(
       merge(this.remoteNonce, this.initiatorPassword, hashedPassword, this.localNonce),
     );

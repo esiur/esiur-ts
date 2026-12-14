@@ -1,6 +1,7 @@
 import { AsyncReply } from "../../core/AsyncReply.js";
 import { merge } from "../../data/DC.js";
 import type { AuthenticationContext } from "../AuthenticationContext.js";
+import type { AuthenticationMode } from "../AuthenticationMode.js";
 import type { AuthenticationSession } from "../AuthenticationSession.js";
 import type { IAuthenticationHandler } from "../IAuthenticationHandler.js";
 import type { IAuthenticationProvider } from "../IAuthenticationProvider.js";
@@ -11,7 +12,7 @@ import { PasswordHash } from "./PasswordHash.js";
 
 /** Base provider for Esiur's SHA3 password-hash authentication protocol. */
 export class PasswordAuthenticationProvider implements IAuthenticationProvider {
-  readonly defaultName = "password-sha3-v1";
+  readonly defaultName: string = "password-sha3-v1";
 
   /** Derive a storable, salted {@link PasswordHash} from a plaintext password. */
   static createCredential(password: Uint8Array): PasswordHash {
@@ -19,6 +20,38 @@ export class PasswordAuthenticationProvider implements IAuthenticationProvider {
     const salt = randomBytes(32);
     const hash = PasswordAuthenticationHandler.computeSha3(merge(password, salt));
     return new PasswordHash(hash, salt);
+  }
+
+  /**
+   * Whether a handshake in `mode` may run; one in another mode fails. Every mode of
+   * `password-sha3-v1` by default. A protocol that reuses this handshake narrows it.
+   */
+  supportsMode(_mode: AuthenticationMode): boolean {
+    return true;
+  }
+
+  /**
+   * Whether the credentials this provider hands a handshake are copies it does not keep, so that
+   * the handler may overwrite them when the handshake ends. `false` by default: a password
+   * provider may hand out the arrays of its own cache.
+   */
+  get credentialsAreCopies(): boolean {
+    return false;
+  }
+
+  /**
+   * What the side that knows the credential computes from it and the peer's salt:
+   * `SHA3-256(credential ‖ salt)` for `password-sha3-v1`. `null` fails the handshake. A protocol
+   * that reuses this handshake (`token-sha3-v1`) overrides it.
+   */
+  proveCredential(credential: Uint8Array | null, salt: Uint8Array | null): Uint8Array | null {
+    if (!credential || !salt) return null;
+    const material = merge(credential, salt);
+    try {
+      return PasswordAuthenticationHandler.computeSha3(material);
+    } finally {
+      material.fill(0);
+    }
   }
 
   createAuthenticationHandler(context: AuthenticationContext): IAuthenticationHandler {

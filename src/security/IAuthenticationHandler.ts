@@ -6,4 +6,6 @@ export interface IAuthenticationHandler {
   readonly provider: IAuthenticationProvider;
   readonly protocol: string;
   process(authData: unknown): AuthenticationResult;
+  /** Overwrites what the handshake holds of the credentials; called when the handshake ends. */
+  dispose?(): void;
 }
