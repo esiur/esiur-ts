@@ -179,6 +179,10 @@ var wh = new Warehouse();
 // interop/client-gaps.test.ts: a password account whose Login is refused. Anonymous clients
 // still connect, as AllowUnauthorizedAccess allows.
 wh.RegisterAuthenticationProvider(new LoginProbeProvider());
+// Every interop client connects from 127.0.0.1, and the whole suite opens more than the
+// default 120 connections a minute from one address: lift the per-address limits.
+wh.Configuration.Connections.MaximumConnectionAttemptsPerIpAddress = 0;
+wh.Configuration.Connections.MaximumConnectionsPerIpAddress = 0;
 await wh.Put("sys", new MemoryStore());
 await wh.Put("sys/server", server);
 await wh.Put("sys/hello", new Hello());
