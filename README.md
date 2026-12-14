@@ -206,6 +206,15 @@ for await (const n of client.invokeStream(StreamMode.Pull, instanceId, countToIn
 }
 ```
 
+## Files
+
+A file travels as a `UInt8` tensor read through a lease: pass a `File` or `Blob`
+where the node declares a `UInt8` tensor (it is read a region at a time, with
+`onLeaseProgress` and a `signal`), and copy a leased result out with
+`lease.toBlob()` or `lease.toStream()`. See
+[docs/file-transfer.md](docs/file-transfer.md) and "Files" in
+[docs/react.md](docs/react.md).
+
 ## Authentication
 
 ```ts

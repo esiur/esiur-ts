@@ -173,6 +173,96 @@ await folder.call("Get", 5);
   `propertyWriteFailed`. `await proxy.setProperty("Name", value)` waits for the node
   (`docs/property-writes.md`).
 
+## Files: upload and download
+
+A file travels as a `UInt8` tensor whose bytes the other side reads on demand through a lease
+(`docs/file-transfer.md`). Nothing loads the whole file in the page: an upload is read from the
+`File` a region at a time, and a download is collected as `Blob` parts.
+
+On the node (.NET), the upload declares the handle and a maximum, and the download returns a
+lease:
+
+```csharp
+[Export]
+public async AsyncReply<long> Upload(string name, [MaximumBytes(50 * 1024 * 1024)] TensorLease<byte> content) { ... }
+
+[Export]
+public TensorLease<byte> Download(long id) => TensorLease.FromFile(PathFor(id));
+```
+
+Upload with progress and cancel:
+
+```tsx
+function UploadButton({ files }: { files: EpResource }) {
+  const [progress, setProgress] = useState<number | null>(null);
+  const abort = useRef<AbortController | null>(null);
+
+  async function upload(file: File) {
+    abort.current = new AbortController();
+    setProgress(0);
+    try {
+      // A File where the node declares a UInt8 tensor is read on demand, whatever its size.
+      const id = await files.callWith<bigint>("Upload", [file.name, file], {
+        signal: abort.current.signal,
+        onLeaseProgress: (sent, total) => setProgress(sent / total),
+      });
+      onUploaded(id);
+    } catch (error) {
+      // Management Cancelled after abort(); ParserLimitExceeded above the node's maximum.
+    } finally {
+      setProgress(null);
+    }
+  }
+
+  return (
+    <>
+      <input type="file" onChange={(e) => e.target.files?.[0] && upload(e.target.files[0])} />
+      {progress !== null && <progress value={progress} />}
+      {progress !== null && <button onClick={() => abort.current?.abort()}>Cancel</button>}
+    </>
+  );
+}
+```
+
+Download, saved through an object URL that is revoked once the browser has it:
+
+```tsx
+async function save(files: EpResource, id: bigint, name: string, onProgress: (share: number) => void) {
+  const result = await files.callWith<TensorLease | Tensor>("Download", [id], { leased: true });
+  // A file small enough to fit in one message arrives inline, as a Tensor.
+  const blob =
+    result instanceof TensorLease
+      ? await result.toBlob({
+          type: "application/octet-stream",
+          onProgress: (done, total) => onProgress(done / total!),
+        }) // the lease is released here, whatever the outcome
+      : new Blob([result.toBytes()], { type: "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const link = Object.assign(document.createElement("a"), { href: url, download: name });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+```
+
+A node that serves a file as a `[Stream]` of `byte[]` chunks instead works today with any node:
+`streamToBlob(files.call("DownloadStream", id), { totalBytes, onProgress })`.
+
+What to know:
+
+- **Always set a maximum on the node** (`[MaximumBytes]`). It is checked from the head, before
+  any byte moves; without it the only bound is `MaximumArgumentLoad` for parameters that load.
+- **A transfer delays other calls on its connection.** The reader keeps `leaseReadWindow` reads of
+  `tensorChunkSize` in flight (4 x 1 MiB by default), and a small call's reply queues behind them:
+  on a 10 Mbit/s link that is about three seconds. On slow links lower the window, or open a
+  second connection for transfers (a second `EsiurProvider` with the same `url`, or
+  `EpConnection.open`), so the UI's calls are never behind a file.
+- **No resume.** A lease ends with its connection. When the connection is lost the transfer fails
+  (`TransferFailed`, or the connection's error), and the call is made again from the start.
+- **Size ceiling**: a .NET node holds at most 2,147,483,647 bytes in one tensor, esiur-ts
+  4,294,967,294 in one dimension. Above that, split the file into parts at the application level.
+- `toBlob` does not keep the file in one buffer, but the `Blob` itself lives in the browser's
+  memory or its blob storage until it is collected: revoke the object URL and drop the `Blob`.
+
 ## JSON
 
 `JSON.stringify` refuses a `bigint`. Use the replacer:

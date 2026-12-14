@@ -2015,6 +2015,20 @@ export class EpResource implements IResource, IDynamicRegionResource {
   }
 
   /**
+   * Call the exported function `name` with `args` and call options: a `signal` to cancel it,
+   * `onLeaseProgress` to follow its leased arguments, `leased` for the handle API
+   * (docs/file-transfer.md).
+   */
+  callWith<T = unknown>(name: string, args: unknown[], options: EpCallOptions = {}): AsyncReply<T> {
+    const fn = this.typeDef.getFunctionByName(name);
+    if (!fn) {
+      if (this.unavailableKind(name) === "function") throw this.missingMember(name, "function");
+      throw this.missingMember(name, "function", `\`${this.typeDef.className}\` has no function \`${name}\`.`);
+    }
+    return this.invoke(fn.index, args, options) as AsyncReply<T>;
+  }
+
+  /**
    * Override point for generated typed event dispatch. Stubs that dispatch by name override
    * {@link _EmitEventByName} instead, which survives a renumbered definition.
    */

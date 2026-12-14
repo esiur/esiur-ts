@@ -284,6 +284,16 @@ describe("a TensorSource argument", () => {
     expect(node.server.leases.heldCount).toBe(0);
   });
 
+  it("is uploaded by name with call options through callWith", async () => {
+    const node = await startNode();
+    const bytes = noise(40 * KiB, 12);
+    let last = 0;
+    const result = await node.remote.callWith<string>("upload", ["c.bin", new Blob([bytes])], { onLeaseProgress: (done) => (last = done) });
+    expect(result).toBe(`c.bin:${bytes.length}:${sha256(bytes)}`);
+    expect(last).toBe(bytes.length);
+    expect(() => node.remote.callWith("nothing", [])).toThrow("nothing");
+  });
+
   it("is a head however small, and counts no leased bytes", async () => {
     const node = await startNode();
     const bytes = noise(10, 3);

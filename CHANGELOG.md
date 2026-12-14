@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Files over leases, client and node** (`docs/file-transfer.md`; the specification is
+  esiur-dotnet's). `TensorSource.fromBlob(blob)` is a rank-1 `UInt8` tensor read on demand: sent
+  as a head whatever its size, served with `blob.slice` as the holder reads, never copied, counted
+  as no leased bytes; a `Blob` or `File` given where a `UInt8` tensor is declared becomes one.
+  `EpCallOptions.onLeaseProgress` reports the bytes of a call's leased arguments served so far.
+  `TensorLease.toBlob()` and `toStream()` copy a lease out without one contiguous buffer and
+  release it; `streamToBlob()` collects a stream of byte chunks. `EpResource.callWith(name, args,
+  options)` calls a function by name with call options. A source anywhere a head is not valid is
+  refused before anything is sent.
 - **Session tokens, client side** (`docs/session-token.md`; the specification is esiur-dotnet's).
   `EpConnection.requestToken({ lifetimeSeconds, label })`, `renewToken()` and `revokeToken(id?)`,
   sent only to a node that lists `SessionToken` (feature 5), and `token-sha3-v1` through
