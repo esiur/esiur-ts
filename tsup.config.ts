@@ -16,6 +16,8 @@ export default defineConfig({
   // Keep platform-specific imports (node:net, ws, react, …) external so the
   // bundles stay isomorphic and the core build never pulls react in; the
   // conditional `exports` map resolves them at runtime/install time.
-  external: ["react"],
+  // `esiur/react` imports the core as `esiur`, so an app has one copy of its classes and
+  // codec registries, not a second one inlined into react.js.
+  external: ["react", "esiur"],
   splitting: false,
 });

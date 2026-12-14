@@ -1,9 +1,4 @@
-import { AsyncException } from "../core/AsyncException.js";
-import { ErrorType } from "../core/ErrorType.js";
-import { ExceptionCode } from "../core/ExceptionCode.js";
-import type { EpConnection } from "../protocol/EpConnection.js";
-import type { EpResource } from "../protocol/EpResource.js";
-import { ResourceId } from "../data/ResourceId.js";
+import { AsyncException, ErrorType, ExceptionCode, ResourceId, type EpConnection, type EpResource } from "esiur";
 
 /** What {@link useRemoteResource} returns. */
 export interface RemoteResourceState<T> {

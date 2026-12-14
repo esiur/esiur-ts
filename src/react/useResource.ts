@@ -1,5 +1,5 @@
 import { useRef, useSyncExternalStore } from "react";
-import { snapshotProperties, subscribeToResource } from "../resource/reactive.js";
+import { snapshotProperties, subscribeToResource } from "esiur";
 
 /**
  * A cached, reference-stable snapshot of a resource's exported properties,

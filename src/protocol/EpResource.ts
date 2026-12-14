@@ -42,6 +42,12 @@ export interface RemotePropertyChange {
   name: string;
   index: number;
   value: unknown;
+  /**
+   * Set for a change made here rather than by a notification of the node: `"write"` for the
+   * optimistic value of a property write this proxy sent, `"rollback"` for the value restored
+   * when the node refused that write (docs/property-writes.md).
+   */
+  local?: "write" | "rollback";
   age?: number;
   cursor?: ResourceCursor;
   date?: Date;
@@ -65,6 +71,19 @@ export interface RemotePropertyChange {
    * (docs/tensor-large.md): the element type and the shape of what changed.
    */
   head?: TensorHead;
+}
+
+/** What {@link EpResource.propertyWriteFailed} reports. */
+export interface PropertyWriteFailure {
+  readonly name: string;
+  readonly index: number;
+  /** The value that was written. */
+  readonly value: unknown;
+  /** The value the property had before the write, which it was rolled back to. */
+  readonly previous: unknown;
+  /** False when a newer value had arrived or been written since, which was kept. */
+  readonly rolledBack: boolean;
+  readonly error: AsyncException;
 }
 
 /** Options of {@link EpResource.loadTensor}. */
@@ -189,6 +208,15 @@ export class EpResource implements IResource, IDynamicRegionResource {
   readonly propertyModified = new EventHandler<RemotePropertyChange>();
   /** Fires when a remote event occurs. */
   readonly eventOccurred = new EventHandler<RemotePropertyChange>();
+  /**
+   * Fires when the node refused or failed a property write this proxy sent, after the optimistic
+   * value was rolled back (docs/property-writes.md).
+   */
+  readonly propertyWriteFailed = new EventHandler<PropertyWriteFailure>();
+
+  /** The optimistic writes not answered yet, per property: what to restore if one fails. */
+  private readonly pendingWrites = new Map<number, { token: number; previous: unknown }>();
+  private writeTokens = 0;
 
   /** `.on(":name", cb)` listeners, keyed by property index. */
   private readonly propertyListeners = new Map<number, Set<(value: unknown) => void>>();
@@ -645,6 +673,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
 
   /** @internal Seed or merge a property snapshot without implying a notification. */
   setPropertySnapshot(index: number, age: number, date: Date | undefined, value: unknown): void {
+    this.pendingWrites.delete(index);
     this.offsetsChanged(index);
     if (value instanceof TensorHead && !this.cache.has(index)) {
       // A tensor the node sent without its elements reads as null until it is loaded
@@ -857,6 +886,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
     detail?: RemoteModificationDetail,
   ): void {
     const region = detail?.region;
+    // The node's value replaces an optimistic one: a failure of that write restores nothing.
+    this.pendingWrites.delete(index);
     if (cursor) {
       this.propertyCursors.set(index, cursor);
       this.observeCursor(cursor);
@@ -1900,12 +1931,87 @@ export class EpResource implements IResource, IDynamicRegionResource {
     return this.SetResourcePropertyAsync(index, value);
   }
 
-  /** Set a remote property by index and update the local cache optimistically. */
+  /**
+   * Set a remote property by index and update the local cache optimistically. The reply settles
+   * with the node's answer. When the node refuses or fails the write, the value the property had
+   * before is restored (unless a newer value arrived or was written since), `propertyModified`
+   * and {@link propertyWriteFailed} fire, and the reply fails with the node's error
+   * (docs/property-writes.md).
+   */
   protected SetResourceProperty(index: number, value: unknown): AsyncReply<void> {
     const wire = this.castPropertyValue(index, value);
-    const reply = this.requireConnection().set(this.instanceId, index, wire).then(() => undefined);
+    const sent = this.requireConnection().set(this.instanceId, index, wire);
+    const previous = this.cache.get(index);
+    const token = ++this.writeTokens;
+    this.pendingWrites.set(index, { token, previous });
     this.setLocalProperty(index, value);
-    return reply as AsyncReply<void>;
+    this.emitLocalChange(index, value, "write");
+    return sent.then(
+      () => {
+        if (this.pendingWrites.get(index)?.token === token) this.pendingWrites.delete(index);
+      },
+      (error: AsyncException) => {
+        const rolledBack = this.pendingWrites.get(index)?.token === token;
+        if (rolledBack) {
+          this.pendingWrites.delete(index);
+          this.setLocalProperty(index, previous);
+          this.emitLocalChange(index, previous, "rollback");
+        }
+        const property = this.typeDef.getPropertyByIndex(index);
+        this.propertyWriteFailed.emit({
+          name: property?.name ?? String(index),
+          index,
+          value,
+          previous,
+          rolledBack,
+          error: AsyncException.from(error),
+        });
+        throw error;
+      },
+    ) as AsyncReply<void>;
+  }
+
+  /** Tell the listeners of property `index` about a value set here, not by the node. */
+  private emitLocalChange(index: number, value: unknown, local: "write" | "rollback"): void {
+    const pt = this.typeDef.getPropertyByIndex(index);
+    if (pt) this.propertyModified.emit({ name: pt.name, index, value, local });
+  }
+
+  /**
+   * Write property `name` and resolve once the node accepted the write; reject with the node's
+   * error when it refused it (a denied permission, a setter that threw, a value of the wrong
+   * type). By default the local value changes at once and is rolled back on failure, as with
+   * `proxy.Name = value`; with `optimistic: false` it changes only once the node accepted it.
+   * A value the declared type refuses throws a `DeclaredTypeError` before anything is sent.
+   *
+   * Also the way to write a property whose name an `EpResource` member shadows on the proxy.
+   */
+  setProperty(name: string, value: unknown, options: { optimistic?: boolean } = {}): AsyncReply<void> {
+    const property = this.requireProperty(name);
+    return options.optimistic === false
+      ? this.SetResourcePropertyAsync(property.index, value)
+      : this.SetResourceProperty(property.index, value);
+  }
+
+  /**
+   * The value of property `name`, as `proxy.Name` reads it: the way to read a property whose name
+   * an `EpResource` member (`on`, `get`, `attached`, `link`, ...) shadows on the proxy.
+   */
+  getProperty<T = unknown>(name: string): T {
+    return this.getVisibleProperty(this.requireProperty(name).index) as T;
+  }
+
+  /**
+   * Call the exported function `name` with `args`, as `proxy.Name(...args)` does: the way to
+   * call a function whose name an `EpResource` member shadows on the proxy.
+   */
+  call<T = unknown>(name: string, ...args: unknown[]): AsyncReply<T> {
+    const fn = this.typeDef.getFunctionByName(name);
+    if (!fn) {
+      if (this.unavailableKind(name) === "function") throw this.missingMember(name, "function");
+      throw this.missingMember(name, "function", `\`${this.typeDef.className}\` has no function \`${name}\`.`);
+    }
+    return this.invoke(fn.index, args) as AsyncReply<T>;
   }
 
   /**

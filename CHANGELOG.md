@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Property writes can be awaited, and a refused write is rolled back** (`docs/property-writes.md`).
+  `EpResource.setProperty(name, value, { optimistic })` resolves when the node accepted the write
+  and rejects with its error. `proxy.Name = value` still writes optimistically, but its answer is no
+  longer discarded: when the node refuses or fails the write, the previous value is restored
+  (unless a newer one arrived since), `propertyModified` fires with `local: "rollback"`, and the new
+  `propertyWriteFailed` event reports the error. The optimistic value now fires `propertyModified`
+  with `local: "write"`, so React hooks show it at once.
+- **Members shadowed by `EpResource`.** A remote member named like an `EpResource` member (`on`,
+  `get`, `link`, `attached`, `invoke`, ...) resolves to the `EpResource` member on the proxy. The new
+  `getProperty(name)`, `setProperty(name, value)` and `call(name, ...args)` reach the remote member
+  by name whatever it is called (`docs/react.md`).
+
 - **React: provider, connection state and path-based resources** (`esiur/react`, `docs/react.md`).
   `EsiurProvider` owns one `EpConnection` (from `url` and `options`, `autoReconnect` on by
   default) or shares one it is given, and `useConnection` reads it; `sameOriginWebSocketUrl`

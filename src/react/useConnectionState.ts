@@ -1,7 +1,5 @@
 import { useContext, useMemo, useSyncExternalStore } from "react";
-import type { AsyncException } from "../core/AsyncException.js";
-import type { EpConnection } from "../protocol/EpConnection.js";
-import type { EpConnectionState } from "../protocol/EpConnectionState.js";
+import type { AsyncException, EpConnection, EpConnectionState } from "esiur";
 import { EsiurContext } from "./EsiurProvider.js";
 
 /** What {@link useConnectionState} returns. */

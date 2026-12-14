@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { readProperty, subscribeToProperty } from "../resource/reactive.js";
+import { readProperty, subscribeToProperty } from "esiur";
 
 /**
  * Subscribe to one exported property on a local or remote resource. The

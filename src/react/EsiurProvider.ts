@@ -1,6 +1,5 @@
 import { createContext, createElement, useContext, useEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
-import { EpConnection, type EpConnectionOptions } from "../protocol/EpConnection.js";
-import type { Warehouse } from "../resource/Warehouse.js";
+import { EpConnection, type EpConnectionOptions, type Warehouse } from "esiur";
 
 /** The connection an {@link EsiurProvider} gives the components below it. */
 export const EsiurContext = createContext<EpConnection | null>(null);

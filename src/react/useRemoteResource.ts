@@ -1,6 +1,5 @@
 import { useCallback, useContext, useSyncExternalStore } from "react";
-import type { EpConnection } from "../protocol/EpConnection.js";
-import type { EpResource } from "../protocol/EpResource.js";
+import type { EpConnection, EpResource } from "esiur";
 import { EsiurContext } from "./EsiurProvider.js";
 import { LOADING, NO_RESOURCE, remoteResources, type RemoteResourceState } from "./remoteResources.js";
 

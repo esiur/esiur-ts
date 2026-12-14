@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { subscribeToResourceEvent } from "../resource/reactive.js";
+import { subscribeToResourceEvent } from "esiur";
 
 /**
  * Run `handler` whenever a named exported event occurs on a local or remote
