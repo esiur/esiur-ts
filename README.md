@@ -1,6 +1,6 @@
 # Esiur for TypeScript
 
-TypeScript implementation of Esiur v3, a distributed resource framework for
+TypeScript implementation of Esiur 4, a distributed resource framework for
 real-time properties, asynchronous function invocation, and events over the
 Esiur EP protocol. Wire-compatible with [esiur-dotnet](https://github.com/esiur/esiur-dotnet).
 
@@ -118,7 +118,7 @@ class Counter extends Resource {
 
 ### Historical properties and events
 
-Esiur 3.1 gives every resource one ordered `(generation, revision)` stream
+Esiur (since 3.1) gives every resource one ordered `(generation, revision)` stream
 shared by property modifications and event occurrences. Mark only the members
 that must survive disconnects with `@Historical()`:
 
@@ -254,6 +254,12 @@ function CounterView({ counter }: { counter: unknown }) {
 }
 ```
 
+`EsiurProvider` owns one connection for the app, `useConnectionState` follows it
+(connecting, ready, offline and retrying, auth failed), and
+`useRemoteResource(path)` attaches a resource by path. The guide,
+[docs/react.md](docs/react.md), covers a same-origin `webSocketUri`, records
+versus attached resources, PascalCase member names and the pitfalls.
+
 ## CLI
 
 `esiur` installs a `bin/esiur` command that forwards to
@@ -271,7 +277,23 @@ npm run check
 npm run build
 ```
 
-`npm run check` runs type checking, ESLint, and the test suite. The runtime
+`npm run check` runs type checking, ESLint, and the test suite.
+
+### A local tarball
+
+To try an unpublished build in an app, pack it and install the tarball:
+
+```bash
+npm pack                      # runs the build (prepack), writes esiur-<version>.tgz
+cd ../my-app
+npm install ../esiur-ts/esiur-4.0.0-preview.1.tgz
+```
+
+`dist/` is not tracked; `npm pack` rebuilds it, so the tarball never ships a
+stale one. Repack and reinstall after each change (a bundler such as Vite
+caches dependencies: restart it, or delete `node_modules/.vite`). The package
+is `"sideEffects": false`: each entry point is one bundled file, so its
+registrations run whenever anything from it is used. The runtime
 package supports Node.js 18+. Use Node.js 22.12+ for the development and
 release toolchain (CI runs Node.js 22).
 
@@ -286,7 +308,7 @@ TypeDef rules and the shared cross-runtime fixture are described in
 
 ## Status
 
-The v3.1 TypeScript port implements the full EP wire protocol: attach/reattach
+This TypeScript port implements the full EP wire protocol: attach/reattach
 (including cursor-based reconnect replay), unified property/event journals,
 historical subscriptions and journal queries, property read/write with change
 notifications, function invocation, ref-counted event subscription (`.on()`/

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Packaging.** The package is `"sideEffects": false` (each entry point is one bundled file, which a
+  build test keeps so). The README describes Esiur 4, links the React guide and shows how to
+  install a local tarball from `npm pack`.
+
 - **Interop with the C# node's client-visible changes** (`interop/client-gaps.test.ts`). Checked
   against esiur-dotnet: a property the session may not read arrives as `null` in an attach; a
   resource's `link` is the node's link (`sys/args`); a failed call's error is the node's text

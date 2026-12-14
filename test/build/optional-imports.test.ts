@@ -135,6 +135,27 @@ describe("the built package", () => {
     expect(manifest["react-native"]).toEqual({ ws: false });
   });
 
+  // `"sideEffects": false` lets a bundler skip a module none of whose exports are used. That is
+  // safe only while each entry is one file: the codec and TypeDef registrations at the top level
+  // of index.js then run whenever anything of it is used. A shared chunk that an entry imported
+  // only for its registrations would be skipped.
+  it.each(["index.js", "react.js"])("keeps %s in one file, so sideEffects: false holds", (name) => {
+    const manifest = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+    expect(manifest.sideEffects).toBe(false);
+    const file = ts.createSourceFile(name, readFileSync(join(outDir, name), "utf8"), ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
+    const relative: string[] = [];
+    const visit = (node: ts.Node): void => {
+      const specifier =
+        ts.isImportDeclaration(node) || ts.isExportDeclaration(node) ? node.moduleSpecifier
+        : ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword ? node.arguments[0]
+        : undefined;
+      if (specifier && ts.isStringLiteralLike(specifier) && specifier.text.startsWith(".")) relative.push(specifier.text);
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+    expect(relative).toEqual([]);
+  });
+
   it.each(["react.js", "react.cjs"])("loads no Node-only module in %s", (name) => {
     expect(nodeOnlyLoads(name, readFileSync(join(outDir, name), "utf8"))).toEqual([]);
   });
