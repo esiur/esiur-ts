@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **React: provider, connection state and path-based resources** (`esiur/react`, `docs/react.md`).
+  `EsiurProvider` owns one `EpConnection` (from `url` and `options`, `autoReconnect` on by
+  default) or shares one it is given, and `useConnection` reads it; `sameOriginWebSocketUrl`
+  builds the `ws(s)://` URL of a path on the page's origin. `useConnectionState` re-renders on the
+  connection's state (`connecting`, `ready`, `offline`, `closed`, `authFailed`) with its error,
+  attempt and `reconnectCount`. `useRemoteResource(path)` resolves and attaches through the
+  provider's connection and returns `{ resource, loading, error }`: one attachment per path for
+  all its users, resolved again after each reconnect, detached after the last user unmounts (only
+  when it attached it), and safe under StrictMode's double effects. `useProperty`, `useResource`
+  and `useResourceEvent` keep working as they did.
+- **`useResourceEvent` receives subscribable events.** On a remote proxy it listened to
+  `eventOccurred` and never called `on()`, so an event that needs a `Subscribe` request (any event
+  not marked `AutoDelivered`, and every historical one) never arrived. It now listens with
+  `on(name)`/`off(name)`, which subscribe on the wire and resubscribe after a reconnect. An inline
+  handler no longer subscribes again on every render: the latest handler is called through a ref.
+
 - **Connection state** (`docs/connection-state.md`). A client `EpConnection` has `state`
   (`idle`, `connecting`, `ready`, `offline`, `closed`, `authFailed`), `lastError`,
   `reconnectCount`, `reconnectAttempt`, the events `onStateChange`, `onReady`, `onReconnected` and

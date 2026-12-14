@@ -131,10 +131,27 @@ function isListenerLike(value: unknown): value is ListenerLike {
   return !!v && typeof v.listen === "function" && typeof v.unlisten === "function";
 }
 
+interface RemoteEventsLike {
+  on(name: string, callback: (value: unknown) => void): unknown;
+  off(name: string, callback: (value: unknown) => void): unknown;
+  typeDef: { getEventByName(name: string): unknown };
+}
+
+/** A remote proxy that knows `eventName`: its `on`/`off` subscribe on the wire as the event needs. */
+function remoteEvents(resource: unknown, eventName: string): RemoteEventsLike | undefined {
+  const r = resource as Partial<RemoteEventsLike> | undefined;
+  if (!r || typeof r.on !== "function" || typeof r.off !== "function") return undefined;
+  if (!findEventOccurredHandler(resource)) return undefined;
+  const typeDef = r.typeDef;
+  if (!typeDef || typeof typeDef.getEventByName !== "function" || !typeDef.getEventByName(eventName)) return undefined;
+  return r as RemoteEventsLike;
+}
+
 /**
- * Subscribe to one named exported event, local or remote. Remote proxies
- * fire everything through the single `eventOccurred` notifier (filtered
- * here by name); local resources expose each event as its own
+ * Subscribe to one named exported event, local or remote. On a remote proxy that has the event
+ * this is `on(eventName)`, which sends the `Subscribe` request a subscribable or historical event
+ * needs (and `Unsubscribe` with the last `off`); other remote shapes fire everything through
+ * `eventOccurred` (filtered here by name); local resources expose each event as its own
  * {@link EventSource} field with `listen`/`unlisten`.
  */
 export function subscribeToResourceEvent(
@@ -142,6 +159,15 @@ export function subscribeToResourceEvent(
   eventName: string,
   onEvent: (value: unknown) => void,
 ): () => void {
+  const remote = remoteEvents(resource, eventName);
+  if (remote) {
+    const listener = (value: unknown): void => onEvent(value);
+    remote.on(eventName, listener);
+    return () => {
+      remote.off(eventName, listener);
+    };
+  }
+
   const remoteHandler = findEventOccurredHandler(resource);
   if (remoteHandler) {
     const wrapped = (raw: unknown): void => {

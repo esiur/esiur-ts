@@ -4,7 +4,16 @@
 // the core library (`"esiur"`) has no React dependency at all, and building
 // it never touches this file. `react` is a peer dependency here, matching
 // the `ws` peer-dependency pattern already used for the optional Node
-// WebSocket fallback.
+// WebSocket fallback. Guide: docs/react.md.
 export { useProperty } from "./useProperty.js";
 export { useResource } from "./useResource.js";
 export { useResourceEvent } from "./useResourceEvent.js";
+export {
+  EsiurContext,
+  EsiurProvider,
+  sameOriginWebSocketUrl,
+  useConnection,
+  type EsiurProviderProps,
+} from "./EsiurProvider.js";
+export { useConnectionState, type ConnectionStatus } from "./useConnectionState.js";
+export { useRemoteResource, type RemoteProxy, type RemoteResourceState } from "./useRemoteResource.js";

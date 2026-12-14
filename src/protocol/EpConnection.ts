@@ -1017,12 +1017,21 @@ export class EpConnection extends NetworkConnection {
     const config = isConnectionOptions(warehouseOrOptions) ? warehouseOrOptions : options;
     if (!isConnectionOptions(warehouseOrOptions) && warehouseOrOptions)
       connection.warehouse = warehouseOrOptions;
-    connection.applyOptions(config);
-    const webSocketUri = config?.webSocketUri ?? config?.WebSocketUri;
-    connection.openFirst(webSocketUri ? String(webSocketUri) : url, webSocketUri == null, true).catch(() => {
+    return connection.start(url, config);
+  }
+
+  /**
+   * Start opening this connection, which must be `idle`, to `url` with `options`, and return it
+   * at once: what {@link EpConnection.open} does with a connection made beforehand.
+   */
+  start(url: string, options?: EpConnectionOptions): this {
+    if (this.connectionState !== "idle") throw new Error(`The connection was opened already; it is ${this.connectionState}.`);
+    this.applyOptions(options);
+    const webSocketUri = options?.webSocketUri ?? options?.WebSocketUri;
+    this.openFirst(webSocketUri ? String(webSocketUri) : url, webSocketUri == null, true).catch(() => {
       /* reported through state */
     });
-    return connection;
+    return this;
   }
 
   /** The first open: `connecting`, then `ready`, or `offline` and retrying, `authFailed` or `closed`. */
