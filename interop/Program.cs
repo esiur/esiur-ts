@@ -207,6 +207,8 @@ await wh.Put("sys/tensor", new TensorProbe());
 await wh.Put("sys/quantized", new QuantizedProbe());
 // Leased arguments and results: interop/tensor-calls.test.ts.
 await wh.Put("sys/lease", new LeaseProbe());
+// Files as leased UInt8 tensors: interop/file-transfer.test.ts.
+await wh.Put("sys/file", new FileProbe());
 // A tensor above the limits of the client of interop/tensor-large.test.ts, which also writes
 // regions of it: a region write needs the permission to set the property.
 var large = await wh.Put("sys/large", new LargeTensorProbe());
