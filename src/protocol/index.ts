@@ -1,5 +1,6 @@
 export * from "./EpConnection.js";
 export * from "./EpConnectionMetrics.js";
+export * from "./EpConnectionState.js";
 export type { InvocationContext } from "./CallDeadline.js";
 export {
   LeaseCopies,

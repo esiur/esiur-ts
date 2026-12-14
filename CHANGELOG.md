@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Connection state** (`docs/connection-state.md`). A client `EpConnection` has `state`
+  (`idle`, `connecting`, `ready`, `offline`, `closed`, `authFailed`), `lastError`,
+  `reconnectCount`, `reconnectAttempt`, the events `onStateChange`, `onReady`, `onReconnected` and
+  `onReconnectFailed`, and `untilReady()`. `onConnect` still fires when the transport opens, before
+  authentication; `ready` means the session can be used, and after a reconnect that the attached
+  resources were restored. The result of an automatic reconnect attempt, which was swallowed, is
+  reported. A refused authentication (wrong credentials, a node's `Login` refusing the session)
+  ends in `authFailed` and stops retrying; a handshake that times out is retried instead of closing
+  for good. The new `EpConnection.open(url, ...)` returns the connection at once and, with
+  `autoReconnect`, retries a first open that fails; `connect` keeps its contract, and a connection
+  whose first `connect` failed no longer retries in the background.
+- **Reconnect backoff.** Automatic reconnect waits with exponential backoff, jitter and a cap
+  (`reconnectBackoff`: `initialDelay` 1 s, `multiplier` 2, `maximumDelay` 30 s, `jitter` 0.5,
+  `maximumAttempts` unlimited) instead of a fixed 5 s. `reconnectBackoff: false`, or a
+  `reconnectInterval` given on its own, keeps the fixed interval.
+
 - **Arguments and property writes are encoded by their declared types** (`docs/declared-types.md`).
   A call through a remote proxy (`proxy.Name(...)`, `invoke`, `invokeLeased`, generated stubs), a
   property write, and a `staticCall` whose TypeDef the connection holds now encode each value by

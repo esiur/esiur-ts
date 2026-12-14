@@ -165,6 +165,15 @@ import { TypedMap } from "../data/descriptors.js";
 import { ServedDeadline, callCancelled, deadlineExceeded, monotonicNow, startDeadlineTimer } from "./CallDeadline.js";
 import { ServerInvocationContext, isIterableResult } from "./ServerInvocationContext.js";
 import { normalizeEsiurEndpoint } from "./EpProtocol.js";
+import { EventHandler } from "../core/EventHandler.js";
+import {
+  backoffDelay,
+  resolveBackoff,
+  type EpConnectionState,
+  type EpConnectionStateChange,
+  type EpReconnectBackoff,
+  type EpReconnectFailure,
+} from "./EpConnectionState.js";
 import {
   disabledEpConnectionMetrics,
   EpConnectionMetricsCollector,
@@ -192,10 +201,18 @@ export interface EpConnectionOptions {
   autoReconnect?: boolean;
   /** .NET-compatible alias for {@link autoReconnect}. */
   AutoReconnect?: boolean;
-  /** Delay between reconnect attempts, in milliseconds. */
+  /**
+   * A fixed delay between reconnect attempts, in milliseconds: the behaviour before backoff.
+   * Given without {@link reconnectBackoff}, it replaces the backoff.
+   */
   reconnectInterval?: number;
   /** .NET-compatible alias for {@link reconnectInterval}. */
   ReconnectInterval?: number;
+  /**
+   * Exponential backoff with jitter between automatic reconnect attempts (the default), or
+   * `false` for the fixed {@link reconnectInterval} (docs/connection-state.md).
+   */
+  reconnectBackoff?: EpReconnectBackoff | false;
   /** Authentication mode requested by the initiator. Default `None`. */
   authenticationMode?: AuthenticationMode;
   /** .NET-compatible alias for {@link authenticationMode}. */
@@ -799,10 +816,96 @@ export class EpConnection extends NetworkConnection {
   allowUnauthorized = true;
   /** Reconnect automatically after an unexpected client-side disconnect. */
   autoReconnect = false;
-  /** Delay between reconnect attempts, in milliseconds. */
+  /** The fixed delay between reconnect attempts, in milliseconds, when {@link reconnectBackoff} is `false`. */
   reconnectInterval = 5000;
+  /**
+   * The delays between automatic reconnect attempts: exponential backoff with jitter and a cap
+   * (the default), or `false` for the fixed {@link reconnectInterval}.
+   */
+  reconnectBackoff: EpReconnectBackoff | false = {};
   /** Metrics from the most recent reconnect attempt. */
   lastReconnectMetrics?: EpReconnectMetrics;
+
+  /** Where this connection is (docs/connection-state.md). */
+  get state(): EpConnectionState {
+    return this.connectionState;
+  }
+
+  /** Why the connection last failed or left `ready`, until it is ready again. */
+  get lastError(): AsyncException | undefined {
+    return this.connectionError;
+  }
+
+  /** Reconnects that completed since this connection was made. */
+  get reconnectCount(): number {
+    return this.completedReconnects;
+  }
+
+  /** Failed reconnect attempts since the connection was lost; 0 while ready. */
+  get reconnectAttempt(): number {
+    return this.failedAttempts;
+  }
+
+  /**
+   * Raised on every change of {@link state}. Unlike `onConnect`, which fires when the transport
+   * opens and before authentication, `ready` means the session can be used.
+   */
+  readonly onStateChange = new EventHandler<EpConnectionStateChange>();
+  /** Raised each time the connection becomes ready: after the first open and after each reconnect. */
+  readonly onReady = new EventHandler<EpConnection>();
+  /** Raised when a reconnect completed and the attached resources were restored. */
+  readonly onReconnected = new EventHandler<EpReconnectMetrics>();
+  /** Raised when a reconnect attempt failed, automatic or not. */
+  readonly onReconnectFailed = new EventHandler<EpReconnectFailure>();
+
+  private connectionState: EpConnectionState = "idle";
+  private connectionError?: AsyncException;
+  private completedReconnects = 0;
+  private failedAttempts = 0;
+  private nextAttemptAt?: number;
+  /** An open or a reconnect is in progress: it publishes `ready` itself, once it is done. */
+  private opening = false;
+
+  private setState(state: EpConnectionState, error?: AsyncException): void {
+    if (error) this.connectionError = error;
+    else if (state === "ready") this.connectionError = undefined;
+    if (state !== "offline") this.nextAttemptAt = undefined;
+    if (state === "ready") this.failedAttempts = 0;
+    const previous = this.connectionState;
+    if (previous === state && state !== "offline") return;
+    this.connectionState = state;
+    this.onStateChange.emit({
+      state,
+      previous,
+      error: this.connectionError,
+      attempt: this.failedAttempts,
+      nextAttemptAt: this.nextAttemptAt,
+      reconnectCount: this.completedReconnects,
+    });
+    if (state === "ready") this.onReady.emit(this);
+  }
+
+  /**
+   * Resolves once the connection is {@link state} `ready`, and rejects when it becomes `closed`
+   * or `authFailed` first. While `offline` or `connecting` it waits.
+   */
+  untilReady(): Promise<EpConnection> {
+    if (this.connectionState === "ready") return Promise.resolve(this);
+    if (this.connectionState === "closed" || this.connectionState === "authFailed")
+      return Promise.reject(this.connectionError ?? closedError());
+    return new Promise((resolve, reject) => {
+      const watch = (change: EpConnectionStateChange): void => {
+        if (change.state === "ready") {
+          this.onStateChange.remove(watch);
+          resolve(this);
+        } else if (change.state === "closed" || change.state === "authFailed") {
+          this.onStateChange.remove(watch);
+          reject(change.error ?? closedError());
+        }
+      };
+      this.onStateChange.add(watch);
+    });
+  }
 
   /** True once the authentication phase has completed. */
   get isAuthenticated(): boolean {
@@ -887,11 +990,63 @@ export class EpConnection extends NetworkConnection {
     // `webSocketUri`, when set, is used verbatim as the socket transport —
     // never combined with `url` — matching dotnet's `WebSocketUri` override.
     const webSocketUri = config?.webSocketUri ?? config?.WebSocketUri;
-    await connection.openClientSocket(
-      webSocketUri ? String(webSocketUri) : url,
-      webSocketUri == null,
-    );
+    try {
+      await connection.openFirst(webSocketUri ? String(webSocketUri) : url, webSocketUri == null, false);
+    } catch (error) {
+      // The caller never gets this connection: nothing may retry it.
+      connection.manualClose = true;
+      connection.clearReconnectTimer();
+      throw error;
+    }
     return connection;
+  }
+
+  /**
+   * Make a client connection to `url` and start opening it, returning at once: for an
+   * application that follows {@link state} instead of awaiting the open (the React provider
+   * does). With `autoReconnect`, a first open that fails is retried like a lost connection;
+   * a refused authentication ends in `authFailed`. {@link untilReady} waits for the result.
+   * `webSocketUri`, when given, is the transport used, as for {@link connect}.
+   */
+  static open(
+    url: string,
+    warehouseOrOptions?: Warehouse | EpConnectionOptions,
+    options?: EpConnectionOptions,
+  ): EpConnection {
+    const connection = new EpConnection();
+    const config = isConnectionOptions(warehouseOrOptions) ? warehouseOrOptions : options;
+    if (!isConnectionOptions(warehouseOrOptions) && warehouseOrOptions)
+      connection.warehouse = warehouseOrOptions;
+    connection.applyOptions(config);
+    const webSocketUri = config?.webSocketUri ?? config?.WebSocketUri;
+    connection.openFirst(webSocketUri ? String(webSocketUri) : url, webSocketUri == null, true).catch(() => {
+      /* reported through state */
+    });
+    return connection;
+  }
+
+  /** The first open: `connecting`, then `ready`, or `offline` and retrying, `authFailed` or `closed`. */
+  private async openFirst(url: string, useEsiurDefaultPort: boolean, retry: boolean): Promise<void> {
+    this.setState("connecting");
+    this.opening = true;
+    try {
+      await this.openClientSocket(url, useEsiurDefaultPort);
+      this.opening = false;
+      this.setState("ready");
+    } catch (error) {
+      this.opening = false;
+      const exception = AsyncException.from(error);
+      if (this.connectionState === "authFailed") throw exception;
+      if (retry && this.shouldAutoReconnect()) {
+        this.closeTransport();
+        this.failedAttempts = 1;
+        this.onReconnectFailed.emit({ error: exception, attempt: 1, nextDelay: this.nextReconnectDelay() });
+        this.scheduleReconnect(exception);
+      } else {
+        this.setState("closed", exception);
+      }
+      throw exception;
+    }
   }
 
   private applyOptions(options?: EpConnectionOptions): void {
@@ -909,7 +1064,15 @@ export class EpConnection extends NetworkConnection {
       options.authenticationTimeoutMs ?? options.AuthenticationTimeoutMs;
 
     if (autoReconnect != null) this.autoReconnect = autoReconnect;
-    if (reconnectInterval != null) this.reconnectInterval = reconnectInterval;
+    if (reconnectInterval != null) {
+      this.reconnectInterval = reconnectInterval;
+      // A fixed interval given alone keeps the behaviour from before backoff.
+      if (options.reconnectBackoff === undefined) this.reconnectBackoff = false;
+    }
+    if (options.reconnectBackoff !== undefined) {
+      if (options.reconnectBackoff !== false) resolveBackoff(options.reconnectBackoff);
+      this.reconnectBackoff = options.reconnectBackoff;
+    }
     if (authenticationMode != null) this.authenticationMode = authenticationMode;
     if (encryptionMode != null) this.encryptionMode = encryptionMode;
     if (authenticationProtocol != null) this.authenticationProtocol = authenticationProtocol;
@@ -1568,6 +1731,8 @@ export class EpConnection extends NetworkConnection {
   private finishAuthenticationReady(): void {
     this.cancelAuthenticationDeadline();
     this.authenticated = true;
+    // A connection opened by open(), connect() or reconnect() is ready once that is done.
+    if (!this.opening) this.setState("ready");
     this.readyReply?.trigger(true);
     this.authenticationProvider?.login?.(this.getAuthenticationSession());
   }
@@ -1578,9 +1743,14 @@ export class EpConnection extends NetworkConnection {
       error instanceof AsyncException
         ? error
         : new AsyncException(ErrorType.Management, ExceptionCode.AccessDenied, String(error));
+    // A handshake that ran out of time is a transport failure, retried like a lost connection;
+    // any other refusal (wrong credentials, a refused Login, a missing provider) is final.
+    const refused = exception.code !== ExceptionCode.Timeout;
+    if (refused && this.direction === "initiator") this.setState("authFailed", exception);
     this.readyReply?.triggerError(exception);
     if (!suppressSend) this.sendAuthData(EpAuthPacketMethod.ErrorTerminate, exception.message);
-    this.close();
+    if (refused) this.close();
+    else this.closeTransport();
   }
 
   private restartAuthenticationDeadline(): void {
@@ -2899,6 +3069,11 @@ export class EpConnection extends NetworkConnection {
 
     const reply = new AsyncReply<boolean>();
     this.reconnectReply = reply;
+    this.clearReconnectTimer();
+    // From closed or authFailed a manual reconnect is a new open; from offline the connection
+    // stays offline until it is back.
+    if (this.connectionState !== "offline") this.setState("connecting");
+    this.opening = true;
     (async () => {
       const started = nowMs();
       try {
@@ -2916,11 +3091,30 @@ export class EpConnection extends NetworkConnection {
           restoredResources: this.lastRestoreStats.restored,
           failedResources: this.lastRestoreStats.failed,
         };
+        this.opening = false;
+        if (this.reconnectReply === reply) this.reconnectReply = undefined;
+        this.completedReconnects++;
+        this.setState("ready");
+        this.onReconnected.emit(this.lastReconnectMetrics);
         reply.trigger(true);
       } catch (e) {
-        reply.triggerError(AsyncException.from(e));
-      } finally {
+        this.opening = false;
         if (this.reconnectReply === reply) this.reconnectReply = undefined;
+        const error = AsyncException.from(e);
+        this.failedAttempts++;
+        if (this.connectionState === "authFailed") {
+          this.onReconnectFailed.emit({ error, attempt: this.failedAttempts });
+        } else if (this.shouldAutoReconnect() && this.failedAttempts < this.maximumAttempts()) {
+          this.closeTransport();
+          this.onReconnectFailed.emit({ error, attempt: this.failedAttempts, nextDelay: this.nextReconnectDelay() });
+          this.scheduleReconnect(error);
+        } else {
+          this.onReconnectFailed.emit({ error, attempt: this.failedAttempts });
+          this.manualClose = true;
+          this.closeTransport();
+          this.setState("closed", error);
+        }
+        reply.triggerError(error);
       }
     })();
     return reply;
@@ -7672,6 +7866,7 @@ export class EpConnection extends NetworkConnection {
     this.cancelAuthenticationDeadline();
     if (this.authSessionEstablished)
       this.authenticationProvider?.logout?.(this.getAuthenticationSession());
+    if (this.connectionState !== "authFailed" && this.connectionState !== "idle") this.setState("closed");
     super.close();
   }
 
@@ -7679,7 +7874,13 @@ export class EpConnection extends NetworkConnection {
     this.manualClose = true;
     this.clearReconnectTimer();
     this.cancelAuthenticationDeadline();
+    if (this.connectionState !== "authFailed" && this.connectionState !== "idle") this.setState("closed");
     super.destroy();
+  }
+
+  /** Close the transport and nothing else: automatic reconnect, if on, still follows. */
+  private closeTransport(): void {
+    this.socket?.close();
   }
 
   protected override disconnected(): void {
@@ -7733,7 +7934,10 @@ export class EpConnection extends NetworkConnection {
     // connection"); a TerminateExecution of the next session does not reach them.
     this.servedCalls.clear();
 
-    if (this.shouldAutoReconnect()) this.scheduleReconnect();
+    if (this.opening) return; // the open or reconnect in progress reports the failure itself
+    if (this.shouldAutoReconnect()) this.scheduleReconnect(connectionClosed);
+    else if (this.connectionState !== "authFailed" && this.connectionState !== "idle")
+      this.setState("closed", this.manualClose ? undefined : connectionClosed);
   }
 
   private shouldAutoReconnect(): boolean {
@@ -7745,15 +7949,31 @@ export class EpConnection extends NetworkConnection {
     );
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(error?: AsyncException): void {
     if (this.reconnectTimer || this.reconnectReply || !this.shouldAutoReconnect()) return;
+    const delay = this.nextReconnectDelay();
+    this.nextAttemptAt = Date.now() + delay;
+    this.setState("offline", error);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
+      // A failed attempt schedules the next one itself (reconnect above).
       this.reconnect().then(
         () => undefined,
-        () => this.scheduleReconnect(),
+        () => undefined,
       );
-    }, Math.max(0, this.reconnectInterval));
+    }, delay);
+  }
+
+  /** The delay before the next automatic attempt, after {@link reconnectAttempt} failures. */
+  private nextReconnectDelay(): number {
+    if (this.reconnectBackoff === false) return Math.max(0, this.reconnectInterval);
+    return backoffDelay(resolveBackoff(this.reconnectBackoff), this.failedAttempts);
+  }
+
+  private maximumAttempts(): number {
+    return this.reconnectBackoff === false
+      ? Number.POSITIVE_INFINITY
+      : resolveBackoff(this.reconnectBackoff).maximumAttempts;
   }
 
   private clearReconnectTimer(): void {
@@ -8438,4 +8658,8 @@ function toInstanceId(value: unknown): number | undefined {
 
 function nowMs(): number {
   return globalThis.performance?.now() ?? Date.now();
+}
+
+function closedError(): AsyncException {
+  return new AsyncException(ErrorType.Management, ExceptionCode.HostNotReachable, "Connection closed.");
 }
