@@ -14,7 +14,7 @@ import { EpPacketReply } from "../../src/net/packets/EpPacketReply.js";
 import { EpConnection } from "../../src/protocol/EpConnection.js";
 import type { EpResource } from "../../src/protocol/EpResource.js";
 import { EpServer } from "../../src/protocol/EpServer.js";
-import { TensorLease } from "../../src/protocol/index.js";
+import { TensorLease, streamToBlob } from "../../src/protocol/index.js";
 import { Export, event, type EventSource } from "../../src/resource/decorators.js";
 import { Resource } from "../../src/resource/Resource.js";
 import { Warehouse } from "../../src/resource/Warehouse.js";
@@ -116,6 +116,18 @@ class Files extends Resource {
   async *stream(length: number): AsyncGenerator<unknown> {
     yield TensorSource.fromBlob(new Blob([noise(length)]));
   }
+
+  /** A file as a pull stream of byte chunks, the form every node has today. */
+  @Export(t.rawData, [t.i32, t.i32], { streamMode: StreamMode.Pull })
+  async *chunks(length: number, chunk: number): AsyncGenerator<Uint8Array> {
+    const bytes = noise(length, 8);
+    for (let offset = 0; offset < length; offset += chunk) {
+      this.pulled++;
+      yield bytes.slice(offset, Math.min(length, offset + chunk));
+    }
+  }
+
+  pulled = 0;
 
   @Export(t.i32, [t.list(t.tensor(t.u8))])
   count(items: unknown[]): number {
@@ -465,5 +477,67 @@ describe("a TensorSource where a head is not valid", () => {
     const error = await failure(reply);
     expect(error).toMatchObject({ type: ErrorType.Exception, code: ExceptionCode.ParserLimitExceeded });
     expect(error.message).toContain(misplaced);
+  });
+});
+
+describe("copying a leased result out", () => {
+  it("as a Blob, in order, releasing the lease", async () => {
+    const node = await startNode();
+    const handle = (await node.remote.invokeLeased(node.index("serve"), [300 * KiB, 4])) as TensorLease;
+    const progress: number[] = [];
+    const blob = await handle.toBlob({ type: "application/pdf", onProgress: (done) => progress.push(done) });
+    expect(blob.type).toBe("application/pdf");
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(noise(300 * KiB, 4));
+    expect(progress.at(-1)).toBe(300 * KiB);
+    expect(handle.isReleased).toBe(true);
+    expect(node.client.leases.heldCount).toBe(0);
+    await waitFor(() => node.server.leases.ownedCount === 0, "the node's lease to end");
+  });
+
+  it("as a ReadableStream, releasing the lease at its end", async () => {
+    const node = await startNode();
+    const handle = (await node.remote.invokeLeased(node.index("serve"), [300 * KiB, 6])) as TensorLease;
+    const parts: Uint8Array[] = [];
+    for await (const part of handle.toStream() as unknown as AsyncIterable<Uint8Array>) parts.push(part);
+    expect(new Uint8Array(await new Blob(parts as Uint8Array<ArrayBuffer>[]).arrayBuffer())).toEqual(noise(300 * KiB, 6));
+    expect(handle.isReleased).toBe(true);
+    await waitFor(() => node.server.leases.ownedCount === 0, "the node's lease to end");
+  });
+
+  it("leaves no lease on either side when toBlob is aborted or the stream cancelled", async () => {
+    const node = await startNode();
+    const handle = (await node.remote.invokeLeased(node.index("serve"), [500 * KiB, 1])) as TensorLease;
+    const abort = new AbortController();
+    const blob = handle.toBlob({ signal: abort.signal, onProgress: () => abort.abort() });
+    expect((await failure(blob)).code).toBe(ExceptionCode.Cancelled);
+    expect(node.client.leases.heldCount).toBe(0);
+    await waitFor(() => node.server.leases.ownedCount === 0, "the node's lease to end");
+
+    const other = (await node.remote.invokeLeased(node.index("serve"), [500 * KiB, 1])) as TensorLease;
+    const reader = other.toStream().getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(node.client.leases.heldCount).toBe(0);
+    await waitFor(() => node.server.leases.ownedCount === 0, "the node's lease to end");
+  });
+
+  it("collects a pull stream of byte chunks into a Blob, pulling one at a time", async () => {
+    const node = await startNode();
+    const stream = node.client.invokeStream<Uint8Array>(StreamMode.Pull, node.files.instance!.id, node.index("chunks"), 100 * KiB, 16 * KiB);
+    const progress: number[] = [];
+    const blob = await streamToBlob(stream, { totalBytes: 100 * KiB, onProgress: (done) => progress.push(done) });
+    expect(new Uint8Array(await blob.arrayBuffer())).toEqual(noise(100 * KiB, 8));
+    expect(progress).toHaveLength(7);
+    expect(node.files.pulled).toBe(7);
+  });
+
+  it("terminates a pull stream when it is aborted", async () => {
+    const node = await startNode();
+    const stream = node.client.invokeStream<Uint8Array>(StreamMode.Pull, node.files.instance!.id, node.index("chunks"), 1000 * KiB, 16 * KiB);
+    const abort = new AbortController();
+    const blob = streamToBlob(stream, { signal: abort.signal, onProgress: (done) => done >= 32 * KiB && abort.abort() });
+    expect((await failure(blob)).code).toBe(ExceptionCode.Cancelled);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(node.files.pulled).toBeLessThan(6);
   });
 });

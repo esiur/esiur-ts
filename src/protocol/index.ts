@@ -18,3 +18,10 @@ export * from "./EpHost.js";
 export * from "./EpHttpHandler.js";
 export * from "./RemoteTypeDef.js";
 export * from "./SessionTokenSignIn.js";
+export {
+  streamToBlob,
+  type BlobTransferOptions,
+  type LeaseBlobOptions,
+  type LeaseStreamOptions,
+  type StreamBlobOptions,
+} from "./LeaseTransfers.js";

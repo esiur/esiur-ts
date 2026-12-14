@@ -28,6 +28,12 @@ import {
   type LeaseRegionRequest,
 } from "../data/Leases.js";
 import type { EpConnection } from "./EpConnection.js";
+import {
+  leaseToBlob,
+  leaseToStream,
+  type LeaseBlobOptions,
+  type LeaseStreamOptions,
+} from "./LeaseTransfers.js";
 
 // The lease tables of a connection (docs/tensor-arguments.md, "Owner: serving a lease",
 // "Holder: loading a lease", "Implementation notes"): the leases this side owns, served with
@@ -486,6 +492,25 @@ export class TensorLease {
   release(): void {
     const record = recordOf(this);
     record.owner.release(record);
+  }
+
+  /**
+   * The elements as a `Blob` (docs/file-transfer.md): chunks read within the connection's read
+   * window, several at a time, put in order as `Blob` parts, never one contiguous buffer. The
+   * lease is released when it ends, done, failed or aborted, unless `release` is false. An
+   * aborted `signal` fails it with Management `Cancelled`.
+   */
+  toBlob(options: LeaseBlobOptions = {}): Promise<Blob> {
+    return leaseToBlob(this, options);
+  }
+
+  /**
+   * The elements as a `ReadableStream` of byte chunks, read as the consumer pulls, at most the
+   * read window ahead. Cancelling it stops the reads; the lease is released when the stream
+   * ends, unless `release` is false.
+   */
+  toStream(options: LeaseStreamOptions = {}): ReadableStream<Uint8Array> {
+    return leaseToStream(this, options);
   }
 
   /** `Lease 2: Tensor<Float32>[2048,1024]`. */

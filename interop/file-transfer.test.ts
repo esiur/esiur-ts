@@ -335,4 +335,43 @@ describe("files: TS client ↔ C# Esiur server", () => {
       expect(await call(probe, "FilesLeft")).toBe(0);
     }, 60_000);
   });
+
+  describe("downloads into a Blob (in-memory result lease until the node serves files)", () => {
+    it("copies a 50 MiB leased result into a Blob and as a stream, releasing the lease", async () => {
+      const { client, probe } = await attach();
+      const expected = sha256(pattern(MAXIMUM_UPLOAD));
+
+      const handle = (await probe.invokeLeased(indexOf(probe, "Bytes"), [MAXIMUM_UPLOAD])) as TensorLease;
+      let last = 0;
+      const started = Date.now();
+      const blob = await handle.toBlob({ type: "application/octet-stream", onProgress: (done) => (last = done) });
+      const seconds = (Date.now() - started) / 1000;
+      report(`50 MiB leased result to Blob: ${seconds.toFixed(2)} s, ${(50 / seconds).toFixed(1)} MiB/s`);
+      expect(last).toBe(MAXIMUM_UPLOAD);
+      expect(blob.size).toBe(MAXIMUM_UPLOAD);
+      expect(sha256(new Uint8Array(await blob.arrayBuffer()))).toBe(expected);
+      expect(handle.isReleased).toBe(true);
+      expect(client.leases.heldCount).toBe(0);
+
+      const again = (await probe.invokeLeased(indexOf(probe, "Bytes"), [MAXIMUM_UPLOAD])) as TensorLease;
+      const hash = createHash("sha256");
+      let length = 0;
+      for await (const part of again.toStream() as unknown as AsyncIterable<Uint8Array>) {
+        hash.update(part);
+        length += part.length;
+      }
+      expect(length).toBe(MAXIMUM_UPLOAD);
+      expect(hash.digest("hex")).toBe(expected);
+      expect(client.leases.heldCount).toBe(0);
+    }, 120_000);
+
+    it("leaves no lease when toBlob is aborted half way", async () => {
+      const { client, probe } = await attach();
+      const handle = (await probe.invokeLeased(indexOf(probe, "Bytes"), [20 * MiB])) as TensorLease;
+      const abort = new AbortController();
+      const blob = handle.toBlob({ signal: abort.signal, onProgress: (done) => done >= 10 * MiB && abort.abort() });
+      expect((await failure(blob)).code).toBe(ExceptionCode.Cancelled);
+      expect(client.leases.heldCount).toBe(0);
+    }, 60_000);
+  });
 });
