@@ -16,8 +16,10 @@
 - **Authentication.** A provider with no credential to offer fails the open with `AccessDenied`
   "Authentication initialization failed." (was "Authentication failed."). `PasswordAuthenticationProvider`
   has `supportsMode`, `proveCredential` and `credentialsAreCopies`, and the handler's `protocol` is
-  its provider's name. `EpConnection.authenticationSessionKey` is deprecated and returns a copy: a
-  session's key derives the secrets of the tokens issued in it.
+  its provider's name.
+- **Breaking: `EpConnection.authenticationSessionKey` is removed.** A session's key derives the
+  secrets of the session tokens issued in it, so code that reads it could sign in as the account.
+  Nothing in the library needs a caller to have it; check `isAuthenticated` instead.
 
 - **Packaging.** The package is `"sideEffects": false` (each entry point is one bundled file, which a
   build test keeps so). The README describes Esiur 4, links the React guide and shows how to

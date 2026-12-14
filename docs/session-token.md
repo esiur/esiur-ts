@@ -99,8 +99,8 @@ await connection.revokeToken();         // no id: this session's own token
    The storage form (`serializeSessionToken`) is the only one that holds the secret: `{ id, secret
    (base64), expiry, received }` as JSON under `esiur.sessionToken`. The library logs nothing about
    tokens. `requestToken` and `renewToken` copy the session key, derive, and overwrite the copy
-   and the derived secret. `EpConnection.authenticationSessionKey` is deprecated: it now returns a
-   copy, and nothing in the library needs a caller to read it.
+   and the derived secret. The session key is not public: `EpConnection.authenticationSessionKey`
+   was removed in 4.0.
 10. **Storage** methods may answer at once or with a promise, so an IndexedDB or encrypted store
     fits the same interface.
 11. **`useSessionToken(provider)`** switches the credentials of a connection opened with a password

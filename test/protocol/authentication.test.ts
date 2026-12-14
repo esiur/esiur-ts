@@ -127,7 +127,7 @@ describe("EpConnection password authentication", () => {
     });
 
     expect(client.isAuthenticated).toBe(true);
-    expect(client.authenticationSessionKey?.length).toBe(64);
+    expect((client as unknown as { sessionKey: Uint8Array | null }).sessionKey?.length).toBe(64);
 
     const typeDef = warehouse.getTypeDef(SecureGreeter);
     const proxy = (await client.attach(greeterId, typeDef)) as {
@@ -179,7 +179,7 @@ describe("EpConnection password authentication", () => {
 
     expect(connection).toBeInstanceOf(EpConnection);
     expect(connection?.isAuthenticated).toBe(true);
-    expect(connection?.authenticationSessionKey?.length).toBe(64);
+    expect((connection as unknown as { sessionKey: Uint8Array | null } | undefined)?.sessionKey?.length).toBe(64);
 
     const proxy = (await connection!.Get("sys/greeter", warehouse.getTypeDef(SecureGreeter))) as {
       greet(name: string): PromiseLike<string>;

@@ -120,7 +120,7 @@ async function runBrowserClientTest() {
 
   assert(connection instanceof EpConnection, "Warehouse.Get did not return an EpConnection.");
   assert(connection.isAuthenticated, "Client connection is not authenticated.");
-  assert(connection.authenticationSessionKey?.length === 64, "Session key was not derived.");
+  assert(connection["sessionKey"]?.length === 64, "Session key was not derived.");
   log("Authenticated with hash provider.");
 
   const typeDef = clientWarehouse.getTypeDef(BrowserServiceStub);

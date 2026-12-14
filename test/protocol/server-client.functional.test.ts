@@ -137,7 +137,7 @@ describe("complete authenticated server/client flow", () => {
 
     expect(connection).toBeInstanceOf(EpConnection);
     expect(connection.isAuthenticated).toBe(true);
-    expect(connection.authenticationSessionKey?.length).toBe(64);
+    expect((connection as unknown as { sessionKey: Uint8Array | null }).sessionKey?.length).toBe(64);
 
     const typeDef = serverWarehouse.getTypeDef(FunctionalService);
     const remote = (await connection.Get("sys/service", typeDef)) as FunctionalRemote;

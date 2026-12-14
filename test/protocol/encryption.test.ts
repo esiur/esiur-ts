@@ -97,7 +97,7 @@ describe("EpConnection AES-GCM transport encryption", () => {
     });
 
     expect(client.isAuthenticated).toBe(true);
-    expect(client.authenticationSessionKey?.length).toBe(64);
+    expect((client as unknown as { sessionKey: Uint8Array | null }).sessionKey?.length).toBe(64);
 
     const typeDef = warehouse.getTypeDef(SecureGreeter);
     const proxy = (await client.attach(greeterId, typeDef)) as {
