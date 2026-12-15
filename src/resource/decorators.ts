@@ -1,4 +1,4 @@
-import "../internal/metadata.js";
+import { METADATA } from "../internal/metadata.js";
 import type { Tru } from "../data/Tru.js";
 import { castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import { StreamMode } from "../data/types/StreamMode.js";
@@ -286,14 +286,14 @@ export function AuditingManager(managerCtor: new (...args: never[]) => IAuditing
 
 /** Read the manager constructor types declared (including inherited) on `ctor`. */
 export function getResourceManagerTypes(ctor: Function): Function[] {
-  const meta = (ctor as { [Symbol.metadata]?: MetaBag })[Symbol.metadata];
+  const meta = (ctor as { [METADATA]?: MetaBag })[METADATA];
   if (!meta) return [];
   return (meta[RESOURCE_MANAGER_TYPES] as Function[] | undefined) ?? [];
 }
 
 /** Build (and cache) the decorated {@link TypeDef} surface for a resource class. */
 export function getTypeDef(ctor: Function): TypeDef {
-  const meta = (ctor as { [Symbol.metadata]?: MetaBag })[Symbol.metadata];
+  const meta = (ctor as { [METADATA]?: MetaBag })[METADATA];
   if (!meta) return new TypeDef(ctor.name, []);
 
   const cached = meta[TEMPLATE] as TypeDef | undefined;

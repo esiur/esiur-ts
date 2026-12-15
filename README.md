@@ -307,9 +307,9 @@ npm install ../esiur-ts/esiur-4.0.0-preview.1.tgz
 
 `dist/` is not tracked; `npm pack` rebuilds it, so the tarball never ships a
 stale one. Repack and reinstall after each change (a bundler such as Vite
-caches dependencies: restart it, or delete `node_modules/.vite`). The package
-is `"sideEffects": false`: each entry point is one bundled file, so its
-registrations run whenever anything from it is used. The runtime
+caches dependencies: restart it, or delete `node_modules/.vite`).
+`npm run test:package` checks the packed package the way an app uses it: from
+the tarball, through each entry point, in Node and in a Vite bundle. The runtime
 package supports Node.js 18+. Use Node.js 22.12+ for the development and
 release toolchain (CI runs Node.js 22).
 

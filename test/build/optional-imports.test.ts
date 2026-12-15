@@ -135,13 +135,21 @@ describe("the built package", () => {
     expect(manifest["react-native"]).toEqual({ ws: false });
   });
 
-  // `"sideEffects": false` lets a bundler skip a module none of whose exports are used. That is
-  // safe only while each entry is one file: the codec and TypeDef registrations at the top level
-  // of index.js then run whenever anything of it is used. A shared chunk that an entry imported
-  // only for its registrations would be skipped.
-  it.each(["index.js", "react.js"])("keeps %s in one file, so sideEffects: false holds", (name) => {
+  // The package is not `"sideEffects": false`. esbuild applies a package's `sideEffects` to the
+  // package's own source while it bundles it, and with `false` it dropped the side-effect-only
+  // import that installs Symbol.metadata: every decorated class of 4.0.0-preview.1 read as
+  // undecorated once packed (test/package/run.mjs checks the tarball itself). Each entry stays one
+  // file all the same, so no registration sits in a shared chunk a consumer's bundler could skip.
+  it("is not marked free of side effects", () => {
     const manifest = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
-    expect(manifest.sideEffects).toBe(false);
+    expect(manifest.sideEffects).toBeUndefined();
+  });
+
+  it.each(["index.js", "index.cjs"])("installs Symbol.metadata in %s", (name) => {
+    expect(readFileSync(join(outDir, name), "utf8")).toContain('defineProperty(Symbol, "metadata"');
+  });
+
+  it.each(["index.js", "react.js"])("keeps %s in one file", (name) => {
     const file = ts.createSourceFile(name, readFileSync(join(outDir, name), "utf8"), ts.ScriptTarget.ES2022, true, ts.ScriptKind.JS);
     const relative: string[] = [];
     const visit = (node: ts.Node): void => {

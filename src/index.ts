@@ -1,6 +1,8 @@
 // Public entry point for the `esiur` package.
 // Re-exports are added phase-by-phase as the port progresses.
 
+// Installs Symbol.metadata before any decorated class is evaluated. The readers of class metadata
+// use METADATA from this module, so a bundler cannot drop it as a side-effect-only import.
 import "./internal/metadata.js";
 
 // Phase 1 — Foundation

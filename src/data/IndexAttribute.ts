@@ -1,4 +1,4 @@
-import "../internal/metadata.js";
+import { METADATA } from "../internal/metadata.js";
 import type { Tru } from "./Tru.js";
 
 /** A discovered `@Index`ed member: its wire index and property name. */
@@ -57,7 +57,7 @@ function ownMembers(meta: MetaBag): IndexedMember[] {
 
 /** Read the `@Index`ed members declared (including inherited) on `ctor`. */
 export function getIndexedMembers(ctor: Function): IndexedMember[] {
-  const meta = (ctor as { [Symbol.metadata]?: MetaBag })[Symbol.metadata];
+  const meta = (ctor as { [METADATA]?: MetaBag })[METADATA];
   if (!meta) return [];
   return (meta[INDEXED_MEMBERS] as IndexedMember[] | undefined) ?? [];
 }

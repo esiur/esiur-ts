@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Fixed: decorated classes read as undecorated from the packed package.** The build of
+  4.0.0-preview.1 dropped the module that installs `Symbol.metadata` where the runtime has none
+  (Chrome, Node 22), because the package was `"sideEffects": false` and esbuild applies that to the
+  package's own source while bundling it. Classes the library declares kept their metadata under
+  `Symbol.for("Symbol.metadata")`, which nothing read, so every TypeDef a node sent decoded without
+  members ("has no function"); classes an application compiled with TypeScript got no metadata.
+  The shim is now the key every reader of class metadata uses, so no bundler can drop it alone,
+  and `sideEffects` is gone (it saved 279 bytes of a 751 KB browser bundle). `npm run check` now
+  runs `test/package/run.mjs` before the unit tests, which packs the package, unpacks it into a scratch project and
+  serves, fetches and calls a decorated resource through `esiur` and `esiur/react` as Node ESM,
+  Node CommonJS, a Vite server bundle and a Vite browser bundle. An application that carried its
+  own `Symbol.metadata` shim for this can remove it.
+
 - **Files over leases, client and node** (`docs/file-transfer.md`; the specification is
   esiur-dotnet's). `TensorSource.fromBlob(blob)` is a rank-1 `UInt8` tensor read on demand: sent
   as a head whatever its size, served with `blob.slice` as the holder reads, never copied, counted
@@ -30,8 +43,7 @@
   secrets of the session tokens issued in it, so code that reads it could sign in as the account.
   Nothing in the library needs a caller to have it; check `isAuthenticated` instead.
 
-- **Packaging.** The package is `"sideEffects": false` (each entry point is one bundled file, which a
-  build test keeps so). The README describes Esiur 4, links the React guide and shows how to
+- **Packaging.** Each entry point is one bundled file, which a build test keeps so. The README describes Esiur 4, links the React guide and shows how to
   install a local tarball from `npm pack`.
 
 - **Interop with the C# node's client-visible changes** (`interop/client-gaps.test.ts`). Checked
