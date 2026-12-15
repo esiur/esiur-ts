@@ -18,6 +18,12 @@ var clientEndpoint =Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_END
 if (!string.IsNullOrWhiteSpace(clientEndpoint))
 {
     var uri = new Uri(clientEndpoint);
+    // interop/encryption.test.ts: an encrypted password session.
+    if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "encrypted")
+    {
+        await EncryptedClient.RunAsync(uri);
+        return;
+    }
     var clientWarehouse = new Warehouse();
     // interop/tensor-large.test.ts: a client that cannot take the node's tensor in one value.
     var largeTensors = Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "large";
@@ -170,7 +176,7 @@ var server = new EpServer
     // interop/client-gaps.test.ts signs in with a password (LoginProbeProvider);
     // interop/session-token.test.ts with a password and then a session token.
     AllowedAuthenticationProviders = new[] { LoginProbeProvider.ProtocolName, SessionTokenAuthenticationProvider.ProtocolName },
-    // interop/file-transfer.test.ts runs a transfer over an encrypted password session. Allowed,
+    // interop/encryption.test.ts and file-transfer.test.ts open encrypted sessions. Allowed,
     // not required: every other client connects in the clear.
     AllowedEncryptionProviders = new[] { AesEncryptionProvider.Name },
 };

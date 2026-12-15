@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Fixed: encrypted sessions with the C# node, in both directions.** The responder's
+  `Established` is the first protected packet of an encrypted session and confirms that both sides
+  derived the same key. This library sent and expected it in plaintext, so a client here failed
+  against a C# node with "Protocol version mismatch", and a C# client never finished its open
+  against a node here. Two TypeScript peers agreed with each other, which hid it. The initiator now
+  reads records from its final handshake on, and the responder protects `Established`.
+  **An encrypted session needs this version, or C#, on both sides**: an earlier 4.0 preview of this
+  library does not interoperate with it. Plaintext sessions are unchanged.
+- **Fixed: an encrypted connection could not reconnect.** The cipher of the lost session was kept,
+  so the next handshake was read as encrypted. Each handshake now starts in plaintext and derives
+  its own. Both are checked against the C# node in `interop/encryption.test.ts`.
+
 - **Fixed: decorated classes read as undecorated from the packed package.** The build of
   4.0.0-preview.1 dropped the module that installs `Symbol.metadata` where the runtime has none
   (Chrome, Node 22), because the package was `"sideEffects": false` and esbuild applies that to the

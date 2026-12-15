@@ -215,3 +215,43 @@ describe("switching to encrypted transport after the handshake", () => {
     },
   );
 });
+
+/**
+ * The order of the C# node (EpConnection.cs): the initiator's final handshake is the last
+ * plaintext packet, and the responder's `Established` is itself protected, which confirms that
+ * both sides derived the same key. Both libraries switch there or neither can read the other.
+ */
+describe("the confirmation of an encrypted session", () => {
+  it("is sent protected by the responder, after the initiator's last plaintext packet", async () => {
+    const originalSend = WSocket.prototype.send;
+    const sent: Array<{ from: string; message: Uint8Array }> = [];
+    vi.spyOn(WSocket.prototype, "send").mockImplementation(function (this: WSocket, message: Uint8Array) {
+      const { direction } = this.receiver as unknown as { direction: string };
+      sent.push({ from: direction, message: message.slice() });
+      originalSend.call(this, message);
+    });
+    await connectPair(AuthenticationMode.InitializerIdentity, new AesEncryptionProvider());
+
+    // A record is its 4-byte length and that many bytes; no plaintext auth packet reads as one.
+    const isRecord = (m: Uint8Array): boolean =>
+      m.length > 4 && new DataView(m.buffer, m.byteOffset).getUint32(0) === m.length - 4;
+    const handshake = sent.slice(0, 4).map(({ from, message }) => `${from}:${isRecord(message) ? "record" : "plain"}`);
+    expect(handshake).toEqual(["initiator:plain", "responder:plain", "initiator:plain", "responder:record"]);
+  });
+
+  it("is negotiated afresh when an encrypted connection reconnects", async () => {
+    const { connection, proxy } = await connectPair(
+      AuthenticationMode.InitializerIdentity,
+      new AesEncryptionProvider(),
+    );
+    expect(await proxy.greet("before")).toBe("Hello before");
+    connection.autoReconnect = true;
+    const internals = connection as unknown as { symetricCipher: unknown; closeTransport(): void };
+    const first = internals.symetricCipher;
+    const reconnected = new Promise<void>((resolve) => connection.onReconnected.add(() => resolve()));
+    internals.closeTransport();
+    await reconnected;
+    expect(internals.symetricCipher).not.toBe(first);
+    expect(await proxy.greet("after")).toBe("Hello after");
+  });
+});

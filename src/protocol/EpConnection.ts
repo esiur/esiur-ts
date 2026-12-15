@@ -822,6 +822,8 @@ export class EpConnection extends NetworkConnection {
    * parsed as plaintext, then replayed through the decryption path.
    */
   private encryptionPending = false;
+  /** Counts handshakes, so a cipher that becomes ready after its handshake ended is dropped. */
+  private encryptionAttempt = 0;
   private pendingInbound: Uint8Array[] = [];
   private pendingInboundBuffer: NetworkBuffer | null = null;
   /** Encryption protocols offered in this connection's own Initialize headers (initiator only). */
@@ -967,7 +969,7 @@ export class EpConnection extends NetworkConnection {
   startInitiatorHandshake(domain = ""): void {
     this.authenticated = false;
     this.authSessionEstablished = false;
-    this.clearPendingInbound();
+    this.resetEncryption();
     this.direction = "initiator";
     if (domain) this.domain = domain;
     this.authenticationHandler = undefined;
@@ -984,7 +986,7 @@ export class EpConnection extends NetworkConnection {
   startResponderHandshake(): void {
     this.authenticated = false;
     this.authSessionEstablished = false;
-    this.clearPendingInbound();
+    this.resetEncryption();
     this.direction = "responder";
     this.authenticationHandler = undefined;
     this.remoteHeaders.clear();
@@ -1380,7 +1382,9 @@ export class EpConnection extends NetworkConnection {
       responderNonce,
     };
 
-    this.symetricCipher = await this.encryptionProvider.createCipher(context);
+    const attempt = this.encryptionAttempt;
+    const cipher = await this.encryptionProvider.createCipher(context);
+    if (attempt === this.encryptionAttempt) this.symetricCipher = cipher;
   }
 
   /** Turn on record protection for both directions once the cipher is ready. */
@@ -1473,8 +1477,10 @@ export class EpConnection extends NetworkConnection {
     } else if (authResult.ruling === AuthenticationRuling.InProgress) {
       this.sendAuthHeaders(EpAuthPacketMethod.ProceedToHandshake, localHeaders);
     } else {
+      // The initiator needs the selected cipher and nonce of these headers to derive its own, so
+      // they are the last plaintext packet; the Established that confirms the key is protected.
       this.sendAuthHeaders(EpAuthPacketMethod.SessionEstablished, localHeaders);
-      this.completeAuthentication(authResult);
+      this.completeAuthentication(authResult, () => this.sendAuth(EpAuthPacketMethod.Established));
     }
   }
 
@@ -1526,8 +1532,12 @@ export class EpConnection extends NetworkConnection {
     } else {
       this.storeAuthenticationResult(authResult);
       if (packet.method === EpAuthPacketMethod.SessionEstablished) {
-        this.completeAuthentication(authResult);
+        // An encrypted session is complete at the responder's protected Established.
+        if (this.encryptionMode !== EncryptionMode.None) this.armInboundEncryption();
+        else this.completeAuthentication(authResult);
       } else {
+        // This side's last plaintext packet. What follows it from the responder is protected.
+        this.armInboundEncryption();
         this.sendAuthData(EpAuthPacketMethod.FinalHandshake, authResult.authenticationData);
       }
     }
@@ -1549,6 +1559,22 @@ export class EpConnection extends NetworkConnection {
       this.sendAuthData(EpAuthPacketMethod.Handshake, authResult.authenticationData);
     } else {
       this.storeAuthenticationResult(authResult);
+      if (this.encryptionMode !== EncryptionMode.None) {
+        if (this.direction === "responder" && packet.method === EpAuthPacketMethod.FinalHandshake) {
+          // The initiator sent its last plaintext packet and reads records from here on.
+          this.completeAuthentication(authResult, () => {
+            if (authResult.authenticationData != null)
+              this.sendAuthData(EpAuthPacketMethod.FinalHandshake, authResult.authenticationData);
+            this.sendAuth(EpAuthPacketMethod.Established);
+          });
+          return;
+        }
+        if (this.direction === "initiator" && authResult.authenticationData != null) {
+          this.armInboundEncryption();
+          this.sendAuthData(EpAuthPacketMethod.FinalHandshake, authResult.authenticationData);
+          return;
+        }
+      }
       if (authResult.authenticationData != null) {
         this.sendAuthData(EpAuthPacketMethod.FinalHandshake, authResult.authenticationData);
       }
@@ -1721,7 +1747,14 @@ export class EpConnection extends NetworkConnection {
     this.sessionKey = result.sessionKey;
   }
 
-  private completeAuthentication(result?: AuthenticationResult | null): void {
+  /**
+   * The handshake succeeded: publish the session, once it is encrypted if that was negotiated.
+   *
+   * @param confirm what a responder sends as the first protected packets of an encrypted
+   *   session, before anything else: its `Established`, which confirms to the initiator that
+   *   both sides derived the same key (as the C# node's `SendPlaintextAndEnableEncryption`)
+   */
+  private completeAuthentication(result?: AuthenticationResult | null, confirm?: () => void): void {
     if (result) this.storeAuthenticationResult(result);
     this.authSessionEstablished = true;
 
@@ -1730,29 +1763,67 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    // Every call site above has already sent its final plaintext auth
-    // message (SessionEstablished/Established) before reaching this point,
-    // so it's safe to derive the cipher and flip to encrypted transport here
-    // — nothing more goes out unencrypted after readiness is published.
-    //
-    // Cipher creation is async, but the peer may already have switched to
-    // encrypted records (it can finish its side of the handshake first, and
-    // its first record can even share a buffer with our last auth packet).
-    // C# switches `_decryptInbound` synchronously; here, `dataReceived` holds
-    // everything that arrives until the cipher exists and then replays it
-    // through the decryption path, so no record is parsed as plaintext.
+    // The initiator armed its inbound side before its final handshake, and this is the
+    // responder's protected Established: the rest switches here, within that record.
+    if (this.decryptInbound && this.symetricCipher) {
+      this.enableEncryption();
+      this.finishAuthenticationReady();
+      return;
+    }
+
+    // Every call site above has already sent its final plaintext auth message before reaching
+    // this point, so it's safe to derive the cipher and flip to encrypted transport here.
+    this.whenCipherReady(() => {
+      this.enableEncryption();
+      confirm?.();
+      this.finishAuthenticationReady();
+    });
+  }
+
+  /**
+   * Initiator of an encrypted session, before its last plaintext packet: what arrives from now
+   * on is protected, while this side sends plaintext until the responder's Established. Armed
+   * first, so a fast responder cannot answer ahead of it.
+   */
+  private armInboundEncryption(): void {
+    if (this.encryptionMode === EncryptionMode.None) return;
+    this.whenCipherReady(() => {
+      this.decryptInbound = true;
+    });
+  }
+
+  /**
+   * Derives the session cipher and runs `then` with it. Cipher creation is async, but the peer
+   * may already have switched to encrypted records (its first can even share a buffer with its
+   * last auth packet). C# switches `_decryptInbound` synchronously; here, `dataReceived` holds
+   * everything that arrives until the cipher exists and then replays it through the decryption
+   * path, so no record is parsed as plaintext.
+   */
+  private whenCipherReady(then: () => void): void {
+    const attempt = this.encryptionAttempt;
     this.encryptionPending = true;
     void this.prepareSessionEncryption()
       .then(() => {
-        this.enableEncryption();
+        if (attempt !== this.encryptionAttempt) return;
         this.encryptionPending = false;
-        this.finishAuthenticationReady();
+        then();
         this.replayPendingInbound();
       })
       .catch((e) => {
+        if (attempt !== this.encryptionAttempt) return;
         this.clearPendingInbound();
         this.failAuthentication(e);
       });
+  }
+
+  /** Forget the cipher of the previous session: a new handshake is plaintext and derives its own. */
+  private resetEncryption(): void {
+    this.encryptionAttempt++;
+    this.clearPendingInbound();
+    this.symetricCipher = null;
+    this.encryptionProvider = null;
+    this.decryptInbound = false;
+    this.encryptionActive = false;
   }
 
   private clearPendingInbound(): void {
@@ -4435,6 +4506,11 @@ export class EpConnection extends NetworkConnection {
         const maximumRecordSize = this.warehouse?.configuration.encryption.maximumRecordSize
           ?? this.defaultEncryptionConfiguration.maximumRecordSize;
         if (maximumRecordSize > 0 && protectedLength > maximumRecordSize) {
+          // Before the session is confirmed this is most likely a plaintext refusal: a C# node
+          // whose provider refuses the login sends its ErrorTerminate unprotected. It cannot be
+          // trusted as such, but the open fails now rather than at its deadline.
+          if (!this.authenticated)
+            this.failAuthentication("The peer did not confirm the encrypted session.", true);
           this.close();
           return;
         }

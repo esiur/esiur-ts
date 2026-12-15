@@ -128,7 +128,7 @@ two runs of the whole interop suite with its 14 files in parallel, so lower than
 
 | | Time | Throughput | Peak memory held |
 |---|---|---|---|
-| `Upload` from a file-backed `Blob` (node writes with `CopyToAsync`) | 1.1–2.7 s | 18–44 MiB/s | +10–11 MiB `arrayBuffers` |
+| `Upload` from a file-backed `Blob` (node writes with `CopyToAsync`) | 1.1–2.7 s | 18–44 MiB/s | +3–17 MiB `arrayBuffers`, over several runs |
 | `Download` loaded whole by a plain call | 0.7–0.9 s | 54–72 MiB/s | the file |
 | `Download` leased, into a `Blob` (`toBlob`) | 0.35–0.44 s | 115–141 MiB/s | the `Blob`, which Node keeps in memory |
 | `DownloadStream` pulled, 256 KiB items | 1.1–2.8 s | 18–44 MiB/s | under 4 MiB |
@@ -159,11 +159,10 @@ Where the two libraries differ, none of it on the wire:
 * A source where a head is not valid: TypeScript refuses it on the sending side before anything
   is sent and holds nothing to close (a `Blob` has no handle); .NET leaves the source to its
   finaliser there.
-* Not checked: an encrypted connection. An encrypted password session between this client and
-  the .NET node fails in the handshake, before any call: the client reports "Protocol version
-  mismatch ... the remote peer speaks version 1", having parsed a record as a plaintext
-  `Initialize`. No interop test covered encryption before; the test is skipped until that is
-  resolved.
+
+Over an encrypted password session (AES-GCM), 20 MiB, one run beside `interop/encryption.test.ts`:
+`Upload` 2.95 s, 6.8 MiB/s; `Download` into a `Blob` 1.40 s, 14.3 MiB/s. Slower than in plaintext;
+where the time goes was not profiled.
 
 ## Tests
 
