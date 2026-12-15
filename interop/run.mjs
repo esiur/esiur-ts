@@ -1,5 +1,8 @@
 import { execFile, spawn } from "node:child_process";
+import { readdirSync, rmSync } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -11,6 +14,11 @@ await execFileAsync("dotnet", ["build", "interop/InteropServer.csproj", "-c", "R
   cwd: process.cwd(),
   maxBuffer: 10 * 1024 * 1024,
 });
+
+// FileProbe (interop/FileProbe.cs) keeps its files in a folder of its own under the temporary
+// directory and leaves it; the folders this run's node made are removed when it exits.
+const probeFolders = () => new Set(readdirSync(tmpdir()).filter((name) => name.startsWith("esiur-file-probe-")));
+const foldersBefore = probeFolders();
 
 const server = spawn("dotnet", ["interop/bin/Release/net10.0/InteropServer.dll"], {
   cwd: process.cwd(),
@@ -32,7 +40,11 @@ try {
   const code = await new Promise((resolve) => tests.once("exit", resolve));
   if (code !== 0) process.exitCode = Number(code ?? 1);
 } finally {
+  const exited = new Promise((resolve) => server.once("exit", resolve));
   server.kill();
+  await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 5000))]);
+  for (const name of probeFolders())
+    if (!foldersBefore.has(name)) rmSync(join(tmpdir(), name), { recursive: true, force: true });
 }
 
 function freePort() {

@@ -91,6 +91,19 @@ class Files extends Resource {
     }
   }
 
+  /** The same with a maximum of 1 KiB, which a tensor that small reaches inline. */
+  @Export(t.string, [t.string, t.tensor(t.u8)], { arguments: [{}, { lease: true, maximumBytes: KiB }] })
+  smallUpload(name: string, x: TensorLease | Tensor | TensorSource): Promise<string> {
+    return this.upload(name, x as TensorLease | Tensor);
+  }
+
+  /** A loaded tensor, never a handle. */
+  @Export(t.string, [t.tensor(t.u8)])
+  digest(x: unknown): string {
+    if (!(x instanceof Tensor)) throw new TypeError(`digest got ${Object.prototype.toString.call(x)}`);
+    return `${(x.data as Uint8Array).length}:${sha256(x.data as Uint8Array)}`;
+  }
+
   /** Reads the last region, then the whole, then the first again. */
   @Export(t.i32, [t.tensor(t.u8)], { arguments: [{ lease: true }] })
   async scatter(x: TensorLease): Promise<number> {
@@ -139,6 +152,8 @@ type FilesProxy = EpResource & {
   upload(name: string, x: unknown): AsyncReply<string>;
   scatter(x: unknown): AsyncReply<number>;
   passBack(x: unknown): AsyncReply<unknown>;
+  smallUpload(name: string, x: unknown): AsyncReply<string>;
+  digest(x: unknown): AsyncReply<string>;
   serve(length: number, seed: number): AsyncReply<Tensor>;
   count(items: unknown[]): AsyncReply<number>;
 };
@@ -326,6 +341,20 @@ describe("a TensorSource argument", () => {
     expect(node.client.leases.ownedCount).toBe(0);
   });
 
+  it("is refused above a small maximum when it travels inline, before the function runs", async () => {
+    const node = await startNode();
+    const served = countServed(node.client);
+    const error = await failure(node.remote.smallUpload("b.bin", new Uint8Array(KiB + 1)));
+    expect(error.type).toBe(ErrorType.Management);
+    expect(error.code).toBe(ExceptionCode.ParserLimitExceeded);
+    expect(error.message).toBe(
+      "Argument `arg1` of `smallUpload` is declared at most 1024 bytes and cannot hold Tensor<UInt8>[1025] (1025 bytes).",
+    );
+    expect(served.served).toBe(0);
+    expect(node.files.calls).toBe(0);
+    expect(await node.remote.smallUpload("c.bin", noise(KiB))).toBe(`c.bin:${KiB}:${sha256(noise(KiB))}`);
+  });
+
   it("answers a read that fails TransferFailed, ends the lease and does not send the error", async () => {
     const node = await startNode();
     const ended = watchNotifications(node.client);
@@ -441,6 +470,28 @@ describe("a TensorSource result", () => {
     expect(node.server.leases.ownedResultBytes).toBe(0);
     const whole = await handle.load();
     expect(whole.data).toEqual(noise(100 * KiB, 9));
+    handle.release();
+    await waitFor(() => node.server.leases.ownedCount === 0, "the node's lease to end");
+  });
+
+  it("is read whole from its Blob when given back where a tensor is declared", async () => {
+    const node = await startNode();
+    const handle = (await node.remote.invokeLeased(node.index("serve"), [100 * KiB, 9])) as TensorLease;
+    const served = countServed(node.server);
+    expect(await node.remote.digest(handle)).toBe(`${100 * KiB}:${sha256(noise(100 * KiB, 9))}`);
+    // Read at its source on the node, not over the connection.
+    expect(served.served).toBe(0);
+    handle.release();
+    await waitFor(() => node.server.leases.ownedCount === 0, "the node's lease to end");
+  });
+
+  it("is held to a parameter's maximum when given back", async () => {
+    const node = await startNode();
+    const handle = (await node.remote.invokeLeased(node.index("serve"), [2 * KiB, 3])) as TensorLease;
+    const error = await failure(node.remote.smallUpload("d.bin", handle));
+    expect(error.code).toBe(ExceptionCode.ParserLimitExceeded);
+    expect(error.message).toContain("cannot hold Tensor<UInt8>[2048] (2048 bytes)");
+    expect(node.files.calls).toBe(0);
     handle.release();
     await waitFor(() => node.server.leases.ownedCount === 0, "the node's lease to end");
   });

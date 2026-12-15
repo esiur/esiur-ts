@@ -24,6 +24,13 @@
   release it; `streamToBlob()` collects a stream of byte chunks. `EpResource.callWith(name, args,
   options)` calls a function by name with call options. A source anywhere a head is not valid is
   refused before anything is sent.
+  A source given back to its owner is read whole where the parameter declares a tensor, and a
+  read failure is answered "Lease N could not be read at its source.", as in .NET. Checked both
+  ways against the .NET `FileProbe` node (`sys/files` in the interop server).
+- **Fixed: a parameter's `maximumBytes` held only for a leased argument.** A tensor small enough
+  to travel inline reached a parameter declared at most 1 KiB at up to 4 MiB. The node now checks
+  every bound argument, inline or returned to it, and answers `ParserLimitExceeded` before the
+  function runs, as esiur-dotnet does since the same fix.
 - **Session tokens, client side** (`docs/session-token.md`; the specification is esiur-dotnet's).
   `EpConnection.requestToken({ lifetimeSeconds, label })`, `renewToken()` and `revokeToken(id?)`,
   sent only to a node that lists `SessionToken` (feature 5), and `token-sha3-v1` through

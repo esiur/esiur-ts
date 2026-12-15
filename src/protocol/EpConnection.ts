@@ -6160,6 +6160,7 @@ export class EpConnection extends NetworkConnection {
       this.failCall(callbackId, bound.call, e);
       return true;
     }
+    if (this.refuseOverMaximum(callbackId, ft, args, bound.call)) return true;
 
     // A relay with less than a millisecond left has nothing to send on.
     if (relay && deadline.timeLeft === 0) deadline.pass();
@@ -6283,11 +6284,13 @@ export class EpConnection extends NetworkConnection {
     const asHandle = (ref: LeaseRef): boolean =>
       relay || (ref.position.member === null && params[ref.position.argument ?? -1]?.lease === true);
     // A forwarding lease of this side returned to it, where a tensor is wanted, is loaded through
-    // the connection it forwards: a load like any other, checked and admitted with them.
-    const forwardedLoads: Array<{ ref: LeaseRef; source: TensorLease }> = [];
+    // the connection it forwards, and a source of this side's read from it whole
+    // (docs/file-transfer.md): a load like any other, checked and admitted with them.
+    const forwardedLoads: Array<{ ref: LeaseRef; source: TensorLease | TensorSource }> = [];
     for (const ref of read.leases) {
       const source = bound.get(ref);
-      if (ref.returned && source instanceof TensorLease && !asHandle(ref)) forwardedLoads.push({ ref, source });
+      if (ref.returned && (source instanceof TensorLease || source instanceof TensorSource) && !asHandle(ref))
+        forwardedLoads.push({ ref, source });
     }
     for (const ref of read.leases) {
       if (ref.returned) continue;
@@ -6373,8 +6376,8 @@ export class EpConnection extends NetworkConnection {
         return answer(failure.type, failure.code, failure.message);
       }
     }
-    // A forwarding lease of this side returned to it, where a tensor is wanted: its tensor, read
-    // for this call and not kept in the handle.
+    // A forwarding lease or a source of this side returned to it, where a tensor is wanted: its
+    // tensor, read for this call and not kept.
     for (const { ref, source } of forwardedLoads) {
       if (ended || !this.leases.isSession(session) || deadline.check()) break;
       try {
@@ -6436,6 +6439,44 @@ export class EpConnection extends NetworkConnection {
         message: `${place}: ${ref.head.toString()} has more elements than a tensor holds here.`,
       };
     return null;
+  }
+
+  /**
+   * A parameter's declared maximum, held for an argument that did not come as a head: a tensor
+   * under the allocation limit travels inline, so the head check alone let a parameter declared
+   * at most 1 KiB receive megabytes. Checked on the bound arguments, so a tensor or a source of
+   * this side's own returned to it is held to it too; a lease handle was checked by its head.
+   * Answered Management `ParserLimitExceeded` in the head check's words, before the function
+   * runs (esiur-dotnet docs/file-transfer.md, decision 11). Node-side only; the wire is unchanged.
+   */
+  private refuseOverMaximum(callbackId: number, ft: FunctionTemplate, args: readonly unknown[], call: ServedCall): boolean {
+    for (let i = 0; i < ft.args.length; i++) {
+      const param = ft.args[i];
+      const maximum = param?.maximumBytes ?? 0;
+      const value = args[i];
+      if (!param || maximum <= 0) continue;
+      let head: TensorHead | null = null;
+      if (value instanceof TensorSource) head = value.length > 0 ? value.head : null;
+      else if (value instanceof Tensor || value instanceof RaggedTensor) {
+        try {
+          head = TensorHead.of(value);
+        } catch {
+          head = null; // a tensor without elements has no head, and no bytes
+        }
+      }
+      if (head === null || head.byteLength <= maximum) continue;
+      const answers = this.answers(call);
+      call.end();
+      if (answers)
+        this.sendError(
+          ErrorType.Management,
+          callbackId,
+          ExceptionCode.ParserLimitExceeded,
+          `${declaredMember.argument(param.name, ft.name)} is declared at most ${maximum} bytes and cannot hold ${head.toString()} (${head.byteLength} bytes).`,
+        );
+      return true;
+    }
+    return false;
   }
 
   /** Shared invoke-result reply tail for {@link epRequestInvokeFunction} and {@link epRequestStaticCall}. */
@@ -6958,6 +6999,7 @@ export class EpConnection extends NetworkConnection {
     let result: unknown;
     try {
       const args = castArguments(ft, bound.args, true) as unknown[];
+      if (this.refuseOverMaximum(callbackId, ft, args, bound.call)) return true;
       // Immediately before the function runs.
       if (!this.answers(bound.call)) {
         bound.call.end();
@@ -8695,8 +8737,9 @@ function placeOfHead(start: string, declared: Tru | undefined, member: number | 
  * The whole value of a handle, read once and not kept in it: the tensor, or for a ragged head
  * the ragged value over its values tensor (docs/tensor-ragged.md, "Leases").
  */
-async function readWholeOnce(source: TensorLease, signal?: AbortSignal): Promise<Tensor | RaggedTensor> {
+async function readWholeOnce(source: TensorLease | TensorSource, signal?: AbortSignal): Promise<Tensor | RaggedTensor> {
   const head = source.head;
+  if (source instanceof TensorSource) return source.read(new Array<number>(head.rank).fill(0), head.shape);
   const values = await source.getRegion(new Array<number>(head.rank).fill(0), head.shape, signal);
   return head.ragged ? raggedOfHead(head.ragged.descriptor, head.ragged.offsets, values) : values;
 }

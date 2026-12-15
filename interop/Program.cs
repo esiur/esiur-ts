@@ -5,6 +5,7 @@ using Esiur.Stores;
 using Esiur.Data;
 using Esiur.Data.Types;
 using Esiur.Security.Authority.Providers;
+using Esiur.Security.Cryptography;
 
 if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_JOURNAL_PORT") is { Length: > 0 } journalPort)
 {
@@ -169,6 +170,9 @@ var server = new EpServer
     // interop/client-gaps.test.ts signs in with a password (LoginProbeProvider);
     // interop/session-token.test.ts with a password and then a session token.
     AllowedAuthenticationProviders = new[] { LoginProbeProvider.ProtocolName, SessionTokenAuthenticationProvider.ProtocolName },
+    // interop/file-transfer.test.ts runs a transfer over an encrypted password session. Allowed,
+    // not required: every other client connects in the clear.
+    AllowedEncryptionProviders = new[] { AesEncryptionProvider.Name },
 };
 if (!string.IsNullOrWhiteSpace(configuredPort))
 {
@@ -181,6 +185,7 @@ var wh = new Warehouse();
 // interop/client-gaps.test.ts: a password account whose Login is refused. Anonymous clients
 // still connect, as AllowUnauthorizedAccess allows.
 wh.RegisterAuthenticationProvider(new LoginProbeProvider());
+wh.RegisterEncryptionProvider(new AesEncryptionProvider());
 // interop/session-token.test.ts: session tokens kept in memory, with the default options. The
 // main server lists SessionToken; the plain one below does not.
 wh.RegisterAuthenticationProvider(new SessionTokenAuthenticationProvider(new InMemorySessionTokenStore()));
@@ -208,7 +213,10 @@ await wh.Put("sys/quantized", new QuantizedProbe());
 // Leased arguments and results: interop/tensor-calls.test.ts.
 await wh.Put("sys/lease", new LeaseProbe());
 // Files as leased UInt8 tensors: interop/file-transfer.test.ts.
-await wh.Put("sys/file", new FileProbe());
+await wh.Put("sys/file", new FileLeaseProbe());
+// The node of esiur-dotnet docs/file-transfer.md, "Facts for the other libraries": FileProbe.cs is
+// that file as it is. It keeps its files in %TEMP%\esiur-file-probe-{guid}; run.mjs removes them.
+await wh.Put("sys/files", new FileProbe());
 // A tensor above the limits of the client of interop/tensor-large.test.ts, which also writes
 // regions of it: a region write needs the permission to set the property.
 var large = await wh.Put("sys/large", new LargeTensorProbe());

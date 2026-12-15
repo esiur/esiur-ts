@@ -1149,7 +1149,7 @@ export class ConnectionLeases {
 
   /** A source could not give a region: the read is answered `TransferFailed` and the lease ends. */
   private sourceFailed(callbackId: number, lease: OwnedLease): void {
-    this.answerError(callbackId, ErrorType.Management, ExceptionCode.TransferFailed, `Lease ${lease.id} could not be read.`);
+    this.answerError(callbackId, ErrorType.Management, ExceptionCode.TransferFailed, `Lease ${lease.id} could not be read at its source.`);
     if (lease.ended) return;
     this.endOwned(lease);
     this.sendLeaseEnded([lease.id], ExceptionCode.TransferFailed);

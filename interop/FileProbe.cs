@@ -1,3 +1,6 @@
+// The interop node of docs/file-transfer.md, "Facts for the other libraries": the same class, to
+// be added to esiur-ts/interop as FileProbe.cs and put at "sys/files". Tested here from .NET by
+// FileProbeIntegrationTests, so the text in the document is code that runs.
 using System.Security.Cryptography;
 using Esiur.Core;
 using Esiur.Data;
@@ -6,93 +9,103 @@ using Esiur.Resource;
 
 namespace Esiur.Interop;
 
-/// <summary>
-/// Files as leased <c>UInt8</c> tensors (esiur-dotnet docs/file-transfer.md), with what the
-/// library has today: a <see cref="TensorLease{T}"/> parameter read region by region to a temp
-/// file, and a large in-memory result. The TypeScript side is interop/file-transfer.test.ts.
-/// </summary>
+// Files as arguments and return values across runtimes (docs/file-transfer.md).
 [Resource]
 public partial class FileProbe
 {
-    /// <summary>The upload limit, checked from the head before any region is read.</summary>
-    public const int MaximumUpload = 50 * 1024 * 1024;
+    const int MiB = 1024 * 1024;
 
-    /// <summary>Bytes per region read, the library's default chunk.</summary>
-    const int RegionBytes = 1024 * 1024;
+    readonly string folder = Path.Combine(Path.GetTempPath(), "esiur-file-probe-" + Guid.NewGuid().ToString("N"));
+    string lastError = "";
 
-    static readonly string Folder = Path.Combine(Path.GetTempPath(), "esiur-interop-uploads");
+    public FileProbe() => Directory.CreateDirectory(folder);
 
-    int started;
-    string lastOutcome = "";
-
-    /// <summary>Uploads whose function ran.</summary>
-    [Export]
-    public int Started() => Volatile.Read(ref started);
-
-    /// <summary>How the last upload ended: <c>stored</c>, or <c>failed:</c> and the reason.</summary>
-    [Export]
-    public string LastOutcome() => Volatile.Read(ref lastOutcome);
-
-    /// <summary>Upload files still on disk: none once every upload has ended.</summary>
-    [Export]
-    public int FilesLeft() => Directory.Exists(Folder) ? Directory.GetFiles(Folder).Length : 0;
-
-    /// <summary>
-    /// Copies the lease to a temp file one region at a time, then answers its length and SHA-256
-    /// as <c>length:hex</c>. The file is removed afterwards, and on any failure.
-    /// </summary>
-    [Export]
-    public async AsyncReply<string> Upload(string name, [MaximumBytes(MaximumUpload)] TensorLease<byte> content)
+    /// <summary>Byte i of a download of n bytes is i % 251.</summary>
+    public static byte[] Content(int length)
     {
-        Interlocked.Increment(ref started);
-        Directory.CreateDirectory(Folder);
-        var path = Path.Combine(Folder, $"{Guid.NewGuid():N}-{Path.GetFileName(name)}");
-        var length = content.Head.Shape.Count == 1 ? content.Head.Shape[0] : -1;
+        var bytes = new byte[length];
+        for (var i = 0; i < length; i++)
+            bytes[i] = (byte)(i % 251);
+        return bytes;
+    }
+
+    /// <summary>"sha256 in lower-case hex:length".</summary>
+    public static string Describe(Stream stream)
+        => $"{Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant()}:{stream.Length}";
+
+    string Store(string name)
+    {
+        // The name is the peer's: only a plain file name is taken.
+        if (name != Path.GetFileName(name) || name.Length == 0)
+            throw new ArgumentException("A plain file name is expected.");
+        return Path.Combine(folder, name);
+    }
+
+    /// <summary>Writes the lease to a file and gives back "sha256:length"; a partial file is deleted.</summary>
+    [Export]
+    public async AsyncReply<string> Upload(string name, [MaximumBytes(64 * MiB)] TensorLease<byte> content)
+    {
+        var path = Store(name);
+
         try
         {
-            if (length < 0)
-                throw new InvalidOperationException("An upload is a rank-1 UInt8 tensor.");
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            await using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, useAsync: true))
-            {
-                for (var offset = 0; offset < length; offset += RegionBytes)
-                {
-                    var size = Math.Min(RegionBytes, length - offset);
-                    var region = await content.GetRegion(new[] { offset }, new[] { size });
-                    var bytes = region.Span.ToArray();
-                    hash.AppendData(bytes);
-                    await file.WriteAsync(bytes);
-                }
-            }
-            var written = new FileInfo(path).Length;
-            Volatile.Write(ref lastOutcome, "stored");
-            return $"{written}:{Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant()}";
+            using (var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1, FileOptions.Asynchronous))
+                await content.CopyToAsync(file);
+
+            using var written = File.OpenRead(path);
+            return Describe(written);
         }
-        catch (Exception error)
-        {
-            Volatile.Write(ref lastOutcome, $"failed:{Describe(error)}");
-            throw;
-        }
-        finally
+        catch (Exception ex)
         {
             File.Delete(path);
+            lastError = ex is AsyncException remote ? remote.Code.ToString() : ex.GetType().Name;
+            throw;
         }
     }
 
-    /// <summary>
-    /// A <c>UInt8</c> tensor of <paramref name="length"/> bytes held in memory, byte i being
-    /// <c>(i ^ (i >> 8) ^ (i >> 16)) &amp; 0xFF</c>: above the limits, the node leases it.
-    /// </summary>
+    /// <summary>The same with a limit of 1024 bytes.</summary>
     [Export]
-    public Tensor<byte> Bytes(int length)
+    public AsyncReply<string> SmallUpload(string name, [MaximumBytes(1024)] TensorLease<byte> content)
+        => Upload(name, content);
+
+    /// <summary>Whether an upload left a file of that name.</summary>
+    [Export]
+    public bool Exists(string name) => File.Exists(Store(name));
+
+    /// <summary>What the last failed upload failed with ("TransferFailed", ...); "" when none failed.</summary>
+    [Export]
+    public string LastError() => lastError;
+
+    string Made(int length)
     {
-        var result = new Tensor<byte>(length);
-        var span = result.Span;
-        for (var i = 0; i < length; i++)
-            span[i] = (byte)(i ^ (i >> 8) ^ (i >> 16));
-        return result;
+        var path = Path.Combine(folder, $"download-{length}.bin");
+        if (!File.Exists(path))
+            File.WriteAllBytes(path, Content(length));
+        return path;
     }
 
-    static string Describe(Exception error)
-        => error is AsyncException remote ? $"{remote.Code}" : error.GetType().Name;
+    /// <summary>A file of <paramref name="length"/> bytes of <see cref="Content"/>, served from disk.</summary>
+    [Export]
+    public TensorSource Download(int length) => TensorLease.FromFile(Made(length));
+
+    /// <summary>The same file as items of 256 KiB, pulled.</summary>
+    [Export]
+    public async IAsyncEnumerable<byte[]> DownloadStream(int length, InvocationContext context)
+    {
+        using var file = new FileStream(Made(length), FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.Asynchronous);
+
+        while (file.Position < file.Length)
+        {
+            var chunk = new byte[(int)Math.Min(256 * 1024, file.Length - file.Position)];
+            var done = 0;
+            while (done < chunk.Length)
+            {
+                var read = await file.ReadAsync(chunk.AsMemory(done), context.CancellationToken);
+                if (read == 0)
+                    throw new EndOfStreamException();
+                done += read;
+            }
+            yield return chunk;
+        }
+    }
 }

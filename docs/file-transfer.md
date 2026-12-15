@@ -8,7 +8,7 @@ download".
 
 ## What worked before any change
 
-Checked against a .NET node (`interop/file-transfer.test.ts`, `interop/FileProbe.cs`) with the
+Checked against a .NET node (`interop/file-transfer.test.ts`, `interop/FileLeaseProbe.cs` at `sys/file`) with the
 library as it was:
 
 * A 50 MiB `Uint8Array`, `UInt8` tensor or plain number array given where the node declares a
@@ -58,7 +58,7 @@ browser had to read the whole `File` first, and nothing copied a lease to a `Blo
    and, as a result lease, one against `maximumLeases`. An argument source is not counted against
    `maximumLeases`, as an argument tensor is not.
 5. **A read that fails** (the `Blob` was revoked, a custom source threw) is answered Management
-   `TransferFailed` with `Lease N could not be read.`, and the lease ends with `LeaseEnded` and code
+   `TransferFailed` with `Lease N could not be read at its source.` (the .NET words), and the lease ends with `LeaseEnded` and code
    `TransferFailed`. The source's own error is not sent: it may name a path. A read that gives a
    tensor of the wrong element or shape fails the same way.
 6. **Where a head is not valid** (an event argument, a stream item, a list item or map value, a
@@ -71,9 +71,11 @@ browser had to read the whole `File` first, and nothing copied a lease to a `Blo
 7. **A `Blob` converts only where a tensor is declared** whose element is `UInt8` (casting, as a
    typed array does), at an argument and a return value. A node function that returns a `Blob`
    where `Tensor<UInt8>` is declared serves it as a result lease.
-8. **A source returned to its owner** (a handle sent back on its own connection) is given back as
-   the source itself, not read: the owner's own object, as for a tensor. A function that wants the
-   bytes reads it.
+8. **A source returned to its owner** (a handle sent back on its own connection) is read whole from
+   the source where the parameter declares a tensor, a load admitted against `maximumArgumentLoad`
+   with the others, as .NET does (its decision 10). Where the parameter declares a lease, the
+   function gets the source itself, as it gets its own tensor; .NET gives a `TensorLease` with no
+   lease over it. Before this, a `Tensor<UInt8>` parameter received the `TensorSource` object.
 9. **Progress is per call**, an option of the call, not of the connection, so two uploads at once
    report separately. It counts the bytes up to the highest offset served of each lease, in
    row-major order, added over the call's leased arguments, and reports after each reply is
@@ -98,6 +100,12 @@ browser had to read the whole `File` first, and nothing copied a lease to a `Blo
     terminates the stream at the node.
 14. **`callWith(name, args, options)`** was added to `EpResource` because a proxy's function call
     has no place for call options, and an upload needs `signal` and `onLeaseProgress`.
+15. **A parameter's `maximumBytes` holds for every argument**, not only a head. A tensor under the
+    allocation limit travels inline, so a parameter declared at most 1 KiB received up to 4 MiB
+    from a peer that did not lease it: the same gap .NET closed (its decision 11). The node checks
+    the bound arguments before the function runs and answers Management `ParserLimitExceeded` in
+    the head check's words, for an inline tensor and for a tensor or source of its own returned to
+    it. Node-side only; the wire is unchanged.
 
 ## Measured
 
@@ -113,6 +121,49 @@ Node 22, Windows 11, loopback to the .NET interop node, one run each, 50 MiB:
 
 Uploads are slower than downloads because the .NET node in the test reads one region at a time
 (`GetRegion` in a loop), while a TypeScript load keeps four in flight.
+
+Against the .NET node of its document (`FileProbe` at `sys/files`, esiur-dotnet `9cb8b83`), 50 MiB,
+two runs of the whole interop suite with its 14 files in parallel, so lower than one transfer alone
+(the same in-memory upload above ran at 13–24 MiB/s in those runs):
+
+| | Time | Throughput | Peak memory held |
+|---|---|---|---|
+| `Upload` from a file-backed `Blob` (node writes with `CopyToAsync`) | 1.1–2.7 s | 18–44 MiB/s | +10–11 MiB `arrayBuffers` |
+| `Download` loaded whole by a plain call | 0.7–0.9 s | 54–72 MiB/s | the file |
+| `Download` leased, into a `Blob` (`toBlob`) | 0.35–0.44 s | 115–141 MiB/s | the `Blob`, which Node keeps in memory |
+| `DownloadStream` pulled, 256 KiB items | 1.1–2.8 s | 18–44 MiB/s | under 4 MiB |
+| small calls during an upload and a download at once | 28–142 ms | | |
+
+Memory is sampled after a forced collection every 20 ms, so it is what was held, not garbage
+waiting. A pull stream asks for one item at a time, a round trip each, so it is slower here than
+a lease read four regions ahead; .NET measured 142 MiB/s for it between two .NET peers.
+
+## Interop with the .NET node
+
+`interop/file-transfer.test.ts`, "TS client ↔ C# FileProbe (sys/files)", checks what that
+document says to expect: `Upload` answers `sha256:length` and `Exists` is then true; `SmallUpload`
+of 1025 bytes is refused `ParserLimitExceeded` inline and leased, before the function runs, with
+`LastError` unchanged; `Download(50 MiB)` whole, the region `[250, 3)` as `250, 0, 1`, into a
+`Blob`; `Download(0)` an empty tensor, inline; `DownloadStream(1 MiB + 5)` as four items of 262144
+and one of 5; a file lease given back to `Upload`, read at its source; an upload and a download
+at once with small calls answered meanwhile; an upload given up half way (`LastError`
+`TransferFailed`, no file) and one whose connection is lost half way (no file); a download whose
+connection is lost half way, after which the node has closed the file (a writer can open it
+again). The node's lease tables of the caller's connection are read through `sys/file`'s
+`Leases()` and are `0:0` after each.
+
+Where the two libraries differ, none of it on the wire:
+
+* A source returned to its owner where the parameter is a lease: TypeScript gives the source
+  itself, .NET a `TensorLease` with no lease over it (decision 8).
+* A source where a head is not valid: TypeScript refuses it on the sending side before anything
+  is sent and holds nothing to close (a `Blob` has no handle); .NET leaves the source to its
+  finaliser there.
+* Not checked: an encrypted connection. An encrypted password session between this client and
+  the .NET node fails in the handshake, before any call: the client reports "Protocol version
+  mismatch ... the remote peer speaks version 1", having parsed a record as a plaintext
+  `Initialize`. No interop test covered encryption before; the test is skipped until that is
+  resolved.
 
 ## Tests
 
