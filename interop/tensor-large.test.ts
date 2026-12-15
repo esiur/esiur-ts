@@ -300,9 +300,12 @@ describe("cross-language large tensors: TS client ↔ C# Esiur server", () => {
     const away = await attach(0, { autoReconnect: true, reconnectInterval: 400 });
     const other = await attach(0);
     try {
+      // Earlier tests leave both clients at one age above 0: wait for the reset to pass it, or
+      // the reset arrives later and replaces the buffer that `before` holds.
+      const ageBefore = Math.max(away.probe.getAge("weights"), other.probe.getAge("weights"));
       await other.probe.reset();
       await waitFor(
-        () => away.probe.getAge("weights") === other.probe.getAge("weights") && away.probe.getAge("weights") > 0,
+        () => away.probe.getAge("weights") > ageBefore && other.probe.getAge("weights") > ageBefore,
         "the reset on both clients",
       );
       const before = away.probe.weights!;
