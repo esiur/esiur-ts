@@ -31,6 +31,7 @@ A peer uses an optional feature only towards a peer that lists it.
 | 2 | `ReattachRegions` | reads the `Ages` argument of a reattach and answers with `Regions` (tensor-reattach.md) |
 | 3 | `Journal` | answers `QueryResourceJournal` |
 | 4 | `KeepAlive` | answers `KeepAlive` |
+| 5 | `SessionToken` | answers `Token`, and accepts the authentication protocol `token-sha3-v1` (session-token.md). Listed only by a node with a token store. |
 
 Numbers are assigned in this table and never reused. What uses them today:
 
@@ -39,6 +40,8 @@ Numbers are assigned in this table and never reused. What uses them today:
   and within a session it detaches first, because a node may refuse a second attach, and then
   makes its event subscriptions again, which a node drops with the detach.
 - A connection sends `KeepAlive` only to a peer that lists it.
+- A connection sends `Token` only to a peer that lists `SessionToken`. A node without a token
+  store answers `Token` with `NotSupported`, with or without arguments.
 
 `ReattachRegions` and `Journal` are informative today: an older node ignores the `Ages` argument,
 and a journal query is answered with an error by a node that has no journal.
@@ -185,6 +188,10 @@ previous keep-alive, 0 for the first. The reply is `[Time, Jitter]`: the receive
 the absolute difference, in milliseconds, between `Interval` and the time since the receiver got
 the previous keep-alive, 0 for the first.
 
+A node may answer late: one that serves a synchronous function reads no request of that connection
+until it returns. A peer that waits for the answer allows for that, and takes anything it receives
+meanwhile as a sign of life (`connection-state.md`).
+
 ## Reserved identifiers
 
 Nothing here is implemented. The values are set aside so that later additions do not collide.
@@ -224,5 +231,7 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | Serves batched functions (`serving.md`) | yes | no | yes | no |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |
-| Sends `KeepAlive` | no (timer not started) | yes, as a client | no | no |
+| Sends `KeepAlive` (`connection-state.md`) | yes, as a client | yes, as a client | no | no |
+| Answers `Token` with `NotSupported` without a token store | yes | yes | no | no |
+| `SessionToken`: `Token`, `token-sha3-v1` (session-token.md) | yes | as a client | no | no |
 | Attaches again when the node does not list `Reattach` | yes | yes | always | always |

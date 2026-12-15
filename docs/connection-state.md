@@ -87,9 +87,8 @@ interval. With the defaults a dead connection is found within about a minute.
 **`keepAliveTime` must be longer than the node can be silent while it is well.** A .NET node runs a
 synchronous function on the thread that reads the connection, and a Node.js one blocks altogether,
 so neither answers a keep-alive until such a function returns. Raise it, or make the function
-asynchronous, if one can take 30 s. This is why the default is not the 10 s of .NET's
-`KeepAliveTime`; .NET has the settings but does not start the timer yet, so no .NET client sends
-keep-alives today.
+asynchronous, if one can take 30 s. This is why the default is 30 s and not shorter; a .NET client
+has the same default.
 
 ## Closing
 
