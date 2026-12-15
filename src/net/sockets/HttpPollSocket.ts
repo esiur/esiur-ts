@@ -20,6 +20,9 @@ export interface HttpPollSocketOptions {
   retryDelayMs?: number;
 }
 
+/** How long telling the node of a close may take. */
+const CLOSE_TIMEOUT_MS = 10_000;
+
 /**
  * EP over plain HTTP requests (long polling): works wherever a request/response
  * pipeline is all that is available (shared hosting behind Apache/nginx/Passenger,
@@ -112,9 +115,11 @@ export class HttpPollSocket implements ISocket {
     this.state = SocketState.Closed;
     if (wasEstablished && this.sessionUrl) {
       // Best effort: tell the node so it can release the session immediately.
-      void this.fetchImpl(this.sessionUrl, { method: "DELETE", headers: this.headers }).catch(
-        () => {},
-      );
+      void this.fetchImpl(this.sessionUrl, {
+        method: "DELETE",
+        headers: this.headers,
+        signal: AbortSignal.timeout?.(CLOSE_TIMEOUT_MS),
+      }).catch(() => {});
     }
     this.abort.abort();
     this.transitionClosed();

@@ -44,7 +44,63 @@ a connection whose first open failed never retries.
 
 A manual `reconnect()` is reflected too: from `closed` or `authFailed` the state goes
 `connecting`, then `ready` (counted in `reconnectCount`) or back to where a failure leads; from
-`offline` it stays `offline` until the connection is back.
+`offline` it stays `offline` until the connection is back. From `ready` it replaces the session:
+the old transport is closed and its pending requests fail, with the state `connecting`, before the
+new one is opened. During the first open it waits for that open instead of starting another.
+
+## Keep-alive
+
+A connection can die without closing: the laptop slept, Wi-Fi roamed, a NAT dropped the mapping,
+the node was suspended. The transport then still looks open, and nothing arrives any more. A client
+finds this out by asking: it sends `KeepAlive` (`protocol-compatibility.md`) every
+`keepAliveInterval` and takes the connection for lost when **nothing at all** arrives for
+`keepAliveTime` after that.
+
+| Option and property | Default | |
+| --- | --- | --- |
+| `keepAliveInterval` | 30,000 ms | From an answer to the next request. 0 turns keep-alive off, from the next session on. |
+| `keepAliveTime` | 30,000 ms | The silence after a request that counts as a lost connection. |
+
+`KeepAliveInterval` and `KeepAliveTime` are accepted as options too. All are in milliseconds, as
+every time in this library; .NET's are in seconds.
+
+It is **on by default**, because without it a dead connection is indistinguishable from a quiet
+one, and an application learns of it from its users. The cost is one small request and answer per
+interval. With the defaults a dead connection is found within about a minute.
+
+- It is a lost connection like any other: pending requests fail with `HostNotReachable`, leases and
+  streams end, `lastError` says that nothing came from the node, and automatic reconnect follows.
+- It runs on the client, from the end of the handshake: also while a reconnect restores its
+  resources, which would otherwise wait for a node that died meanwhile. Before that,
+  `authenticationTimeoutMs` covers the handshake, including a transport that never opens.
+- Only a node that lists the `KeepAlive` feature is asked. Every current library does.
+- Everything received counts, not only the answer, and so does the transport writing out data that
+  was queued: a long transfer in either direction does not end the connection.
+- A deadline that fires more than 2 s late (the machine slept, or the browser throttled a hidden
+  page) says nothing about the node, whose answer may be waiting behind the timer. The node is asked
+  once more. In a page hidden for long, where browsers run timers once a minute, a dead connection
+  can take a few minutes to be found.
+- In a browser the node is also asked at once when the page becomes visible or the network returns
+  (`online`), so after waking a dead connection is found within `keepAliveTime`.
+- Its timers do not keep a Node process running.
+
+**`keepAliveTime` must be longer than the node can be silent while it is well.** A .NET node runs a
+synchronous function on the thread that reads the connection, and a Node.js one blocks altogether,
+so neither answers a keep-alive until such a function returns. Raise it, or make the function
+asynchronous, if one can take 30 s. This is why the default is not the 10 s of .NET's
+`KeepAliveTime`; .NET has the settings but does not start the timer yet, so no .NET client sends
+keep-alives today.
+
+## Closing
+
+`close()`, `reconnect()` and a missed keep-alive end the session at once: requests fail, the state
+changes and `onClose` is raised before the call returns. They do not wait for the transport, which
+reports the end of a close only when the peer answers it or it gives up (Chrome 156 raises `close`
+for a dead peer 60 s later). Whatever the abandoned transport still delivers or raises is ignored.
+`close()` is the only one that turns automatic reconnect off.
+
+A custom `ISocket` may have `terminate()`, to drop a connection whose peer is gone without waiting
+for it; without it `close()` is used.
 
 ## Reconnecting
 

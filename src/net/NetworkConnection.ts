@@ -15,6 +15,8 @@ export abstract class NetworkConnection
   implements INetworkReceiver<ISocket>, IDestructible
 {
   protected socket?: ISocket;
+  /** Bytes handed to the sockets of this connection. */
+  protected sentBytes = 0;
   private receivingFlag = false;
 
   readonly onConnect = new EventHandler<NetworkConnection>();
@@ -41,11 +43,29 @@ export abstract class NetworkConnection
   }
 
   send(message: Uint8Array): void {
+    this.sentBytes += message.length;
     this.socket?.send(message);
   }
 
   close(): void {
-    this.socket?.close();
+    this.closeSocket();
+  }
+
+  /**
+   * Close the socket and end its session here and now. A transport reports the end of a close
+   * only once the peer has answered it, which a peer that is gone never does (Chrome fires
+   * `close` after a minute), so it is not waited for: the socket is let go first, and
+   * whatever it still raises or delivers reaches nobody. `terminate` also gives up what is queued.
+   */
+  protected closeSocket(terminate = false): void {
+    const socket = this.socket;
+    if (!socket) return;
+    socket.receiver = undefined;
+    this.socket = undefined;
+    if (terminate && socket.terminate) socket.terminate();
+    else socket.close();
+    this.disconnected();
+    this.onClose.emit(this);
   }
 
   networkConnect(_socket: ISocket): void {
@@ -56,6 +76,9 @@ export abstract class NetworkConnection
 
   networkClose(_socket: ISocket): void {
     if (_socket !== this.socket) return;
+    // Let go of it, so that a close() after this does not end the session a second time.
+    _socket.receiver = undefined;
+    this.socket = undefined;
     this.disconnected();
     this.onClose.emit(this);
   }
@@ -67,7 +90,7 @@ export abstract class NetworkConnection
     if (this.receivingFlag) return;
     this.receivingFlag = true;
     try {
-      while (buffer.available > 0 && !buffer.protected_) this.dataReceived(buffer);
+      while (this.socket === _sender && buffer.available > 0 && !buffer.protected_) this.dataReceived(buffer);
     } finally {
       this.receivingFlag = false;
     }

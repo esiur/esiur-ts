@@ -30,8 +30,13 @@ export interface ISocket extends IDestructible {
 
   /** Send bytes to the peer. */
   send(message: Uint8Array): void;
-  /** Close the connection. */
+  /**
+   * Close the connection: what was sent is still delivered. `networkClose` may be raised at once,
+   * later, or never, when the peer does not answer; a connection does not wait for it.
+   */
   close(): void;
+  /** Drop the connection without waiting for the peer, where the transport can; else {@link close}. */
+  terminate?(): void;
   /** Connect to a remote endpoint (client sockets); resolves once established. */
   connect(url: string): AsyncReply<boolean>;
 }

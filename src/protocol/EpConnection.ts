@@ -138,6 +138,7 @@ import {
   type LeaseHost,
   type LeaseOwnership,
 } from "./EpConnectionLeases.js";
+import { KeepAlive, type KeepAliveHost } from "./EpKeepAlive.js";
 import { leasePositions, replaceLeaseRefs, type LeaseSlot } from "./EpCallLeases.js";
 import { TensorRegion, readRegionOffset } from "../data/TensorRegion.js";
 import type { Instance, PropertyModificationInfo, PropertyState } from "../resource/Instance.js";
@@ -224,6 +225,21 @@ export interface EpConnectionOptions {
    * `false` for the fixed {@link reconnectInterval} (docs/connection-state.md).
    */
   reconnectBackoff?: EpReconnectBackoff | false;
+  /**
+   * Milliseconds between keep-alive requests to the node, 30,000 by default; 0 turns them off
+   * (docs/connection-state.md, "Keep-alive"). Milliseconds, as every time here; .NET's
+   * `KeepAliveInterval` is in seconds.
+   */
+  keepAliveInterval?: number;
+  /** PascalCase alias for {@link keepAliveInterval}, also in milliseconds. */
+  KeepAliveInterval?: number;
+  /**
+   * Milliseconds without anything from the node, after a keep-alive request, before the
+   * connection counts as lost. Default 30,000.
+   */
+  keepAliveTime?: number;
+  /** PascalCase alias for {@link keepAliveTime}, also in milliseconds. */
+  KeepAliveTime?: number;
   /** Authentication mode requested by the initiator. Default `None`. */
   authenticationMode?: AuthenticationMode;
   /** .NET-compatible alias for {@link authenticationMode}. */
@@ -843,6 +859,12 @@ export class EpConnection extends NetworkConnection {
   private peerFeatures: ReadonlySet<number> = new Set<number>();
   /** When the previous `KeepAlive` of the peer arrived, in milliseconds. */
   private lastKeepAliveReceived: number | undefined;
+  /** When this client last sent one, in milliseconds. */
+  private lastKeepAliveSent: number | undefined;
+  private peerJitter = 0;
+  private readonly keepAlive = new KeepAlive(this.createKeepAliveHost());
+  /** Why the transport is being closed here, for what fails with it. */
+  private closeReason?: AsyncException;
   private readonly variables = new Map<string, unknown>();
   /** Responder: accept unauthenticated (anonymous, None-mode) peers. */
   allowUnauthorized = true;
@@ -855,6 +877,19 @@ export class EpConnection extends NetworkConnection {
    * (the default), or `false` for the fixed {@link reconnectInterval}.
    */
   reconnectBackoff: EpReconnectBackoff | false = {};
+  /**
+   * Milliseconds between keep-alive requests of a client; 0 turns them off from the next session
+   * on (docs/connection-state.md, "Keep-alive").
+   */
+  keepAliveInterval = 30_000;
+  /** Milliseconds without anything from the node after which a client takes the connection for lost. */
+  keepAliveTime = 30_000;
+
+  /** How far apart, in milliseconds, the node got the last two keep-alives from when they were sent. */
+  get jitter(): number {
+    return this.peerJitter;
+  }
+
   /** Metrics from the most recent reconnect attempt. */
   lastReconnectMetrics?: EpReconnectMetrics;
 
@@ -982,6 +1017,7 @@ export class EpConnection extends NetworkConnection {
     this.localHeaders.clear();
     if (this.domain) this.localHeaders.set(EpAuthPacketHeader.Domain, this.domain);
     this.readyReply = new AsyncReply();
+    this.lastKeepAliveSent = undefined;
     this.restartAuthenticationDeadline();
   }
 
@@ -1070,10 +1106,12 @@ export class EpConnection extends NetworkConnection {
 
   /** The first open: `connecting`, then `ready`, or `offline` and retrying, `authFailed` or `closed`. */
   private async openFirst(url: string, useEsiurDefaultPort: boolean, retry: boolean): Promise<void> {
+    this.manualClose = false;
     this.setState("connecting");
     this.opening = true;
     try {
       await this.openAuthenticated(url, useEsiurDefaultPort);
+      this.requireConnected();
       this.opening = false;
       this.setState("ready");
     } catch (error) {
@@ -1116,6 +1154,18 @@ export class EpConnection extends NetworkConnection {
       if (options.reconnectBackoff !== false) resolveBackoff(options.reconnectBackoff);
       this.reconnectBackoff = options.reconnectBackoff;
     }
+    const keepAliveInterval = options.keepAliveInterval ?? options.KeepAliveInterval;
+    const keepAliveTime = options.keepAliveTime ?? options.KeepAliveTime;
+    if (keepAliveInterval != null) {
+      if (!Number.isFinite(keepAliveInterval) || keepAliveInterval < 0)
+        throw new RangeError("keepAliveInterval must be a non-negative finite number.");
+      this.keepAliveInterval = keepAliveInterval;
+    }
+    if (keepAliveTime != null) {
+      if (!Number.isFinite(keepAliveTime) || keepAliveTime <= 0)
+        throw new RangeError("keepAliveTime must be a positive finite number.");
+      this.keepAliveTime = keepAliveTime;
+    }
     if (authenticationMode != null) this.authenticationMode = authenticationMode;
     if (encryptionMode != null) this.encryptionMode = encryptionMode;
     if (authenticationProtocol != null) this.authenticationProtocol = authenticationProtocol;
@@ -1155,7 +1205,6 @@ export class EpConnection extends NetworkConnection {
     const socketUrl = useEsiurDefaultPort ? normalizeEsiurEndpoint(url) : validateEndpoint(url);
     this.reconnectUrl = socketUrl;
     this.reconnectUsesEsiurDefaultPort = useEsiurDefaultPort;
-    this.manualClose = false;
     try {
       this.hostName = new URL(socketUrl).hostname;
       if (!this.domain) this.domain = this.hostName;
@@ -1165,9 +1214,14 @@ export class EpConnection extends NetworkConnection {
     this.startInitiatorHandshake(this.domain);
 
     const socket = await this.createClientSocket(socketUrl);
+    if (this.manualClose) throw closedError(); // closed while the transport was being made
     this.assign(socket);
-    await socket.connect(socketUrl);
-    await this.whenReady();
+    // The deadline of the handshake covers the transport too, which may never open and, once
+    // given up, never say so: a node that accepts nothing, or a network that drops everything.
+    await new Promise<void>((resolve, reject) => {
+      socket.connect(socketUrl).then(() => undefined, reject);
+      this.whenReady().then(() => resolve(), reject);
+    });
     // Validate cached definitions before anything depends on their ids (docs/typedef-sync.md).
     await this.syncTypeDefCache();
   }
@@ -1896,6 +1950,10 @@ export class EpConnection extends NetworkConnection {
   private finishAuthenticationReady(): void {
     this.cancelAuthenticationDeadline();
     this.authenticated = true;
+    // From here and not from `ready`: a reconnect still has its resources to restore, and would
+    // wait for a peer that died meanwhile. A peer that does not list the feature answers with an
+    // error, so it is not asked (docs/protocol-compatibility.md).
+    if (this.direction === "initiator" && this.supports(EpFeature.KeepAlive)) this.keepAlive.start();
     // A connection opened by open(), connect() or reconnect() is ready once that is done.
     if (!this.opening) this.setState("ready");
     this.readyReply?.trigger(true);
@@ -3510,6 +3568,12 @@ export class EpConnection extends NetworkConnection {
       return reply;
     }
     if (this.reconnectReply) return this.reconnectReply;
+    if (this.opening) {
+      // The first open is still in progress: its outcome is the answer.
+      const opened = new AsyncReply<boolean>();
+      this.untilReady().then(() => opened.trigger(true), (error) => opened.triggerError(AsyncException.from(error)));
+      return opened;
+    }
 
     const reply = new AsyncReply<boolean>();
     this.reconnectReply = reply;
@@ -3518,6 +3582,10 @@ export class EpConnection extends NetworkConnection {
     // stays offline until it is back.
     if (this.connectionState !== "offline") this.setState("connecting");
     this.opening = true;
+    // The session it replaces, if one is open, ends first: its requests fail and nothing of it
+    // reaches the new one.
+    this.closeSocket();
+    this.manualClose = false;
     (async () => {
       const started = nowMs();
       try {
@@ -3527,6 +3595,7 @@ export class EpConnection extends NetworkConnection {
         );
         const connected = nowMs();
         await this.restoreAttachedResources();
+        this.requireConnected();
         const finished = nowMs();
         this.lastReconnectMetrics = {
           connectMs: connected - started,
@@ -4524,10 +4593,13 @@ export class EpConnection extends NetworkConnection {
     const msg = buffer.read();
     if (!msg) return;
     this.runtimeMetrics?.received(msg.length);
+    this.keepAlive.received();
 
+    const socket = this.socket;
     let offset = 0;
     const ends = msg.length;
-    while (offset < ends) {
+    // A packet that closes the connection is the last one read of it.
+    while (offset < ends && this.socket === socket) {
       // The handshake just finished (possibly earlier in this same buffer)
       // and the session cipher is still being created: whatever follows is
       // already encrypted, so keep it for replay instead of parsing it.
@@ -8413,19 +8485,53 @@ export class EpConnection extends NetworkConnection {
 
   /** Close the transport and nothing else: automatic reconnect, if on, still follows. */
   private closeTransport(): void {
-    this.socket?.close();
+    this.closeSocket();
+  }
+
+  private createKeepAliveHost(): KeepAliveHost {
+    return {
+      interval: () => this.keepAliveInterval,
+      time: () => this.keepAliveTime,
+      sentBytes: () => this.sentBytes,
+      unsentBytes: () => this.socket?.bufferedAmount ?? 0,
+      request: () => this.sendKeepAlive(),
+      lost: (silentFor) => {
+        this.closeReason = new AsyncException(
+          ErrorType.Management,
+          ExceptionCode.HostNotReachable,
+          `Connection lost: nothing came from the node for ${silentFor} ms after a keep-alive.`,
+        );
+        this.closeSocket(true);
+      },
+    };
+  }
+
+  /** `[Time, Interval]`: this side's UTC time and the milliseconds since the previous one, 0 for the first. */
+  private sendKeepAlive(): AsyncReply {
+    const now = Date.now();
+    const interval = this.lastKeepAliveSent === undefined
+      ? 0
+      : Math.min(Math.max(now - this.lastKeepAliveSent, 0), 0xffff_ffff);
+    this.lastKeepAliveSent = now;
+    return this.sendRequest(EpPacketRequest.KeepAlive, new Date(now), u32(interval)).then((reply: unknown) => {
+      const jitter = Array.isArray(reply) ? Number(reply[1]) : Number.NaN;
+      if (Number.isFinite(jitter)) this.peerJitter = jitter;
+    });
+  }
+
+  /** An open that lost its connection on the way is not ready, whatever was done without it. */
+  private requireConnected(): void {
+    if (!this.isConnected) throw this.connectionError ?? closedError();
   }
 
   protected override disconnected(): void {
     this.cancelAuthenticationDeadline();
+    this.keepAlive.stop();
     // Both lease tables end with the session, before the pending requests fail, so a load in
     // flight fails with TransferFailed and every handle of the session is dead from now on.
     this.leases.close();
-    const connectionClosed = new AsyncException(
-      ErrorType.Management,
-      ExceptionCode.HostNotReachable,
-      "Connection closed.",
-    );
+    const connectionClosed = this.closeReason ?? closedError();
+    this.closeReason = undefined;
     // Fail a pending handshake.
     this.readyReply?.triggerError(
       new AsyncException(ErrorType.Management, 1, "Connection closed during handshake."),
@@ -8564,6 +8670,10 @@ function isConnectionOptions(value: unknown): value is EpConnectionOptions {
     "AutoReconnect" in keys ||
     "reconnectInterval" in keys ||
     "ReconnectInterval" in keys ||
+    "keepAliveInterval" in keys ||
+    "KeepAliveInterval" in keys ||
+    "keepAliveTime" in keys ||
+    "KeepAliveTime" in keys ||
     "authenticationMode" in keys ||
     "AuthenticationMode" in keys ||
     "authenticationProtocol" in keys ||

@@ -224,5 +224,5 @@ and `88 03 48 06 04` for `KeepAlive` alone.
 | Serves batched functions (`serving.md`) | yes | no | yes | no |
 | Forwards leases as a relay | yes | yes | no relay | no relay |
 | Refuses an oversized event argument on the sender, per connection | yes | yes | yes | yes |
-| Sends `KeepAlive` | no (timer not started) | no | no | no |
+| Sends `KeepAlive` | no (timer not started) | yes, as a client | no | no |
 | Attaches again when the node does not list `Reattach` | yes | yes | always | always |

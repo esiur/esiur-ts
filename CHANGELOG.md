@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Clients find a connection that died without closing, and recover** (`docs/connection-state.md`,
+  "Keep-alive"). After the laptop slept, Wi-Fi roamed or the node was suspended, a client stayed
+  `ready` for good while events just stopped. It now sends `KeepAlive` every `keepAliveInterval`
+  (30 s) and, when nothing at all arrives for `keepAliveTime` (30 s) after one, ends the session as
+  any lost connection: pending requests fail and automatic reconnect follows. **On by default**;
+  `keepAliveInterval: 0` turns it off. A node whose synchronous functions run for 30 s or more needs
+  a longer `keepAliveTime`, since it does not answer meanwhile. No wire change: every library
+  already answers `KeepAlive`.
+- **Fixed: closing a socket whose peer was gone settled nothing.** The connection waited for the
+  transport's close event, which Chrome raises for a dead peer only after 60 s. `close()`,
+  `reconnect()` and a missed keep-alive now end the session before they return, and what the old
+  socket still raises is ignored. So `onClose` is raised, and pending requests fail, during the
+  call to `close()` instead of some time after it.
+- **Fixed: `reconnect()` while `ready`** left the old socket open and its pending requests waiting
+  for ever. It now ends that session first. During the first open it waits for that open.
+- **Fixed: a reconnect attempt could hang for ever**, and the automatic reconnect with it, when the
+  transport never opened (a suspended node, a network that drops everything).
+  `authenticationTimeoutMs` now covers that too. An attempt whose connection was lost at its very
+  end is also no longer reported as `ready`, and a `close()` while an attempt was making its
+  transport no longer lets it connect.
 - **Fixed: encrypted sessions with the C# node, in both directions.** The responder's
   `Established` is the first protected packet of an encrypted session and confirms that both sides
   derived the same key. This library sent and expected it in plaintext, so a client here failed

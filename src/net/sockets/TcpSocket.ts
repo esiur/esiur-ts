@@ -9,6 +9,9 @@ import { SocketState } from "./SocketState.js";
 type NodeSocket = import("node:net").Socket;
 type NetModule = typeof import("node:net");
 
+/** How long a closed socket may take to deliver what was sent; as the `ws` package has it. */
+const CLOSE_TIMEOUT_MS = 30_000;
+
 /**
  * Raw TCP transport (port of C# `TcpSocket`), for Node.js hosts talking to an
  * esiur-dotnet server that only listens on its native TCP `TcpServer` (no
@@ -95,8 +98,20 @@ export class TcpSocket implements ISocket {
   }
 
   close(): void {
+    const wasClosed = this.state === SocketState.Closed;
     this.state = SocketState.Closed;
-    this.sock?.end();
+    const sock = this.sock;
+    if (!sock || wasClosed) return;
+    sock.end();
+    // A peer that is gone never answers, and the open socket would keep the process running.
+    const timer = setTimeout(() => sock.destroy(), CLOSE_TIMEOUT_MS);
+    timer.unref?.();
+    sock.once("close", () => clearTimeout(timer));
+  }
+
+  terminate(): void {
+    this.state = SocketState.Closed;
+    this.sock?.destroy();
   }
 
   addDestroyHandler(handler: DestroyedEvent): void {

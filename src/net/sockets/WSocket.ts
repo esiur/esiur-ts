@@ -137,6 +137,14 @@ export class WSocket implements ISocket {
     this.ws?.close();
   }
 
+  /** The `ws` package can drop the connection; a browser has no way to, and closes. */
+  terminate(): void {
+    this.state = SocketState.Closed;
+    const ws = this.ws as (WebSocket & { terminate?: () => void }) | undefined;
+    if (typeof ws?.terminate === "function") ws.terminate();
+    else ws?.close();
+  }
+
   private transitionClosed(): void {
     this.state = SocketState.Closed;
     if (this.closeNotified) return;
