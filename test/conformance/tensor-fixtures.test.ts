@@ -2245,6 +2245,8 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
         expect(describeState(parsed[stateIndex])).toEqual({ head: { dtype: entry.dtype, shape } });
         expect(() => parse(data, 1)).toThrow();
       },
+      // The ragged head builds its 16 MB of elements from hex: about 4 s alone, up to 16 s seen in the full suite.
+      60_000,
     );
 
     it.each(fixture.heads.filter((d) => d.position === "attach"))("$name", async (entry) => {
