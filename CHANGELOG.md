@@ -10,6 +10,12 @@
   reads records from its final handshake on, and the responder protects `Established`.
   **An encrypted session needs this version, or C#, on both sides**: an earlier 4.0 preview of this
   library does not interoperate with it. Plaintext sessions are unchanged.
+- **Fixed: `EncryptionMode.EncryptWithSessionKeyAndAddress` never opened.** The connection did not
+  exchange the addresses that mode derives its keys from. Each side now states the IP address it
+  sees the other at, in the `IPAddress` header, as C# does. A WebSocket or HTTP client needs a URL
+  with a literal IP address and fails at once with that advice for a host name; `tcp://` takes
+  either. Custom transports can give `ISocket.remoteAddress`. A node uses the address its host
+  knows for the peer, so behind a proxy with `trustProxy` the forwarded one.
 - **Fixed: an encrypted connection could not reconnect.** The cipher of the lost session was kept,
   so the next handshake was read as encrypted. Each handshake now starts in plaintext and derives
   its own. Both are checked against the C# node in `interop/encryption.test.ts`.

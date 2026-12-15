@@ -3,6 +3,7 @@ import { AsyncException } from "../../core/AsyncException.js";
 import type { DestroyedEvent } from "../../core/IDestructible.js";
 import { NetworkBuffer } from "../NetworkBuffer.js";
 import type { INetworkReceiver } from "../INetworkReceiver.js";
+import { literalAddressOf } from "../ipAddress.js";
 import type { ISocket } from "./ISocket.js";
 import { SocketState } from "./SocketState.js";
 
@@ -27,6 +28,9 @@ export class WSocket implements ISocket {
   state: SocketState = SocketState.Initial;
   receiver?: INetworkReceiver<ISocket>;
 
+  /** The address in the URL, when it is a literal one: a WebSocket does not tell where it connected. */
+  remoteAddress: string | null = null;
+
   private ws?: WebSocket;
   private readonly buffer = new NetworkBuffer();
   private readonly destroyHandlers: DestroyedEvent[] = [];
@@ -40,6 +44,7 @@ export class WSocket implements ISocket {
     const reply = new AsyncReply<boolean>();
     this.state = SocketState.Connecting;
     this.closeNotified = false;
+    this.remoteAddress = literalAddressOf(url);
 
     (async () => {
       try {

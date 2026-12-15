@@ -84,6 +84,11 @@ export class TcpSocket implements ISocket {
     this.sock?.write(message);
   }
 
+  /** The IP address the socket is connected to. */
+  get remoteAddress(): string | null {
+    return this.sock?.remoteAddress ?? null;
+  }
+
   /** Bytes written to the socket that the operating system has not taken yet. */
   get bufferedAmount(): number {
     return this.sock?.writableLength ?? 0;

@@ -54,7 +54,10 @@ class Secure extends Resource {
  * protected packet and the initiator's final handshake its last plaintext one; a side that
  * switches anywhere else cannot be read by the other.
  */
-describe("encrypted sessions ↔ C# Esiur", () => {
+describe.each([
+  ["EncryptWithSessionKey", EncryptionMode.EncryptWithSessionKey],
+  ["EncryptWithSessionKeyAndAddress", EncryptionMode.EncryptWithSessionKeyAndAddress],
+])("encrypted sessions ↔ C# Esiur, %s", (modeName, mode) => {
   const port = process.env.ESIUR_INTEROP_PORT;
   const endpoint = port == null ? "ws://127.0.0.1" : `ws://127.0.0.1:${port}`;
   const cleanup: Array<() => unknown> = [];
@@ -62,14 +65,14 @@ describe("encrypted sessions ↔ C# Esiur", () => {
     for (const fn of cleanup.splice(0).reverse()) await fn();
   });
 
-  function open(identity: string): EpConnection {
+  function open(identity: string, url = endpoint): EpConnection {
     const warehouse = new Warehouse();
     warehouse.registerEncryptionProvider(new AesEncryptionProvider());
-    const connection = EpConnection.open(endpoint, warehouse, {
+    const connection = EpConnection.open(url, warehouse, {
       authenticationMode: AuthenticationMode.InitializerIdentity,
       authenticationProvider: new Account(identity),
       identity,
-      encryptionMode: EncryptionMode.EncryptWithSessionKey,
+      encryptionMode: mode,
       autoReconnect: true,
       reconnectBackoff: { initialDelay: 20, jitter: 0 },
     });
@@ -94,6 +97,14 @@ describe("encrypted sessions ↔ C# Esiur", () => {
     const reconnected = new Promise<void>((resolve) => connection.onReconnected.add(() => resolve()));
     (connection as unknown as { closeTransport(): void }).closeTransport();
     await reconnected;
+    expect(active(connection)).toBe(true);
+    expect(await whoAmI(connection)).toMatch(/^accepted\|/);
+  });
+
+  // A TCP socket tells which address it connected to, so a host name does for both modes.
+  it("signs in to a C# node by host name over TCP", async () => {
+    const connection = open("accepted", port == null ? "tcp://localhost" : `tcp://localhost:${port}`);
+    await connection.untilReady();
     expect(active(connection)).toBe(true);
     expect(await whoAmI(connection)).toMatch(/^accepted\|/);
   });
@@ -124,6 +135,7 @@ describe("encrypted sessions ↔ C# Esiur", () => {
         ...process.env,
         ESIUR_INTEROP_CLIENT_ENDPOINT: `ws://127.0.0.1:${server.port}`,
         ESIUR_INTEROP_CLIENT_MODE: "encrypted",
+        ESIUR_INTEROP_ENCRYPTION_MODE: modeName,
       },
       timeout: 25_000,
     });

@@ -20,6 +20,14 @@ export interface ISocket extends IDestructible {
    */
   readonly bufferedAmount?: number;
 
+  /**
+   * The IP address of the peer, where the transport knows it. Address-bound encryption
+   * (`EncryptionMode.EncryptWithSessionKeyAndAddress`) needs it. A transport that is not told
+   * which address it connected to gives it only for a URL with a literal IP address, and does
+   * not resolve a name a second time, which could select another address.
+   */
+  readonly remoteAddress?: string | null;
+
   /** Send bytes to the peer. */
   send(message: Uint8Array): void;
   /** Close the connection. */

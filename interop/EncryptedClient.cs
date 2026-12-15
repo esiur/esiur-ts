@@ -23,6 +23,8 @@ public static class EncryptedClient
 
     public static async Task RunAsync(Uri uri)
     {
+        var mode = Enum.Parse<EncryptionMode>(
+            Environment.GetEnvironmentVariable("ESIUR_INTEROP_ENCRYPTION_MODE") ?? nameof(EncryptionMode.EncryptWithSessionKey));
         var warehouse = new Warehouse();
         warehouse.RegisterAuthenticationProvider(new Account());
         warehouse.RegisterEncryptionProvider(new AesEncryptionProvider());
@@ -34,11 +36,11 @@ public static class EncryptedClient
             AuthenticationProtocol = PasswordAuthenticationProvider.ProtocolName,
             Identity = "accepted",
             Domain = "interop",
-            EncryptionMode = EncryptionMode.EncryptWithSessionKey,
+            EncryptionMode = mode,
             EncryptionProviders = new[] { AesEncryptionProvider.Name },
         }) ?? throw new InvalidOperationException("The dotnet client could not connect to esiur-ts.");
 
-        if (!connection.Session.EncryptionActive)
+        if (!connection.Session.EncryptionActive || connection.Session.EncryptionMode != mode)
             throw new InvalidOperationException("The session is not encrypted.");
         var secure = await connection.Get("sys/secure") as EpResource
             ?? throw new InvalidOperationException("sys/secure was not attached.");

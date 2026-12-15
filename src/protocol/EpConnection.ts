@@ -37,6 +37,7 @@ import { Uuid } from "../data/Uuid.js";
 import { ResourceId } from "../data/ResourceId.js";
 import { WSocket } from "../net/sockets/WSocket.js";
 import { HttpPollSocket } from "../net/sockets/HttpPollSocket.js";
+import { parseIpAddress } from "../net/ipAddress.js";
 import type { ISocket } from "../net/sockets/ISocket.js";
 import { EpAuthPacket } from "../net/packets/EpAuthPacket.js";
 import { EpAuthPacketCommand } from "../net/packets/EpAuthPacketCommand.js";
@@ -810,6 +811,8 @@ export class EpConnection extends NetworkConnection {
   private authenticationMode = AuthenticationMode.None;
   private encryptionMode = EncryptionMode.None;
   private encryptionProvider: IEncryptionProvider | null = null;
+  /** @internal The peer's IP address as the host that accepted the connection knows it. */
+  peerAddress: string | null = null;
   private symetricCipher: ISymetricCipher | null = null;
   /** True once inbound records are being decrypted (mirrors dotnet's `_decryptInbound`). */
   private decryptInbound = false;
@@ -1258,6 +1261,21 @@ export class EpConnection extends NetworkConnection {
     this.localHeaders.set(EpAuthPacketHeader.CipherNonce, nonce);
     headers.set(EpAuthPacketHeader.SupportedCiphers, offered);
     headers.set(EpAuthPacketHeader.CipherNonce, nonce);
+    if (this.encryptionMode === EncryptionMode.EncryptWithSessionKeyAndAddress) {
+      const address = this.observedPeerAddress();
+      if (!address)
+        throw new Error(
+          `Address-bound encryption needs the IP address of the node, and \`${this.hostName}\` is a host name ` +
+            "whose address the transport does not tell: connect to a URL with the IP address, or use EncryptWithSessionKey.",
+        );
+      this.localHeaders.set(EpAuthPacketHeader.IPAddress, address);
+      headers.set(EpAuthPacketHeader.IPAddress, address);
+    }
+  }
+
+  /** The peer's IP address as this side sees it, in bytes; `null` when it is not known. */
+  private observedPeerAddress(): Uint8Array | null {
+    return concreteAddress(parseIpAddress(this.peerAddress ?? this.socket?.remoteAddress));
   }
 
   /**
@@ -1285,6 +1303,13 @@ export class EpConnection extends NetworkConnection {
     if (!(remoteNonce instanceof Uint8Array) || remoteNonce.length < 16 || remoteNonce.length > 64)
       return this.rejectEncryption("The initiator did not supply a valid cipher nonce.");
 
+    const addressBound = this.encryptionMode === EncryptionMode.EncryptWithSessionKeyAndAddress;
+    const observed = addressBound ? this.observedPeerAddress() : null;
+    if (addressBound && !observed)
+      return this.rejectEncryption("Address-bound encryption: the initiator's IP address is not known here.");
+    if (addressBound && !concreteAddress(this.remoteHeaders.get(EpAuthPacketHeader.IPAddress)))
+      return this.rejectEncryption("Address-bound encryption: the initiator did not state this node's IP address.");
+
     this.encryptionProvider = this.warehouse!.getEncryptionProvider(selected);
     const localOffered = (this.warehouse?.getEncryptionProviderNames() ?? []).filter(
       (n) => this.warehouse?.tryGetEncryptionProvider(n),
@@ -1297,6 +1322,10 @@ export class EpConnection extends NetworkConnection {
     localHeaders.set(EpAuthPacketHeader.SupportedCiphers, localOffered);
     localHeaders.set(EpAuthPacketHeader.CipherType, selected);
     localHeaders.set(EpAuthPacketHeader.CipherNonce, nonce);
+    if (observed) {
+      this.localHeaders.set(EpAuthPacketHeader.IPAddress, observed);
+      localHeaders.set(EpAuthPacketHeader.IPAddress, observed);
+    }
     return true;
   }
 
@@ -1314,6 +1343,11 @@ export class EpConnection extends NetworkConnection {
     const remoteNonce = this.remoteHeaders.get(EpAuthPacketHeader.CipherNonce);
     if (!(remoteNonce instanceof Uint8Array) || remoteNonce.length < 16 || remoteNonce.length > 64)
       return this.rejectEncryption("The responder did not supply a valid cipher nonce.");
+    if (
+      this.encryptionMode === EncryptionMode.EncryptWithSessionKeyAndAddress &&
+      !concreteAddress(this.remoteHeaders.get(EpAuthPacketHeader.IPAddress))
+    )
+      return this.rejectEncryption("Address-bound encryption: the responder did not state this side's IP address.");
 
     const provider = this.warehouse?.tryGetEncryptionProvider(selected);
     if (!provider) return this.rejectEncryption(`Encryption provider \`${selected}\` is not registered locally.`);
@@ -1357,6 +1391,12 @@ export class EpConnection extends NetworkConnection {
     );
     if (!initiatorNonce || !responderNonce) throw new Error("Missing negotiated cipher nonce.");
 
+    // Each side states the address it sees the other at, so the initiator's address is the one
+    // the responder stated, and both derive their keys from the same two (as in C#).
+    const addressBound = this.encryptionMode === EncryptionMode.EncryptWithSessionKeyAndAddress;
+    const stated = (headers: Map<EpAuthPacketHeader, unknown>): Uint8Array | null =>
+      addressBound ? concreteAddress(headers.get(EpAuthPacketHeader.IPAddress)) : null;
+
     const offeredProtocols = initiator
       ? this.offeredEncryptionProviders
       : asStringArray(this.remoteHeaders.get(EpAuthPacketHeader.SupportedCiphers));
@@ -1380,6 +1420,8 @@ export class EpConnection extends NetworkConnection {
       domain: initiator ? this.domain : String(this.remoteHeaders.get(EpAuthPacketHeader.Domain) ?? ""),
       initiatorNonce,
       responderNonce,
+      initiatorAddress: stated(initiator ? this.remoteHeaders : this.localHeaders),
+      responderAddress: stated(initiator ? this.localHeaders : this.remoteHeaders),
     };
 
     const attempt = this.encryptionAttempt;
@@ -8791,6 +8833,13 @@ function declaredAt(declared: Tru | undefined, member: number | null): Tru | und
   )
     return declared.subTypes[member];
   return undefined;
+}
+
+/** An IPv4 or IPv6 address in bytes that names a host; `null` for anything else, `0.0.0.0` included. */
+function concreteAddress(value: unknown): Uint8Array | null {
+  return value instanceof Uint8Array && (value.length === 4 || value.length === 16) && value.some((b) => b !== 0)
+    ? value
+    : null;
 }
 
 /** How a member names the place of a head in its errors: the argument, or a field or element of it. */

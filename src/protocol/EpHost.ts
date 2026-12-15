@@ -115,6 +115,7 @@ export class EpHost {
     connection.allowUnauthorized = this.allowUnauthorized;
     connection.authenticationTimeoutMs = this.authenticationTimeoutMs;
     connection.inlineTensorLimit = this.inlineTensorLimit;
+    connection.peerAddress = address;
     connection.startResponderHandshake(); // wait for the peer's Initialize
     connection.assign(socket);
     this.connections.add(connection);
