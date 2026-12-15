@@ -259,8 +259,10 @@ describe("cross-language tensors: TS client ↔ C# Esiur server", () => {
     const resource = probe as unknown as EpResource;
     const index = resource.typeDef.getPropertyByName("grid")!.index;
 
+    // The grid may look the same before the reset, so only its age tells that it has arrived.
+    const ageBefore = resource.getAge("grid");
     await probe.resetGrid(3);
-    await waitFor(() => probe.grid.shape[0] === 3 && floats(probe.grid)[4] === 4);
+    await waitFor(() => resource.getAge("grid") > ageBefore);
 
     const captured = captureNotifications(client);
     const before = probe.grid;
@@ -330,8 +332,10 @@ describe("cross-language tensors: TS client ↔ C# Esiur server", () => {
     const { client, probe } = await attach();
     const resource = probe as unknown as EpResource;
 
+    // The grid may look the same before the reset, so only its age tells that it has arrived.
+    const ageBefore = resource.getAge("grid");
     await probe.resetGrid(3);
-    await waitFor(() => probe.grid.shape[0] === 3 && floats(probe.grid)[4] === 4);
+    await waitFor(() => resource.getAge("grid") > ageBefore);
 
     const captured = captureNotifications(client);
     const held = probe.grid;
