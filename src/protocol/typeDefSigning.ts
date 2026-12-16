@@ -15,6 +15,8 @@ export function computeTypeDefSignature(
   kind: TypeDefKind,
   template: TypeDef,
   warehouse: Warehouse,
+  /** Whether the definition is one of another node, whose parent is not a type of this one. */
+  relayed = false,
 ): bigint {
   const info = typeDefInfoFromTypeDef(0n, kind, template);
   info.signature = undefined;
@@ -22,7 +24,9 @@ export function computeTypeDefSignature(
   if (info.parent !== undefined) {
     let parentName: string | undefined;
     try {
-      parentName = warehouse.getLocalTypeDefById(info.parent).name;
+      parentName = relayed
+        ? warehouse.relayedParentOf(template)?.name
+        : warehouse.getLocalTypeDefById(info.parent).name;
     } catch {
       /* a parent that cannot be named keeps no parent in the hash rather than an id */
     }

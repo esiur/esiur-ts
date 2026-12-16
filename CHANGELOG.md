@@ -23,6 +23,13 @@
   the annotations of a member as an untyped map, which C# does not read. They are now sent as
   `TypedMap<String, String>`, as .NET sends them. A C# node annotates every function, so a relay of
   one always met this.
+- **Fixed: records of another node did not pass a TypeScript relay.** A resource with a property that
+  held one could not be attached through the relay (`serialization for Object is not supported`),
+  and neither could such a record be an argument, a result, an event or an item of a stream. The
+  relay now writes a record it received as the type it arrived as. It gives the record and enum
+  types that a relayed definition refers to ids of its own, as it does for the resource, and answers
+  `TypeDefById` and `SyncTypeDefs` for them; until now they went out under the ids of the next node.
+  A received record can also be sent back where any value is declared. No message changes its form.
 - **Fixed: a TypeScript relay could run, or show, the wrong class.** The definition of a relayed
   resource carried the type id of the next node, which can be the id of a class of the relay. A
   `StaticCall` by it ran a function of that class, and a client that used both resources could take

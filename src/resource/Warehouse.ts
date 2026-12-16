@@ -86,6 +86,8 @@ export class Warehouse {
   private typeDefCounter = 0n;
   /** The ids this node gave the definitions of resources it relays ({@link relayedTypeDefId}). */
   private readonly relayedTypeDefIds = new WeakMap<TypeDef, bigint>();
+  /** The definitions of other nodes that have such an id, by it. */
+  private readonly relayedTypeDefs = new Map<bigint, WeakRef<RemoteTypeDef>>();
   /**
    * Remote definitions kept between connections: domain, then full class name. They are only
    * valid once the serving node has validated them (`SyncTypeDefs`, docs/typedef-sync.md),
@@ -566,6 +568,48 @@ export class Warehouse {
       this.relayedTypeDefIds.set(definition, id);
     }
     return id;
+  }
+
+  /**
+   * @internal The id this node gives a definition of another node that it passes on, such as the
+   * record type of a member of a resource it relays. The same as {@link relayedTypeDefId} of its
+   * template; peers may then ask for the definition by it.
+   */
+  relayTypeDef(typeDef: RemoteTypeDef): bigint {
+    const id = this.relayedTypeDefId(typeDef.template);
+    if (!this.relayedTypeDefs.has(id)) this.relayedTypeDefs.set(id, new WeakRef(typeDef));
+    return id;
+  }
+
+  /** @internal The definition of another node that {@link relayTypeDef} gave `id`. */
+  relayedTypeDefById(id: bigint): RemoteTypeDef | undefined {
+    const typeDef = this.relayedTypeDefs.get(id)?.deref();
+    // One that its node has changed since has another id here, so that peers fetch it again.
+    if (typeDef && this.relayedTypeDefIds.get(typeDef.template) === id) return typeDef;
+    this.relayedTypeDefs.delete(id);
+    return undefined;
+  }
+
+  /** @internal The definition this node passes on under `id`, of a relayed resource or any other. */
+  relayedDefinitionById(id: bigint): { kind: TypeDefKind; definition: TypeDef } | undefined {
+    const [resource] = this.relayedResourcesOf(id);
+    if (resource) return { kind: TypeDefKind.Resource, definition: resource.instance!.definition };
+    const typeDef = this.relayedTypeDefById(id);
+    return typeDef && { kind: typeDef.kind, definition: typeDef.template };
+  }
+
+  /**
+   * @internal The definition of the type that `definition`, one of another node, derives from.
+   * Undefined when this node has not received it: its id there names another type here, or none.
+   */
+  relayedParentOf(definition: TypeDef): RemoteTypeDef | undefined {
+    if (definition.parentTypeId === undefined) return undefined;
+    for (const byName of this.remoteTypeDefCache.values()) {
+      const all = [...byName.values()];
+      if (all.some((typeDef) => typeDef.template === definition))
+        return all.find((typeDef) => typeDef.id === definition.parentTypeId);
+    }
+    return undefined;
   }
 
   /** @internal The resources here whose definition has id `id` by {@link relayedTypeDefId}. */

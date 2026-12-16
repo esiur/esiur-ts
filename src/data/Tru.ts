@@ -739,6 +739,18 @@ async function resolveRemoteTypeDef(
 }
 
 /** A Tru referencing a registered type definition (record/enum/resource). */
+/**
+ * @internal What a connection says of a definition another node sent: whether it is one of this
+ * node's to the peer (a relayed type, `remote`) or the peer's own, and the id the peer knows it by.
+ */
+export interface TypeDefReferences {
+  typeDefReference(typeDef: ITypeDef): { id: bigint; remote: boolean };
+}
+
+function hasTypeDefReferences(connection: unknown): connection is TypeDefReferences {
+  return typeof (connection as Partial<TypeDefReferences> | null | undefined)?.typeDefReference === "function";
+}
+
 export class TruTypeDef extends Tru {
   readonly typeDef: ITypeDef;
 
@@ -757,17 +769,22 @@ export class TruTypeDef extends Tru {
       );
     }
 
-    const id = this.typeDef.id;
+    let id = this.typeDef.id;
     // The receiver reads LocalType as one of its own definitions and RemoteType as one of the
     // sender's, which it fetches (as esiur-dotnet does). So a definition of this node, sent
     // over a connection, is remote to the receiver. A definition received from the peer keeps
-    // LocalType with the peer's id. A well-known definition means the same to every receiver
+    // LocalType with the peer's id. One received from another node is sent on as this node's,
+    // under the id this node gave it. A well-known definition means the same to every receiver
     // and is always LocalType64.
-    const remote =
-      connection != null && this.typeDef instanceof LocalTypeDef && !isWellKnownTypeDefId(id);
-    const header = remote ? this.headerByte + 1 : this.headerByte;
+    let remote = false;
+    if (connection != null && !isWellKnownTypeDefId(id)) {
+      if (this.typeDef instanceof LocalTypeDef) remote = true;
+      else if (hasTypeDefReferences(connection)) ({ id, remote } = connection.typeDefReference(this.typeDef));
+    }
+    const identifier = localTypeIdentifier(id);
+    const header = ((this.nullable ? 0x80 : 0) | identifier) + (remote ? 1 : 0);
     let idBytes: Uint8Array;
-    switch (this.identifier) {
+    switch (identifier) {
       case TruIdentifier.LocalType8:
         idBytes = Uint8Array.of(Number(id & 0xffn));
         break;
@@ -785,7 +802,14 @@ export class TruTypeDef extends Tru {
   }
 
   override match(other: Tru): boolean {
-    return other instanceof TruTypeDef && other.typeDef.id === this.typeDef.id;
+    if (!(other instanceof TruTypeDef)) return false;
+    // Ids of different nodes collide, so the id alone does not say that two are one type.
+    return (
+      other.typeDef === this.typeDef ||
+      (other.typeDef.id === this.typeDef.id &&
+        other.typeDef.name === this.typeDef.name &&
+        other.typeDef instanceof LocalTypeDef === this.typeDef instanceof LocalTypeDef)
+    );
   }
 
   override toNullable(): TruTypeDef {

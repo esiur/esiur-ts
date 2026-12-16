@@ -13,9 +13,11 @@ import { castContained, isCastDeclaration } from "../data/TensorCast.js";
 import { merge } from "../data/DC.js";
 import { TruIdentifier } from "../data/TruIdentifier.js";
 import { Int64, UInt8, UInt32, UInt64 } from "../data/widths.js";
+import { receivedRecordType } from "../data/receivedRecords.js";
 import { wellKnownTypeDefByType, wireFieldNote } from "../data/wellKnown.js";
 import { TypedList } from "../data/descriptors.js";
 import type { ITypeDef } from "../data/types/ITypeDef.js";
+import { encodeDeclared } from "./declaredEncoding.js";
 import type { LocalTypeDef } from "./typedef.js";
 import type { Warehouse } from "./Warehouse.js";
 
@@ -125,6 +127,27 @@ export class DeclaredRecord {
   ) {}
 }
 
+/**
+ * A record of another node, to be written as the type it arrived as: a relay passes it on. Its
+ * lists and maps are typed as the definition declares them; a field that does not fit is written
+ * as it is, for the node that binds the record to judge.
+ */
+function receivedRecord(typeDef: ITypeDef, value: object): DeclaredRecord {
+  const bag = value as { [key: string]: unknown };
+  return new DeclaredRecord(
+    typeDef,
+    typeDef.properties.map((property) => {
+      const field = bag[property.name];
+      if (receivedRecordType(field)) return field;
+      try {
+        return encodeDeclared(property.valueType, field, () => `Field \`${property.name}\` of \`${typeDef.name}\``);
+      } catch {
+        return field;
+      }
+    }),
+  );
+}
+
 /** Compose a {@link DeclaredRecord} as a Typed TDU of its definition. */
 function declaredRecordCompose(value: DeclaredRecord, warehouse: unknown, connection: unknown): Tdu {
   const properties = value.typeDef.properties;
@@ -185,8 +208,12 @@ function composeRecord<P extends { name: string; valueType?: Tru }>(
 //  - decode: resolve a TypeDef id to its definition via the warehouse.
 registerComposer((value, warehouse, connection) => {
   if (value instanceof DeclaredRecord) return declaredRecordCompose(value, warehouse, connection);
+  const received = receivedRecordType(value);
+  if (received) return declaredRecordCompose(receivedRecord(received, value as object), warehouse, connection);
   return isRecord(value) ? recordCompose(value, warehouse as Warehouse, connection) : undefined;
 });
-registerTypeDefResolver((warehouse, id): ITypeDef =>
-  (warehouse as Warehouse).getLocalTypeDefById(id),
-);
+//    A peer refers to a type this node relays by the id this node gave it.
+registerTypeDefResolver((warehouse, id): ITypeDef => {
+  const own = warehouse as Warehouse;
+  return own.relayedTypeDefById?.(id) ?? own.getLocalTypeDefById(id);
+});

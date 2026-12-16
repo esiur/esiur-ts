@@ -164,6 +164,12 @@ A relay serves the definition of a resource it relays under an id it gave the ty
 next node's, which could name another class there. It reports that id in the attach and reattach
 replies, answers `TypeDefById` for it, and sends a `StaticCall` by it on to the next node.
 
+The same holds for every other type of the next node that a relayed definition or value refers to:
+the record or enum type of a member, the type of a record passed on, and the parent of a type. They
+go out as types of the relay, under its ids. A parent the relay has not received is left out. In
+`SyncTypeDefs` the relay confirms such a definition when the client holds it under the id and with the
+signature it has now, and reports any other as removed, so that the client fetches it again.
+
 ## Rebinding in place
 
 A definition update must be accepted even when compiled code (a generated proxy

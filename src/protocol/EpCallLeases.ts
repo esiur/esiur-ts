@@ -1,4 +1,5 @@
 import { copyWireNotes } from "../data/wellKnown.js";
+import { noteReceivedRecord, receivedRecordType } from "../data/receivedRecords.js";
 import { LeaseRef } from "../data/LeaseRef.js";
 import { RaggedTensor } from "../data/RaggedTensor.js";
 import { Tensor } from "../data/Tensor.js";
@@ -74,8 +75,9 @@ export function leasePositions(
     };
   }
 
-  if (isRecord(value)) {
-    const names = fieldsOf(value);
+  const received = receivedRecordType(value);
+  if (received || isRecord(value)) {
+    const names = fieldsOf(value as object);
     if (!names) return NONE(value);
     const bag = value as unknown as { [name: string]: unknown };
     const fields = names.map((name) => {
@@ -97,7 +99,8 @@ export function leasePositions(
             configurable: true,
           });
         // A relayed built-in record keeps the fields that arrived outside their declaration.
-        copyWireNotes(value, copy);
+        copyWireNotes(value as object, copy);
+        if (received) noteReceivedRecord(copy, received);
         return copy;
       },
     };

@@ -1,3 +1,4 @@
+import { noteReceivedRecord } from "../data/receivedRecords.js";
 import { parseAsync, parseSync } from "../data/Codec.js";
 import * as DC from "../data/DC.js";
 import { Tru, type RemoteTypeDefResolver, type Tru as TruType } from "../data/Tru.js";
@@ -407,7 +408,9 @@ export class RemoteTypeDef implements ITypeDef {
   }
 
   createInstance(): object {
-    return {};
+    const instance = {};
+    if (this._kind === TypeDefKind.Record) noteReceivedRecord(instance, this);
+    return instance;
   }
 
   setProperty(instance: object, name: string, value: unknown): void {

@@ -69,6 +69,15 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         return;
     }
 
+    // Records only, through a relay of another port.
+    if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "records")
+    {
+        await RecordClient.RunAsync(connection);
+        connection.Destroy();
+        await clientWarehouse.Close();
+        return;
+    }
+
     // Static functions only, through a relay of another port.
     if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "static")
     {
@@ -244,6 +253,7 @@ ragged.Instance.Managers.Add(allowPropertySet);
 // Call deadlines: interop/deadline.test.ts.
 await wh.Put("sys/deadline", new DeadlineProbe());
 await wh.Put("sys/static", new StaticProbe());
+await wh.Put("sys/records", new RecordProbe());
 // A connection that dies without closing: interop/keep-alive.test.ts.
 await wh.Put("sys/alive", new KeepAliveProbe());
 // A model served behind a batcher, and its status: docs/serving.md, ServingProbe.cs.

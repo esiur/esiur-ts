@@ -105,6 +105,7 @@ import {
   validateQuantizedReceived,
   validateQuantizedValue,
 } from "../resource/QuantizedTensor.js";
+import { receivedRecordType } from "../data/receivedRecords.js";
 import { TensorDeclarationError, castToDeclared, declaredMember, isCastDeclaration } from "../data/TensorCast.js";
 import { Tensor } from "../data/Tensor.js";
 import { TensorHead } from "../data/TensorHead.js";
@@ -2281,6 +2282,8 @@ export class EpConnection extends NetworkConnection {
 
   /** The fields of a record as it is composed, for finding the tensors among them. */
   private readonly recordFields = (record: object): readonly string[] | null => {
+    const received = receivedRecordType(record);
+    if (received) return received.properties.map((property) => property.name);
     // A well-known record is known without a warehouse, so a client without one leases a large
     // `Values` of a QuantizedTensor.
     const builtIn = wellKnownTypeDefByType(record.constructor);
@@ -5411,6 +5414,16 @@ export class EpConnection extends NetworkConnection {
           removed.push(id);
           continue;
         }
+        // A relayed definition is known by the id this node gave it; only the one the client holds
+        // is confirmed, and a changed one is fetched again.
+        const relayed = this.warehouse.relayedDefinitionById(id);
+        if (
+          relayed?.definition.className === name &&
+          this.isTypeDefViewAllowed() &&
+          computeTypeDefSignature(relayed.kind, relayed.definition, this.warehouse, true) === signature
+        )
+          continue;
+
         const served = this.warehouse.getLocalTypeDefByName(name);
         if (!(served instanceof LocalTypeDef) || !this.isTypeDefViewAllowed()) {
           removed.push(id);
@@ -5539,14 +5552,16 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    let local: ITypeDef;
+    // A record, an enum or another type that a relayed definition or value refers to.
+    const foreign = this.warehouse.relayedTypeDefById(id);
+    let local: ITypeDef | undefined;
     try {
-      local = this.warehouse.getLocalTypeDefById(id);
+      local = foreign ?? this.warehouse.getLocalTypeDefById(id);
     } catch {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.TypeDefNotFound);
       return;
     }
-    if (!(local instanceof LocalTypeDef)) {
+    if (!foreign && !(local instanceof LocalTypeDef)) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.TypeDefNotFound);
       return;
     }
@@ -5563,8 +5578,17 @@ export class EpConnection extends NetworkConnection {
     )
       return;
 
-    const info = typeDefInfoFromTypeDef(local.id, local.kind, local.template);
-    info.signature = localTypeDefSignature(local, this.warehouse);
+    if (foreign) {
+      this.sendReply(
+        EpPacketReply.Completed,
+        callbackId,
+        this.relayedTypeDefPayload(id, foreign.kind, foreign.template),
+      );
+      return;
+    }
+    const served = local as LocalTypeDef;
+    const info = typeDefInfoFromTypeDef(served.id, served.kind, served.template);
+    info.signature = localTypeDefSignature(served, this.warehouse);
     this.sendReply(EpPacketReply.Completed, callbackId, compose(info, this.warehouse, this));
   }
 
@@ -5600,13 +5624,49 @@ export class EpConnection extends NetworkConnection {
 
     const warehouse = this.warehouse!;
     const { definition } = resource.instance!;
-    const kind =
-      resource instanceof EpResource
-        ? TypeDefKind.Resource
-        : warehouse.getLocalTypeDefByType(resource.constructor).kind;
+    if (resource instanceof EpResource) {
+      this.sendReply(
+        EpPacketReply.Completed,
+        callbackId,
+        this.relayedTypeDefPayload(this.reportedTypeDefId(resource), TypeDefKind.Resource, definition),
+      );
+      return;
+    }
+    const { kind } = warehouse.getLocalTypeDefByType(resource.constructor);
     const info = typeDefInfoFromTypeDef(this.reportedTypeDefId(resource), kind, definition);
     info.signature = computeTypeDefSignature(kind, definition, warehouse);
     this.sendReply(EpPacketReply.Completed, callbackId, compose(info, this.warehouse, this));
+  }
+
+  /**
+   * A definition of another node as this one serves it: under `id`, which this node gave it. Its
+   * parent too goes out under an id of this node, or not at all when this node has not received
+   * it: the next node's id would name another type here (dotnet's `ServedParentId`).
+   */
+  private relayedTypeDefPayload(id: bigint, kind: TypeDefKind, definition: TypeDef): Uint8Array {
+    const warehouse = this.warehouse!;
+    const info = typeDefInfoFromTypeDef(id, kind, definition);
+    const parent = warehouse.relayedParentOf(definition);
+    info.parent = parent && warehouse.relayTypeDef(parent);
+    info.signature = computeTypeDefSignature(kind, definition, warehouse, true);
+    return compose(info, warehouse, this);
+  }
+
+  /**
+   * @internal How a reference to `typeDef`, a definition another node sent, is written to this
+   * peer: by the peer's own id when it is the peer's definition, and otherwise as a type of this
+   * node, which relays it, under the id this node gave it.
+   */
+  typeDefReference(typeDef: ITypeDef): { id: bigint; remote: boolean } {
+    const { id } = typeDef;
+    if (!(typeDef instanceof RemoteTypeDef) || !this.warehouse) return { id, remote: false };
+    if (this.cachedTypeDefs.get(id) === typeDef || this.neededTypeDefs.get(id) === typeDef)
+      return { id, remote: false };
+    // The peer has the very same type, such as the one it sent on an earlier connection.
+    if (typeDef.signature !== 0n)
+      for (const own of this.cachedTypeDefs.values())
+        if (own.signature === typeDef.signature && own.name === typeDef.name) return { id: own.id, remote: false };
+    return { id: this.warehouse.relayTypeDef(typeDef), remote: true };
   }
 
   /** Server handler: batch name -> id lookup. Misses are skipped, not errored. */
