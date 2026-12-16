@@ -33,5 +33,5 @@ export class MemberDefInfo extends IndexedStructure {
   @Index(0x2d) warnings: string[] | undefined;
   @Index(0x2e) relatedMembers: number[] | undefined;
   @Index(0x2f) deprecationMessage: string | undefined;
-  @Index(0x30) annotations: Map<string, string> | undefined;
+  @Index(0x30, t.map(t.string, t.string)) annotations: Map<string, string> | undefined;
 }

@@ -1,10 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { compose, parseAsync } from "../../src/data/Codec.js";
+import { FunctionDefInfo } from "../../src/data/types/FunctionDefInfo.js";
 import { TypeDefInfo } from "../../src/data/types/TypeDefInfo.js";
 import { TypeDefKind } from "../../src/data/types/ITypeDef.js";
 import { RemoteTypeDef } from "../../src/protocol/RemoteTypeDef.js";
 
 describe("RemoteTypeDef indexed metadata", () => {
+  it("writes the annotations of a member as a typed map of strings, which a C# peer can read", () => {
+    const info = new FunctionDefInfo();
+    info.annotations = new Map([["a", "b"]]);
+    const hex = Buffer.from(compose(info)).toString("hex");
+    // TypedMap<String, String>, as the C# node writes it, and not the untyped Map (0x4e).
+    expect(hex).toContain("511212");
+    expect(hex).not.toContain("4e");
+  });
+
   it("preserves and qualifies all top-level TypeDefInfo metadata", async () => {
     const info = new TypeDefInfo();
     info.id = 17n;

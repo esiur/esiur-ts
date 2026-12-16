@@ -19,6 +19,10 @@
   type id 0 for it, and the client failed with `TypeDefNotFound`. The relay now gives the type an id
   of its own, reports it, and answers `TypeDefById` for it, as a C# relay does. No message changes
   its form.
+- **Fixed: a C# client could not read a definition with annotated members.** A TypeScript node sent
+  the annotations of a member as an untyped map, which C# does not read. They are now sent as
+  `TypedMap<String, String>`, as .NET sends them. A C# node annotates every function, so a relay of
+  one always met this.
 - **Fixed: a TypeScript relay could run, or show, the wrong class.** The definition of a relayed
   resource carried the type id of the next node, which can be the id of a class of the relay. A
   `StaticCall` by it ran a function of that class, and a client that used both resources could take
