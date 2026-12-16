@@ -1,14 +1,33 @@
 # Release notes
 
-## Unreleased
+## 4.0.0-preview.2 (2026-12-16)
 
+Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, React
+bindings over a connection with a state, and connections that notice when their peer is gone. The
+wire encoding is meant to be the one of 4.0.0. "Migration notes" at the end of this section says
+what an application has to change.
+
+- **A stream function called by name returns an `AsyncStreamReply`.** `proxy.Numbers(4)`,
+  `call("Numbers", 4)` and `callWith("Numbers", [4], options)` on a remote proxy returned a plain
+  `AsyncReply`, so `for await` over one threw "not async iterable" and only `invokeStream` by index
+  worked. The declared type of `call` and `callWith` stays `AsyncReply<T>`, of which
+  `AsyncStreamReply<T>` is a subtype: cast it to iterate. `invoke(index, ...)` is unchanged, and
+  there is no wire change. Awaiting such a call does what it did: it gives no items, resolves with
+  `undefined` when a push stream ends, and waits for ever for a pull stream that nobody pulls. What
+  changes for code that read a push stream with `.chunk()` alone: the reply now also keeps the items
+  for an iteration, so use `for await` for a long one, or `invoke(index, ...)` to keep none.
+- **Streams work through a relay** (`docs/call-deadline.md`, "Streams through a relay"). A call of a
+  stream function of a relayed resource was answered `NotSupported`. The relay now passes the items,
+  the end and an error of the next node on as they come, and `PullStream`, `HaltExecution`,
+  `ResumeExecution` and `TerminateExecution` to it. `EpResource.invokeStream` is new, the stream
+  form of `invoke`.
 - **A static function can be called by name.** `proxy.twice(3)`, `call("twice", 3)` and
   `callWith("twice", [3], options)` on a remote proxy failed on a TypeScript node with
   `TypeError: resource[ft.name] is not a function`. They now send `StaticCall` with the id of the
   type, as the .NET proxy does. No message changes its form.
-  - A TypeScript relay up to 4.0.0-preview.2 reports no id for a type it relays; a resource of one
+  - A TypeScript relay of 4.0.0-preview.1 reports no id for a type it relays; a resource of one
     gets `InvokeFunction`.
-  - A C# relay up to 4.0.0-preview.2 answers `StaticCall` for a type it relays with
+  - A C# relay of 4.0.0-preview.1 answers `StaticCall` for a type it relays with
     `MethodNotFound`; a later one sends the call on. With the older one call the function by index:
     `resource.invoke(index, args)`, or `invokeStream` for one that streams.
 - **New: `connection.staticStreamCall(streamMode, typeId, index, ...args)`** and
@@ -37,28 +56,6 @@
   streams included; the managers of the relayed resource judge it.
 - **A TypeScript node takes `InvokeFunction` for a static function**, as a C# node does, so
   `invoke(index, args)` works for one, also through a relay.
-
-## 4.0.0-preview.2 (2026-12-16)
-
-Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, React
-bindings over a connection with a state, and connections that notice when their peer is gone. The
-wire encoding is meant to be the one of 4.0.0. "Migration notes" at the end of this section says
-what an application has to change.
-
-- **A stream function called by name returns an `AsyncStreamReply`.** `proxy.Numbers(4)`,
-  `call("Numbers", 4)` and `callWith("Numbers", [4], options)` on a remote proxy returned a plain
-  `AsyncReply`, so `for await` over one threw "not async iterable" and only `invokeStream` by index
-  worked. The declared type of `call` and `callWith` stays `AsyncReply<T>`, of which
-  `AsyncStreamReply<T>` is a subtype: cast it to iterate. `invoke(index, ...)` is unchanged, and
-  there is no wire change. Awaiting such a call does what it did: it gives no items, resolves with
-  `undefined` when a push stream ends, and waits for ever for a pull stream that nobody pulls. What
-  changes for code that read a push stream with `.chunk()` alone: the reply now also keeps the items
-  for an iteration, so use `for await` for a long one, or `invoke(index, ...)` to keep none.
-- **Streams work through a relay** (`docs/call-deadline.md`, "Streams through a relay"). A call of a
-  stream function of a relayed resource was answered `NotSupported`. The relay now passes the items,
-  the end and an error of the next node on as they come, and `PullStream`, `HaltExecution`,
-  `ResumeExecution` and `TerminateExecution` to it. `EpResource.invokeStream` is new, the stream
-  form of `invoke`.
 - **A rate-controlled request is answered `RateLimitExceeded` (41), as the C# node answers it**,
   instead of `InvokeDenied` (8) or the denial code of the request. **A connection that is denied too
   often is closed**: five denials within 60 s by default, set with

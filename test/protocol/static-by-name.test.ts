@@ -237,7 +237,7 @@ describe("a static function called by name", () => {
   });
 });
 
-describe("a relay that reports type id 0, as one up to 4.0.0-preview.2 does", () => {
+describe("a relay that reports type id 0, as one of 4.0.0-preview.1 does", () => {
   it("gets a static function called by name through the resource", async () => {
     const { proxy, sent } = await relayed(true);
     expect(await proxy.twice(4)).toBe(8);
