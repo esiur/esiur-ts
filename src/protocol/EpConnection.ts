@@ -5589,13 +5589,13 @@ export class EpConnection extends NetworkConnection {
       return;
 
     // A relayed EpResource has no LocalTypeDef registration of its own on
-    // this warehouse — forward the id the upstream connection originally
-    // assigned this type (mirrors dotnet's RemoteTypeDef, which inherits
-    // TypeDef.Id and is composed unchanged when relayed onward).
+    // this warehouse. Its definition goes out under an id this node gives it,
+    // never the next node's, which can name another class here (dotnet's
+    // RemoteTypeDef.ServedId).
     let id: bigint;
     let kind: TypeDefKind;
     if (resource instanceof EpResource) {
-      id = resource.typeDefId ?? 0n;
+      id = this.warehouse.relayedTypeDefId(resource.instance.definition);
       kind = TypeDefKind.Resource;
     } else {
       const local = this.warehouse.getLocalTypeDefByType(resource.constructor);
@@ -6402,7 +6402,24 @@ export class EpConnection extends NetworkConnection {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.MethodNotFound);
       return false;
     }
+    return this.serveResourceCall(callbackId, resource, ft, read, session, deadline);
+  }
 
+  /**
+   * Serves a call that has been read, of function `ft` of `resource`: here, or at the next node for
+   * a relayed resource.
+   *
+   * @returns whether the call was bound, and ends with its `ServedCall`
+   */
+  private async serveResourceCall(
+    callbackId: number,
+    resource: IResource,
+    ft: FunctionTemplate,
+    read: CallRequestRead,
+    session: object,
+    deadline: ServedDeadline,
+  ): Promise<boolean> {
+    const { index } = ft;
     if (
       !(await this.tryApplyManagers(
         ft,
@@ -6461,7 +6478,7 @@ export class EpConnection extends NetworkConnection {
       else {
         const values = withInvocationContext(ft, args, deadline);
         // A static function is a member of the class; a C# node takes it through a resource too.
-        const local = ft.isStatic ? this.warehouse.getLocalTypeDefByType(resource.constructor) : null;
+        const local = ft.isStatic ? this.warehouse!.getLocalTypeDefByType(resource.constructor) : null;
         result =
           local instanceof LocalTypeDef
             ? local.invokeStaticFunction(ft.name, values)
@@ -7342,6 +7359,17 @@ export class EpConnection extends NetworkConnection {
     const typeId = asBigInt(read.target[0]);
     const index = memberIndexFromWire(read.target[1]);
 
+    // A type of another node that this one relays: its static functions run there.
+    const remote = this.relayedResourceOf(typeId);
+    if (remote) {
+      const relayed = remote.instance!.definition.getFunctionByIndex(index);
+      if (!relayed?.isStatic) {
+        this.sendError(ErrorType.Management, callbackId, ExceptionCode.MethodNotFound);
+        return false;
+      }
+      return this.serveResourceCall(callbackId, remote, relayed, read, session, deadline);
+    }
+
     let local: ITypeDef;
     try {
       local = this.warehouse.getLocalTypeDefById(typeId);
@@ -7393,6 +7421,21 @@ export class EpConnection extends NetworkConnection {
 
     this.replyWithFunctionResult(callbackId, ft, result, bound.call);
     return true;
+  }
+
+  /**
+   * The resource through which a `StaticCall` for a type of another node is sent on. Its managers
+   * decide, as they do for an `InvokeFunction` of the same function: one the caller is attached to
+   * when there is one, which is where it has the type id from, and one that is connected before
+   * one that is not.
+   */
+  private relayedResourceOf(typeId: bigint): EpResource | undefined {
+    const rank = (resource: EpResource): number =>
+      (this.subscriptions.has(resource.instance!.id) ? 2 : 0) + (resource.connection.isConnected ? 1 : 0);
+    let best: EpResource | undefined;
+    for (const resource of this.warehouse!.relayedResourcesOf(typeId))
+      if (resource instanceof EpResource && (!best || rank(resource) > rank(best))) best = resource;
+    return best;
   }
 
   /** Server handler: resolve the resource and set a property by index. */

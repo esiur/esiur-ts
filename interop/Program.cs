@@ -69,6 +69,15 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         return;
     }
 
+    // Static functions only, through a relay of another port.
+    if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "static")
+    {
+        await StaticClient.RunAsync(connection);
+        connection.Destroy();
+        await clientWarehouse.Close();
+        return;
+    }
+
     // Leased arguments and results only, against a node of another port.
     if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "lease")
     {

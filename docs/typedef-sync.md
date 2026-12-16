@@ -158,8 +158,9 @@ cache was validated attaches a resource of a cached type with no definition requ
 is downloaded once however many resources of it are attached. The definition is requested through
 the resource (`TypeDefByResourceId`) when the node does not serve the type by id: when it refuses
 the by-id request, or when it reports type id 0 in the attach and reattach replies, which a
-TypeScript node does for a resource it relays because that resource has no type id of the node's
-own.
+TypeScript node does for a resource it relays. The definition that node then answers carries an id
+it gave the type itself, never the next node's, which could name another class there. A `StaticCall`
+by that id is sent on to the next node.
 
 ## Rebinding in place
 

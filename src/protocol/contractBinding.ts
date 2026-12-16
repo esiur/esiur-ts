@@ -66,9 +66,9 @@ export function adaptContract(contract: TypeDef, current: TypeDef): TypeDef {
 }
 
 /**
- * @internal Whether the node attached a resource under type id 0: a TypeScript relay, which has no
- * id of its own for the type. `typeDefId` is then the id the next node gave it and may name
- * another class at the relay, so nothing is asked of the relay by it. A symbol, so that it cannot
- * shadow a remote member on the proxy.
+ * @internal Whether the node attached a resource under type id 0: a TypeScript relay. Up to
+ * 4.0.0-preview.2 `typeDefId` is then the id the next node gave the type and may name another class
+ * at the relay, so no static call is sent by it. A symbol, so that it cannot shadow a remote member
+ * on the proxy.
  */
 export const typeIdOfNextNode: unique symbol = Symbol("typeIdOfNextNode");

@@ -13,6 +13,7 @@ import { Export } from "../../src/resource/decorators.js";
 import { Resource } from "../../src/resource/Resource.js";
 import { Warehouse } from "../../src/resource/Warehouse.js";
 import type { IPermissionsManager } from "../../src/security/permissions/IPermissionsManager.js";
+import { ActionType } from "../../src/security/permissions/ActionType.js";
 import { Ruling } from "../../src/security/permissions/Ruling.js";
 import { MemoryStore } from "../../src/stores/MemoryStore.js";
 
@@ -78,8 +79,9 @@ class Other extends Resource {
 class AllowAll implements IPermissionsManager {
   readonly managerCategory = "permissions" as const;
   readonly settings = undefined;
-  applicable(): Ruling {
-    return Ruling.Allowed;
+  refused: unknown;
+  applicable(resource: unknown, _session: unknown, action: ActionType): Ruling {
+    return action === ActionType.Execute && resource != null && resource === this.refused ? Ruling.Denied : Ruling.Allowed;
   }
   initialize(): boolean {
     return true;
@@ -145,7 +147,7 @@ async function relayed() {
 
   const client = await connect(relay);
   const proxy = (await client.get("sys/relay")) as Proxy;
-  return { proxy, sent: record(client) };
+  return { client, proxy, relay, origin, upstream, sent: record(client), forwarded: record(upstream) };
 }
 
 async function all<T>(stream: AsyncIterable<T>): Promise<T[]> {
@@ -266,5 +268,53 @@ describe("staticStreamCall", () => {
     expect(await (stream as AsyncIterable<unknown>)[Symbol.asyncIterator]().next()).toEqual({ done: false, value: 0 });
     await (stream.terminate() as AsyncReply);
     await expect.poll(() => ended).toBe(before + 2);
+  });
+});
+
+describe("a StaticCall by the type id a relay gives", () => {
+  it("runs the function at the origin, not the one of a class of the relay", async () => {
+    const { client, proxy, relay, forwarded } = await relayed();
+    const index = (name: string): number => proxy.typeDef.getFunctionByName(name)!.index;
+    // What a C# client sends: the id in the definition it was given.
+    expect(await client.staticCall(proxy.typeDefId!, index("twice"), 4)).toBe(8);
+    expect(await all(client.staticStreamCall(StreamMode.Pull, proxy.typeDefId!, index("numbers"), 3))).toEqual([0, 1, 2]);
+    expect(forwarded).toHaveLength(2);
+    expect(relay.getLocalTypeDefByType(Other).id).not.toBe(proxy.typeDefId);
+  });
+
+  it("keeps the relayed type apart from the class of the relay with the origin's id", async () => {
+    const { client, relay, proxy } = await relayed();
+    await relay.put("sys/other", new Other());
+    const other = (await client.get("sys/other")) as Proxy;
+    expect(other.typeDef.className).toBe("Other");
+    expect(await other.a(1)).toBe(-1);
+    expect(proxy.typeDef.className).toBe("Statics");
+    expect(await proxy.twice(4)).toBe(8);
+  });
+
+  it("is refused for a function of the instance", async () => {
+    const { client, proxy, forwarded } = await relayed();
+    const index = proxy.typeDef.getFunctionByName("plain")!.index;
+    await expect(client.staticCall(proxy.typeDefId!, index, 1)).rejects.toMatchObject({
+      code: ExceptionCode.MethodNotFound,
+    });
+    expect(forwarded).toEqual([]);
+  });
+
+  it("is judged by the managers of the relayed resource the caller is attached to", async () => {
+    const { client, proxy, relay, upstream, origin, forwarded } = await relayed();
+    const index = proxy.typeDef.getFunctionByName("twice")!.index;
+    await origin.put("sys/second", new Statics());
+    const second = (await upstream.get("sys/second")) as EpResource;
+    await relay.put("sys/second", upstream.getAttachedResource(second.instanceId)!);
+
+    const permissions = relay.tryGetManager<AllowAll>(AllowAll)!;
+    permissions.refused = await relay.query("sys/relay");
+    await expect(client.staticCall(proxy.typeDefId!, index, 4)).rejects.toMatchObject({
+      code: ExceptionCode.InvokeDenied,
+    });
+    expect(forwarded).toEqual([]);
+    permissions.refused = await relay.query("sys/second");
+    expect(await client.staticCall(proxy.typeDefId!, index, 4)).toBe(8);
   });
 });

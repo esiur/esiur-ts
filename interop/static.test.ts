@@ -1,9 +1,15 @@
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { AsyncStreamReply } from "../src/core/AsyncStreamReply.js";
+import { t } from "../src/data/descriptors.js";
 import { StreamMode } from "../src/data/types/StreamMode.js";
 import { EpConnection } from "../src/protocol/EpConnection.js";
 import type { EpResource } from "../src/protocol/EpResource.js";
 import { EpServer } from "../src/protocol/EpServer.js";
+import { Export } from "../src/resource/decorators.js";
+import { Resource } from "../src/resource/Resource.js";
 import { Warehouse } from "../src/resource/Warehouse.js";
 import type { IPermissionsManager } from "../src/security/permissions/IPermissionsManager.js";
 import { Ruling } from "../src/security/permissions/Ruling.js";
@@ -20,6 +26,21 @@ class AllowAll implements IPermissionsManager {
     return true;
   }
 }
+
+/** Has at the relay the type id that StaticProbe has at the C# node, and functions at its indexes. */
+class Other extends Resource {
+  @Export(t.i32, [t.i32]) static a(): number {
+    return -1;
+  }
+  @Export(t.i32, [t.i32]) static b(): number {
+    return -1;
+  }
+  @Export(t.i32, [t.i32]) static c(): number {
+    return -1;
+  }
+}
+
+const execFileAsync = promisify(execFile);
 
 type Proxy = EpResource & Record<string, (...args: unknown[]) => unknown>;
 
@@ -70,7 +91,8 @@ describe("static functions of a C# node", () => {
     expect(await all(probe.invokeStream(index("Count"), [3], StreamMode.Pull))).toEqual([1, 2, 3]);
   });
 
-  it("are called by name through a TypeScript relay", async () => {
+  /** A TypeScript node that relays sys/static as sys/relay. */
+  async function relay(): Promise<{ address: string; warehouse: Warehouse; typeId: bigint }> {
     const warehouse = new Warehouse();
     warehouse.registerManager(new AllowAll(), true);
     await warehouse.put("sys", new MemoryStore());
@@ -83,7 +105,26 @@ describe("static functions of a C# node", () => {
     const server = await EpServer.listen({ port: 0, warehouse });
     cleanup.push(() => server.close());
 
-    const client = await connect(`ws://127.0.0.1:${server.port}`);
+    return { address: `ws://127.0.0.1:${server.port}`, warehouse, typeId: held.typeDefId! };
+  }
+
+  it("are called by name through a TypeScript relay", async () => {
+    const client = await connect((await relay()).address);
     await byName((await client.get("sys/relay")) as Proxy);
   });
+
+  it("are called by a C# client through a TypeScript relay that uses the type id for another class", async () => {
+    const { address, warehouse, typeId } = await relay();
+    for (let id = warehouse.getLocalTypeDefByType(class Filler extends Resource {}).id + 1n; id < typeId; id++)
+      warehouse.getLocalTypeDefByType(class Filler extends Resource {});
+    expect(warehouse.getLocalTypeDefByType(Other).id).toBe(typeId);
+    await warehouse.put("sys/other", new Other());
+
+    const assembly = fileURLToPath(new URL("./bin/Release/net10.0/InteropServer.dll", import.meta.url));
+    const { stdout } = await execFileAsync("dotnet", [assembly], {
+      env: { ...process.env, ESIUR_INTEROP_CLIENT_ENDPOINT: address, ESIUR_INTEROP_CLIENT_MODE: "static" },
+      timeout: 15_000,
+    });
+    expect(stdout).toContain("ESIUR-DOTNET-STATIC-OK");
+  }, 20_000);
 });

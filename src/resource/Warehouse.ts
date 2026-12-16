@@ -84,6 +84,8 @@ export class Warehouse {
   private readonly typeDefsByCtor = new Map<Function, ITypeDef>();
   private readonly typeDefsByEnum = new Map<EnumType, ITypeDef>();
   private typeDefCounter = 0n;
+  /** The ids this node gave the definitions of resources it relays ({@link relayedTypeDefId}). */
+  private readonly relayedTypeDefIds = new WeakMap<TypeDef, bigint>();
   /**
    * Remote definitions kept between connections: domain, then full class name. They are only
    * valid once the serving node has validated them (`SyncTypeDefs`, docs/typedef-sync.md),
@@ -550,6 +552,28 @@ export class Warehouse {
     this.typeDefs.set(id, typeDef);
     this.typeDefsByEnum.set(enumType, typeDef);
     return typeDef;
+  }
+
+  /**
+   * @internal The id under which this node serves the definition of a resource it relays. The id
+   * the definition came with belongs to the id space of the next node and can name another class
+   * here, so one is given from this node's own, where it names nothing else.
+   */
+  relayedTypeDefId(definition: TypeDef): bigint {
+    let id = this.relayedTypeDefIds.get(definition);
+    if (id === undefined) {
+      id = ++this.typeDefCounter;
+      this.relayedTypeDefIds.set(definition, id);
+    }
+    return id;
+  }
+
+  /** @internal The resources here whose definition has id `id` by {@link relayedTypeDefId}. */
+  relayedResourcesOf(id: bigint): IResource[] {
+    return [...this.resources.values()].filter((resource) => {
+      const definition = resource.instance?.definition;
+      return definition !== undefined && this.relayedTypeDefIds.get(definition) === id;
+    });
   }
 
   /** @internal Remember a remote definition for later connections to the same domain. */

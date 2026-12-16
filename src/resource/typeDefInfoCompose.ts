@@ -25,8 +25,8 @@ import type {
  * {@link TypeDef} surface (port of C# `TypeDefInfo.FromTypeDef`). `id`/`kind`
  * are supplied separately since ts's structural `TypeDef` (unlike dotnet's
  * richer class) carries no id of its own — callers pass the id a
- * `LocalTypeDef` was registered under, or (when relaying) the id assigned by
- * the upstream connection that originally described the type.
+ * `LocalTypeDef` was registered under, or (when relaying) the id this node
+ * gave the definition (`Warehouse.relayedTypeDefId`).
  *
  * The template classes intentionally mirror dotnet's `TypeDefInfo` metadata
  * and flag surface so a TypeScript host can describe the same contract as a

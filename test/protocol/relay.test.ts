@@ -90,8 +90,7 @@ describe("EpResource as IResource — relay through a third node", () => {
     // supplied here — this is the harder case: the resource behind
     // "sys/relay" is a *relayed* EpResource with no LocalTypeDef of its own
     // on B, so B's attach reply reports type id 0 and C asks for the
-    // definition through the resource (the typeDefId-forwarding path in
-    // epRequestTypeDefByResourceId).
+    // definition through the resource (epRequestTypeDefByResourceId).
     const connectionToB = await EpConnection.connect(`ws://127.0.0.1:${serverB.port}`);
     const viaC = (await connectionToB.get("sys/relay")) as unknown as RelayProxy;
     const attachedAt = viaC.cursor;
