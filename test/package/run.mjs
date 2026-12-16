@@ -276,7 +276,8 @@ try {
       rollupOptions: { external: ["ws"] },
     },
   });
-  const web = readdirSync(join(consumer, "dist-web")).find((name) => name.endsWith(".js"));
+  // By name: Vite also writes a chunk for Node's built-in modules, which Linux lists first.
+  const web = "web.js";
   const bundle = readFileSync(join(consumer, "dist-web", web), "utf8");
   step(`  ${web}: ${bundle.length} bytes`);
   check(bundle.includes('"metadata"') && bundle.includes("Symbol.metadata"), "Vite browser bundle: the Symbol.metadata shim was tree-shaken away");
