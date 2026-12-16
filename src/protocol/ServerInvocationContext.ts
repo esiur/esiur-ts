@@ -1,4 +1,5 @@
 import { StreamMode } from "../data/types/StreamMode.js";
+import type { AsyncStreamReply } from "../core/AsyncStreamReply.js";
 import type { FunctionTemplate } from "../resource/template.js";
 import type { ServedDeadline } from "./CallDeadline.js";
 
@@ -147,6 +148,44 @@ export class ServerInvocationContext {
 
   private async waitWhileHalted(): Promise<void> {
     while (this.halted && !this.ended) await this.resumeDeferred?.promise;
+  }
+}
+
+/**
+ * The execution of a stream that a relay passes on (docs/call-deadline.md, "Streams through a
+ * relay"). It has no source: what the caller asks of it is asked of the next node.
+ */
+export class RelayedInvocationContext {
+  private terminated = false;
+  private finished = false;
+
+  constructor(
+    readonly upstream: AsyncStreamReply,
+    readonly streamMode: StreamMode,
+    private readonly deadline: ServedDeadline | null,
+    /** Runs once the stream has ended, however. */
+    private readonly ended: () => void,
+  ) {}
+
+  /** Whether something other than the next node ended the stream, and has answered its call. */
+  get isTerminated(): boolean {
+    this.deadline?.check();
+    return this.terminated;
+  }
+
+  /** The stream ended at the next node. */
+  finish(): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.ended();
+  }
+
+  /** Stop the stream at the next node, whose answer is not waited for. */
+  async terminate(): Promise<void> {
+    if (this.finished) return;
+    this.terminated = true;
+    this.finish();
+    this.upstream.terminate();
   }
 }
 

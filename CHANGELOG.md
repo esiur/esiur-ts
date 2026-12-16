@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Streams work through a relay** (`docs/call-deadline.md`, "Streams through a relay"). A call of a
+  stream function of a relayed resource was answered `NotSupported`. The relay now passes the items,
+  the end and an error of the next node on as they come, and `PullStream`, `HaltExecution`,
+  `ResumeExecution` and `TerminateExecution` to it. `EpResource.invokeStream` is new, the stream
+  form of `invoke`.
+- **A rate-controlled request is answered `RateLimitExceeded` (41), as the C# node answers it**,
+  instead of `InvokeDenied` (8) or the denial code of the request. **A connection that is denied too
+  often is closed**: five denials within 60 s by default, set with
+  `warehouse.configuration.rateControl` (`denialsBeforeConnectionBlock`, 0 for never;
+  `denialWindowMs`; `connectionBlockDelayMs`). It applies only where a rate policy is in use.
+- **Fixed: the last items of a push stream could be dropped when it ended with an error.** Items
+  that had arrived and were still being decoded are now given before the error.
+- **The shared conformance fixture has session token vectors** (`tokenDerivations`,
+  `tokenIdRejects`, `tokenHandshakes`, `tokenRequests`, `tokenReplies`), which both libraries read
+  in place of hand-copied ones.
+
 - **Clients find a connection that died without closing, and recover** (`docs/connection-state.md`,
   "Keep-alive"). After the laptop slept, Wi-Fi roamed or the node was suspended, a client stayed
   `ready` for good while events just stopped. It now sends `KeepAlive` every `keepAliveInterval`
@@ -478,7 +494,7 @@ Tensor values and region updates. The design, the wire vectors and the benchmark
 - The ages of an attach and a reattach reply, and the ids of a reattach, are now sent as `UInt64`
   and `UInt32` whatever their value, as esiur-dotnet sends them.
 
-## Unreleased (3.2.0)
+## 3.2.0 (2026-11-10)
 
 - **Host Esiur inside an HTTP pipeline** (`docs/http-hosting.md`). New `EpHttpHandler` serves a
   warehouse from an HTTP endpoint instead of a port of its own, for Plesk/cPanel (Passenger),

@@ -1,5 +1,7 @@
 import { EventHandler } from "../core/EventHandler.js";
 import { AsyncReply } from "../core/AsyncReply.js";
+import type { AsyncStreamReply } from "../core/AsyncStreamReply.js";
+import type { StreamMode } from "../data/types/StreamMode.js";
 import { AsyncException } from "../core/AsyncException.js";
 import { ExceptionCode } from "../core/ExceptionCode.js";
 import type { DestroyedEvent } from "../core/IDestructible.js";
@@ -2155,6 +2157,22 @@ export class EpResource implements IResource, IDynamicRegionResource {
       this.instanceId,
       index,
       this.castArguments(index, args, options.forward === true) as unknown[],
+      this.callOptions(index, options),
+    );
+  }
+
+  /** As {@link invoke}, for a function that streams. */
+  invokeStream<T = unknown>(
+    index: number,
+    args: unknown[],
+    streamMode: StreamMode,
+    options: EpCallOptions = {},
+  ): AsyncStreamReply<T> {
+    return this.connection.invokeStreamWith<T>(
+      streamMode,
+      this.instanceId,
+      index,
+      this.castArguments(index, args, options.forward === true),
       this.callOptions(index, options),
     );
   }

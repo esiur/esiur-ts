@@ -115,8 +115,11 @@ await connection.revokeToken();         // no id: this session's own token
 
 ## Tests
 
-* `test/security/session-token-derivation.test.ts`: the derivations against the vectors.
-* `test/security/session-token-handshake.test.ts`: the fixed-nonce handshake, both sides.
+* `test/conformance/session-token-fixtures.test.ts`: the token sections of the shared fixture
+  (`tensor-v1.json`): the derivations, the fixed-nonce handshake on both sides, the requests a client
+  composes and the replies.
+* `test/security/session-token-derivation.test.ts` and `session-token-handshake.test.ts`: what is no
+  id, secret or key, and the handshakes that fail.
 * `test/protocol/session-token-client.test.ts`: the `Token` packets and replies of the vectors
   byte for byte, and token logins, reconnects and the storage re-read against a TypeScript node
   that accepts `token-sha3-v1` logins in the test.

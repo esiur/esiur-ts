@@ -74,6 +74,7 @@ import {
 } from "../security/providers/sessionTokens/SessionTokenDerivation.js";
 import { ResourceManagerContext } from "../security/management/ResourceManagerContext.js";
 import { ActionType } from "../security/permissions/ActionType.js";
+import { Ruling } from "../security/permissions/Ruling.js";
 import type { Warehouse } from "../resource/Warehouse.js";
 import {
   EncryptionConfiguration,
@@ -175,7 +176,7 @@ import {
 import { adaptContract } from "./contractBinding.js";
 import { TypedMap } from "../data/descriptors.js";
 import { ServedDeadline, callCancelled, deadlineExceeded, monotonicNow, startDeadlineTimer } from "./CallDeadline.js";
-import { ServerInvocationContext, isIterableResult } from "./ServerInvocationContext.js";
+import { RelayedInvocationContext, ServerInvocationContext, isIterableResult } from "./ServerInvocationContext.js";
 import { normalizeEsiurEndpoint } from "./EpProtocol.js";
 import { EventHandler } from "../core/EventHandler.js";
 import {
@@ -781,7 +782,7 @@ export class EpConnection extends NetworkConnection {
    * their "execution callback" (see `sendStreamRequest`, the client-side
    * counterpart that keys these the same way).
    */
-  private readonly invocations = new Map<number, ServerInvocationContext>();
+  private readonly invocations = new Map<number, ServerInvocationContext | RelayedInvocationContext>();
   /**
    * The calls this node serves that are in progress, by callback id: waiting for their managers
    * or admission, loading their arguments or running, until they are answered. What a
@@ -859,6 +860,12 @@ export class EpConnection extends NetworkConnection {
   private peerFeatures: ReadonlySet<number> = new Set<number>();
   /** When the previous `KeepAlive` of the peer arrived, in milliseconds. */
   private lastKeepAliveReceived: number | undefined;
+  /** Rate-control denials of the peer in the current window (`RateControlConfiguration`). */
+  private rateControlDenials = 0;
+  private rateControlWindowStarted: number | undefined;
+  /** The peer was denied too often: nothing it asks is served, and the connection is closing. */
+  private rateControlBlocked = false;
+  private rateControlCloseTimer: ReturnType<typeof setTimeout> | undefined;
   /** When this client last sent one, in milliseconds. */
   private lastKeepAliveSent: number | undefined;
   private peerJitter = 0;
@@ -4737,6 +4744,7 @@ export class EpConnection extends NetworkConnection {
 
   /** Route an inbound request to a built-in handler, or fall back to {@link onRequest}. */
   private processRequest(action: EpPacketRequest, callbackId: number, tdu: PlainTdu | null): void {
+    if (this.rateControlBlocked) return;
     // Answered with or without a warehouse: it concerns the connection and no resource.
     if (action === EpPacketRequest.KeepAlive) {
       this.epRequestKeepAlive(callbackId, tdu);
@@ -4911,10 +4919,9 @@ export class EpConnection extends NetworkConnection {
    * returns `false` when the operation isn't admitted; otherwise waits out
    * any rate-control-assigned delay and returns `true`.
    *
-   * Scope note: dotnet additionally tracks repeated rate-control denials
-   * per connection and, past a threshold, blocks the connection outright
-   * (`IsRateControlBlocked`/`DenyRateControlledRequest`) — a secondary
-   * DoS-hardening layer on top of this per-operation check, not ported here.
+   * A rate-control denial is answered `RateLimitExceeded`, not `denialCode`, so a caller can tell
+   * "later" from "never"; one that permissions or auditing deny too is answered `denialCode`.
+   * Either counts towards blocking the connection ({@link countRateControlDenial}).
    */
   private async tryApplyManagers(
     member: MemberTemplate | null,
@@ -4942,23 +4949,33 @@ export class EpConnection extends NetworkConnection {
 
     try {
       const evaluation = this.warehouse.evaluateManagers(context);
+      const rateDenied = evaluation.rateControl === Ruling.Denied;
+      if (rateDenied && evaluation.permissions === Ruling.Allowed && evaluation.auditing !== Ruling.Denied) {
+        this.denyRateControlled(
+          callbackId,
+          evaluation.rateControlDenialReason ?? "Rate control denied the operation.",
+        );
+        return false;
+      }
       if (!evaluation.isAllowed) {
+        if (rateDenied) this.countRateControlDenial();
         this.sendError(
           denialErrorType,
           callbackId,
           denialCode,
           evaluation.permissionsDenialReason ??
-            evaluation.rateControlDenialReason ??
             evaluation.auditingDenialReason,
         );
         return false;
       }
       if (evaluation.delay > 0) {
         if (!supportsDelay) {
-          this.sendError(denialErrorType, callbackId, denialCode);
+          this.denyRateControlled(callbackId, `Delayed \`${ActionType[action]}\` operations are not supported.`);
           return false;
         }
         await new Promise<void>((resolve) => setTimeout(resolve, evaluation.delay));
+        // Blocked meanwhile: the connection is closing and answers nothing.
+        if (this.rateControlBlocked) return false;
       }
       return true;
     } catch (error) {
@@ -4970,6 +4987,35 @@ export class EpConnection extends NetworkConnection {
       );
       return false;
     }
+  }
+
+  /** Answers a request that rate control denied, and counts it (C# `DenyRateControlledRequest`). */
+  private denyRateControlled(callbackId: number, message: string): void {
+    this.sendError(ErrorType.Management, callbackId, ExceptionCode.RateLimitExceeded, message);
+    this.countRateControlDenial();
+  }
+
+  /** Counts a denial, and blocks and closes the connection of a peer that had too many. */
+  private countRateControlDenial(): void {
+    const configuration = this.warehouse!.configuration.rateControl;
+    const now = monotonicNow();
+    const window = configuration.denialWindowMs > 0 ? configuration.denialWindowMs : 60_000;
+    if (this.rateControlWindowStarted === undefined || now - this.rateControlWindowStarted > window) {
+      this.rateControlWindowStarted = now;
+      this.rateControlDenials = 0;
+    }
+    this.rateControlDenials++;
+    if (
+      this.rateControlBlocked
+      || configuration.denialsBeforeConnectionBlock <= 0
+      || this.rateControlDenials < configuration.denialsBeforeConnectionBlock
+    )
+      return;
+    this.rateControlBlocked = true;
+    this.rateControlCloseTimer = setTimeout(
+      () => this.closeTransport(),
+      Math.max(configuration.connectionBlockDelayMs, 0),
+    );
   }
 
   private beginPeerAttachment(
@@ -6362,18 +6408,23 @@ export class EpConnection extends NetworkConnection {
 
     let result: unknown;
     try {
+      const forwarding: EpCallOptions = {
+        leased: true,
+        forward: true,
+        countAgainst: this,
+        deadline: deadline.timeLeft,
+        signal: relayCancel(deadline),
+      };
+      if (resource instanceof EpResource && ft.streamMode !== StreamMode.None) {
+        this.relayStream(callbackId, ft, resource.invokeStream(index, args, ft.streamMode, forwarding), bound.call);
+        return true;
+      }
       // A relayed EpResource has no real class method matching `ft.name` —
       // only its own bespoke invoke-by-index, which forwards the call to
       // the upstream connection it's a proxy for.
       result =
         resource instanceof EpResource
-          ? resource.invoke(index, args, {
-              leased: true,
-              forward: true,
-              countAgainst: this,
-              deadline: deadline.timeLeft,
-              signal: relayCancel(deadline),
-            })
+          ? resource.invoke(index, args, forwarding)
           : (resource as unknown as Record<string, (...a: unknown[]) => unknown>)[ft.name](
               ...withInvocationContext(ft, args, deadline),
             );
@@ -6690,14 +6741,7 @@ export class EpConnection extends NetworkConnection {
             return;
           }
           // A relay passes the upstream error on as it is (docs/tensor-arguments.md, "Relay", errors).
-          if (call.relay && e instanceof AsyncException) this.sendError(e.type, callbackId, e.code, e.message);
-          else
-            this.sendError(
-              ErrorType.Exception,
-              callbackId,
-              ExceptionCode.RuntimeException,
-              executionErrorMessage(e),
-            );
+          this.sendFailure(callbackId, e, call.relay);
           call.end();
         },
       );
@@ -6895,6 +6939,17 @@ export class EpConnection extends NetworkConnection {
       void this.terminateQuietly(context);
       return;
     }
+    this.startStream(callbackId, context, deadline);
+
+    if (ft.streamMode === StreamMode.Push) void this.pumpStream(callbackId, context);
+  }
+
+  /** Registers a stream and replies `Stream`. */
+  private startStream(
+    callbackId: number,
+    context: ServerInvocationContext | RelayedInvocationContext,
+    deadline: ServedDeadline | null,
+  ): void {
     // The deadline ends the stream as TerminateExecution does; its own answer is the ending reply.
     if (deadline?.isSet)
       deadline.signal.addEventListener(
@@ -6908,8 +6963,89 @@ export class EpConnection extends NetworkConnection {
       );
     this.invocations.set(callbackId, context);
     this.sendReply(EpPacketReply.Stream, callbackId);
+  }
 
-    if (ft.streamMode === StreamMode.Push) void this.pumpStream(callbackId, context);
+  /**
+   * Passes a stream of the next node on (docs/call-deadline.md, "Streams through a relay"): its
+   * `Stream` reply, its items and its end as they come, and an error as it is. What the caller
+   * asks of the execution is asked of the next node ({@link relayStreamRequest}). Nothing is held
+   * here.
+   */
+  private relayStream(callbackId: number, ft: FunctionTemplate, upstream: AsyncStreamReply, call: ServedCall): void {
+    // The argument leases of a streamed call end with the stream.
+    const context = new RelayedInvocationContext(upstream, ft.streamMode, call.deadline, call.end);
+    let begun = false;
+    const begin = (): boolean => {
+      // Never after the answer of its deadline or of a cancel, nor for a caller that has gone.
+      if (!this.answers(call)) {
+        void this.terminateQuietly(context);
+        return false;
+      }
+      begun = true;
+      this.startStream(callbackId, context, call.deadline);
+      return true;
+    };
+    /** Ends the stream here; false when it has ended, and is answered, already. */
+    const end = (): boolean => {
+      if (context.isTerminated || !this.invocations.delete(callbackId)) return false;
+      context.finish();
+      return true;
+    };
+    const guarded = (work: () => void): void => {
+      try {
+        work();
+      } catch {
+        /* the connection cannot send; its close ends the stream */
+      }
+    };
+
+    upstream.relayTo({
+      started: () => guarded(begin),
+      item: (value) => {
+        if (!begun || context.isTerminated || !this.invocations.has(callbackId)) return;
+        let sent = false;
+        try {
+          sent = this.sendFunctionResult(EpPacketReply.Chunk, callbackId, ft, value);
+        } catch (error) {
+          guarded(() => this.sendFailure(callbackId, error, true));
+        }
+        if (sent) return;
+        // An item the caller cannot be sent was answered with its error, and ends the stream.
+        this.invocations.delete(callbackId);
+        void this.terminateQuietly(context);
+      },
+      completed: () =>
+        guarded(() => {
+          if ((begun || begin()) && end()) this.sendReply(EpPacketReply.Completed, callbackId);
+        }),
+      failed: (error) =>
+        guarded(() => {
+          if (begun) {
+            if (end()) this.sendFailure(callbackId, error, true);
+            return;
+          }
+          const answers = this.answers(call);
+          call.end();
+          if (answers) this.sendFailure(callbackId, error, true);
+        }),
+    });
+  }
+
+  /**
+   * Answers a request about a relayed stream as the next node answered it. A refusal there does
+   * not end the stream.
+   */
+  private relayStreamRequest(callbackId: number, request: AsyncReply): void {
+    request.then(
+      () => this.sendReply(EpPacketReply.Completed, callbackId),
+      (error) => this.sendFailure(callbackId, error, true),
+    );
+  }
+
+  /** Answers a request whose function failed; a relay passes the error of the next node on as it is. */
+  private sendFailure(callbackId: number, error: unknown, relay: boolean): void {
+    if (relay && error instanceof AsyncException) this.sendError(error.type, callbackId, error.code, error.message);
+    else this.sendError(ErrorType.Exception, callbackId, ExceptionCode.RuntimeException, executionErrorMessage(error));
   }
 
   /** Drive a `Push`-mode stream to completion, sending one `Chunk` reply per item. */
@@ -6945,7 +7081,7 @@ export class EpConnection extends NetworkConnection {
    * Ends a stream, at once but for its iterator: one that throws as it closes changes nothing.
    * Waiting for it is waiting for the source, which may never close; no reply does.
    */
-  private async terminateQuietly(context: ServerInvocationContext): Promise<void> {
+  private async terminateQuietly(context: ServerInvocationContext | RelayedInvocationContext): Promise<void> {
     try {
       await context.terminate();
     } catch {
@@ -6978,6 +7114,11 @@ export class EpConnection extends NetworkConnection {
       ))
     )
       return;
+
+    if (context instanceof RelayedInvocationContext) {
+      this.relayStreamRequest(callbackId, context.upstream.pull());
+      return;
+    }
 
     try {
       const r = await context.pullAsync();
@@ -7086,6 +7227,11 @@ export class EpConnection extends NetworkConnection {
     )
       return;
 
+    if (context instanceof RelayedInvocationContext) {
+      this.relayStreamRequest(callbackId, context.upstream.sendHalt());
+      return;
+    }
+
     try {
       context.halt();
       this.sendReply(EpPacketReply.Completed, callbackId);
@@ -7119,6 +7265,11 @@ export class EpConnection extends NetworkConnection {
       ))
     )
       return;
+
+    if (context instanceof RelayedInvocationContext) {
+      this.relayStreamRequest(callbackId, context.upstream.sendResume());
+      return;
+    }
 
     try {
       context.resume();
@@ -8431,14 +8582,20 @@ export class EpConnection extends NetworkConnection {
     const req = this.requests.get(callbackId);
     if (!req) return;
     this.requests.delete(callbackId);
+    // The items of a stream that came before the error are given before it.
+    const pendingChunks = this.chunkDecodeQueues.get(callbackId);
     this.chunkDecodeQueues.delete(callbackId);
     this.endCall(callbackId, true);
+    const fail = (error: AsyncException): void => {
+      if (pendingChunks) void pendingChunks.then(() => req.triggerError(error));
+      else req.triggerError(error);
+    };
     let args: unknown[];
     try {
       args = (this.decode(tdu) as unknown[]) ?? [];
     } catch (error) {
       // The request failed either way; what the peer said about it could not be read.
-      req.triggerError(
+      fail(
         new AsyncException(
           ErrorType.Management,
           error instanceof ParserLimitException
@@ -8449,7 +8606,7 @@ export class EpConnection extends NetworkConnection {
       );
       return;
     }
-    req.triggerError(new AsyncException(type, Number(args[0] ?? 0), String(args[1] ?? "")));
+    fail(new AsyncException(type, Number(args[0] ?? 0), String(args[1] ?? "")));
   }
 
   private replyProgress(callbackId: number, tdu: PlainTdu | null): void {
@@ -8536,6 +8693,11 @@ export class EpConnection extends NetworkConnection {
     this.readyReply?.triggerError(
       new AsyncException(ErrorType.Management, 1, "Connection closed during handshake."),
     );
+    // A block is of the session that ended, not of the next one.
+    clearTimeout(this.rateControlCloseTimer);
+    this.rateControlBlocked = false;
+    this.rateControlDenials = 0;
+    this.rateControlWindowStarted = undefined;
     // Drop notification subscriptions and fail any in-flight requests.
     for (const unsubscribe of this.subscriptions.values()) unsubscribe();
     this.subscriptions.clear();

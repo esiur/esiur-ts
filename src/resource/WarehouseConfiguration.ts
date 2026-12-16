@@ -54,12 +54,25 @@ export class EncryptionConfiguration {
   maximumRecordSize = 8 * 1024 * 1024 + 1_024;
 }
 
+/** How repeated rate-control denials affect an EP connection. */
+export class RateControlConfiguration {
+  /** Denials within `denialWindowMs` that block the connection. `0` never blocks one. */
+  denialsBeforeConnectionBlock = 5;
+
+  /** Window in which denials are counted, in milliseconds. `0` or less is one minute. */
+  denialWindowMs = 60_000;
+
+  /** Delay before a blocked connection is closed, in milliseconds: its last error is sent first. */
+  connectionBlockDelayMs = 100;
+}
+
 /** Runtime configuration owned by a Warehouse. */
 export class WarehouseConfiguration {
   readonly parser = new ParserConfiguration();
   readonly resourceAttachments = new ResourceAttachmentConfiguration();
   readonly connections = new ConnectionConfiguration();
   readonly encryption = new EncryptionConfiguration();
+  readonly rateControl = new RateControlConfiguration();
 
   /**
    * Bytes of the result leases held by every connection bound to this warehouse together

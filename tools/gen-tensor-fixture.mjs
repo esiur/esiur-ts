@@ -45,6 +45,11 @@
 // The callDeadlines section (docs/call-deadline.md) holds whole call requests that end in a
 // Deadline, and the ones a node refuses for it.
 //
+// The token sections (tokenDerivations, tokenIdRejects, tokenHandshakes, tokenRequests,
+// tokenReplies: docs/session-token.md of esiur-dotnet) hold the values a session token is made
+// of, texts that are no id, a whole token-sha3-v1 handshake with fixed nonces, and the packets of
+// `Token`. The hashes of the reference are Node's, not the library's.
+//
 // The quantized sections (wellKnown, quantized, quantizedAccepts, quantizedRejects,
 // quantizedFields: docs/tensor-quantized.md) hold the built-in definition of
 // Esiur.QuantizedTensor and records of it with their bytes, fields and dequantized values; the
@@ -7862,6 +7867,193 @@ addJournalScript("ragged-history", 2, ROOMY, GENERATION, (s) => {
   s.ragged(0, "Int32", [3, RAGGED], [[0, 1, 3, 5]], 30);
 });
 
+// ---- session tokens (docs/session-token.md of esiur-dotnet) ------------------------
+//
+// Byte strings are hex. `tokenDerivations`: the id as text, and what the key of a session and the
+// id give: the secret the client keeps and the verifier the node keeps. `tokenIdRejects`: texts
+// that are not the one text of an id.
+//
+// `tokenHandshakes`: the three AuthenticationData values of a token-sha3-v1 handshake, composed,
+// with the nonces given, and the session key both sides end with.
+//
+// `tokenRequests`: requests of `Token`. `arguments` are what they say, `composed` whether a client
+// composes these bytes for them, and `error` the name of the exception code a node with a token
+// store answers them with whatever its state, null when the arguments are accepted (the answer
+// then depends on the node). `tokenReplies`: the replies, with `id` and `expiry`, or `count`.
+
+const {
+  AuthenticationDirection, AuthenticationMode, PasswordAuthenticationHandler, PasswordAuthenticationProvider, PasswordHash,
+  SessionToken, SessionTokenCredentialProvider,
+  decodeSessionTokenId, deriveSessionTokenSecret, deriveSessionTokenVerifier, encodeSessionTokenId,
+} = lib;
+if (EpPacketRequest.Token !== 0xd) throw new Error(`The library's Token is ${EpPacketRequest.Token}.`);
+
+const sha3 = (bits, ...parts) => [...createHash(`sha3-${bits}`).update(Buffer.from(concat(...parts))).digest()];
+const utf8 = (text) => [...Buffer.from(text, "utf8")];
+const counting = (first, length) => Array.from({ length }, (_, i) => first + i);
+const fromHex = (text) => [...Buffer.from(text, "hex")];
+const referenceText = (text) => tdu(STRING, utf8(text));
+
+const tokenDerivations = [];
+function addTokenDerivation(name, sessionKey, idBytes) {
+  const id = Buffer.from(idBytes).toString("base64url");
+  const secret = sha3(256, utf8("esiur-session-token-v1"), sessionKey, idBytes);
+  const verifier = sha3(256, utf8("esiur-token-verifier-v1"), secret);
+  const bytes = Uint8Array.from(idBytes);
+  if (encodeSessionTokenId(bytes) !== id || hex(decodeSessionTokenId(id)) !== hex(idBytes))
+    throw new Error(`tokenDerivations/${name}: the library writes the id ${encodeSessionTokenId(bytes)}.`);
+  agree(`tokenDerivations/${name} (secret)`, secret, deriveSessionTokenSecret(Uint8Array.from(sessionKey), bytes));
+  agree(`tokenDerivations/${name} (verifier)`, verifier, deriveSessionTokenVerifier(Uint8Array.from(secret)));
+  const entry = { name, sessionKey: hex(sessionKey), idBytes: hex(idBytes), id, secret: hex(secret), verifier: hex(verifier) };
+  tokenDerivations.push(entry);
+  return entry;
+}
+const TOKEN = addTokenDerivation("document", counting(0, 64), fromHex("fbffbf00112233445566778899aabbcc"));
+addTokenDerivation("zeros", new Array(64).fill(0), new Array(16).fill(0));
+addTokenDerivation("ones", new Array(64).fill(0xff), new Array(16).fill(0xff));
+addTokenDerivation("a-key-of-32-bytes", counting(0x80, 32), counting(0x10, 16));
+// The values of the document, computed before this section was written.
+if (TOKEN.id !== "-_-_ABEiM0RVZneImaq7zA"
+  || TOKEN.secret !== "973db98266eaf86831a7940d5ab4d88698a922bd54fc288e1929e70fc1ab77e6"
+  || TOKEN.verifier !== "c76f38ba14598e10038d709748e9a8b69c8aa6edd1dfd2fb3df6e161102fb4e2")
+  throw new Error("tokenDerivations/document: not the values of the document.");
+
+const tokenIdRejects = [];
+for (const [name, text] of [
+  ["empty", ""],
+  ["21-characters", TOKEN.id.slice(0, 21)],
+  ["23-characters", `${TOKEN.id}A`],
+  ["padded", `${TOKEN.id}==`],
+  ["padding-in-place", `${TOKEN.id.slice(0, 21)}=`],
+  ["base64-not-base64url", "+/+/ABEiM0RVZneImaq7zA"],
+  ["bits-beyond-16-bytes", `${TOKEN.id.slice(0, 21)}B`],
+  ["another-character", `${TOKEN.id.slice(0, 21)}.`],
+  ["a-space-before", ` ${TOKEN.id.slice(1)}`],
+]) {
+  if (/^[A-Za-z0-9_-]{21}[AQgw]$/.test(text) || decodeSessionTokenId(text) !== null)
+    throw new Error(`tokenIdRejects/${name}: this is an id.`);
+  checked++;
+  tokenIdRejects.push({ name, text });
+}
+
+const tokenHandshakes = [];
+function addTokenHandshake(name, token, initiatorNonce, responderNonce) {
+  const verifier = fromHex(token.verifier);
+  const raw = (bytes) => tdu(RAW_DATA, bytes);
+  const references = [
+    concat(raw(initiatorNonce), referenceText(token.id)),
+    concat(raw(responderNonce), raw([]), raw(sha3(256, responderNonce, verifier, initiatorNonce))),
+    raw(sha3(256, initiatorNonce, verifier, responderNonce)),
+  ].map((items) => tdu(LIST, items));
+  const sessionKey = sha3(512, utf8(token.id), verifier, initiatorNonce, responderNonce);
+
+  class Node extends PasswordAuthenticationProvider {
+    getHostedAccountCredential() {
+      return new PasswordHash(Uint8Array.from(verifier), new Uint8Array());
+    }
+  }
+  const side = (direction, provider, nonce) =>
+    new PasswordAuthenticationHandler(
+      AuthenticationMode.InitializerIdentity, direction, null, null, null, "test", provider, Uint8Array.from(nonce));
+  const credential = new SessionToken(token.id, Uint8Array.from(fromHex(token.secret)), new Date("2026-12-14T20:00:00Z"));
+  const initiator = side(AuthenticationDirection.Initiator, new SessionTokenCredentialProvider(credential), initiatorNonce);
+  const responder = side(AuthenticationDirection.Responder, new Node(), responderNonce);
+  const first = initiator.process(null);
+  const second = responder.process(first.authenticationData);
+  const third = initiator.process(second.authenticationData);
+  const last = responder.process(third.authenticationData);
+  const messages = [first, second, third].map((step, at) =>
+    agree(`tokenHandshakes/${name} (${at + 1})`, references[at], Codec.compose(step.authenticationData)));
+  agree(`tokenHandshakes/${name} (initiator's key)`, sessionKey, third.sessionKey);
+  agree(`tokenHandshakes/${name} (responder's key)`, sessionKey, last.sessionKey);
+  tokenHandshakes.push({
+    name, domain: "test", id: token.id, secret: token.secret, verifier: token.verifier,
+    initiatorNonce: hex(initiatorNonce), responderNonce: hex(responderNonce), messages, sessionKey: hex(sessionKey),
+  });
+}
+addTokenHandshake("document", TOKEN, counting(0x20, 20), counting(0x40, 20));
+addTokenHandshake("zeros", tokenDerivations[1], new Array(20).fill(0), new Array(20).fill(0xff));
+
+const tokenRequests = [];
+/** An argument as the fixture says it: a number, a string, a boolean or null. */
+const referenceTokenItem = (value) =>
+  value === null ? [0x00]
+    : typeof value === "string" ? referenceText(value)
+      : typeof value === "boolean" ? [value ? TRUE : FALSE]
+        : unsigned(BigInt(value));
+/** The rules of the document, "Request: `Token`" and "Wire", 6 to 8: what any node refuses. */
+function tokenRequestIsRefused(items) {
+  const integer = (value) => typeof value === "number";
+  const [action, argument, label] = items;
+  if (!integer(action) || action > 2) return true;
+  if (action > 0) return items.length < 2 || !(argument === null || typeof argument === "string");
+  return items.length < 3
+    || !(argument === null || (integer(argument) && argument >= 1 && argument <= 0xffffffff))
+    || !(label === null || (typeof label === "string" && label.length <= 128));
+}
+function addTokenRequest(name, items, { composed = false, bytes } = {}) {
+  const callbackId = 7;
+  const reference = referenceRequest(
+    EpPacketRequest.Token, callbackId,
+    tdu(LIST, bytes ?? items.flatMap(referenceTokenItem)));
+  const packet = hex(reference);
+  if (composed) {
+    const [action, argument, ...rest] = items;
+    const values = [u8(action), typeof argument === "number" ? uint32(argument) : argument, ...rest];
+    agree(`tokenRequests/${name}`, reference, EpPacket.composeRequest(EpPacketRequest.Token, callbackId, Codec.compose(values)));
+  } else checked++;
+  const error = tokenRequestIsRefused(items) ? "ParseError" : null;
+  if (composed && error) throw new Error(`tokenRequests/${name}: a client does not send what is refused.`);
+  tokenRequests.push({ name, callbackId, arguments: items, composed, error, packet });
+}
+addTokenRequest("issue", [0, 28800, "Chrome on Windows"], { composed: true });
+addTokenRequest("issue-node-default", [0, null, null], { composed: true });
+addTokenRequest("issue-shortest", [0, 1, null], { composed: true });
+addTokenRequest("issue-longest", [0, 0xffffffff, "\u00e9\u4e2d\ud83d\ude00"], { composed: true });
+addTokenRequest("issue-label-of-128", [0, 60, "x".repeat(128)], { composed: true });
+addTokenRequest("renew", [1, TOKEN.id], { composed: true });
+addTokenRequest("renew-own", [1, null], { composed: true });
+addTokenRequest("revoke", [2, TOKEN.id], { composed: true });
+addTokenRequest("revoke-own", [2, null], { composed: true });
+// Read at any width, signed or not, and whatever follows.
+addTokenRequest("issue-lifetime-as-int64", [0, 60, null], { bytes: concat(unsigned(0n), [0x21, ...littleEndian(60n, 8)], [0x00]) });
+addTokenRequest("issue-with-more", [0, 60, null, "a later item", 42]);
+addTokenRequest("renew-with-more", [1, null, "a later item"]);
+for (const [name, items] of [
+  ["no-arguments", []],
+  ["unknown-action", [3, null, null]],
+  ["action-as-text", ["issue", null, null]],
+  ["issue-too-few", [0, 60]],
+  ["issue-lifetime-0", [0, 0, null]],
+  ["issue-lifetime-above-the-bound", [0, 0x100000000, null]],
+  ["issue-lifetime-as-text", [0, "an hour", null]],
+  ["issue-lifetime-as-boolean", [0, true, null]],
+  ["issue-label-not-text", [0, null, 5]],
+  ["issue-label-of-129", [0, null, "x".repeat(129)]],
+  ["renew-too-few", [1]],
+  ["renew-id-not-text", [1, 5]],
+  ["revoke-too-few", [2]],
+  ["revoke-id-not-text", [2, 5]],
+]) {
+  addTokenRequest(name, items);
+  if (tokenRequests.at(-1).error === null) throw new Error(`tokenRequests/${name}: this is accepted.`);
+}
+
+const tokenReplies = [];
+function addTokenReply(name, { id, expiry, count }) {
+  const callbackId = 7;
+  const items = count === undefined ? concat(referenceText(id), referenceDate(expiry)) : unsigned(BigInt(count));
+  const packet = agree(
+    `tokenReplies/${name}`,
+    referenceReply(CODES.reply.Completed, callbackId, tdu(LIST, items)),
+    EpPacket.composeReply(EpPacketReply.Completed, callbackId, Codec.compose(count === undefined ? [id, new Date(expiry)] : [uint32(count)])));
+  tokenReplies.push({ name, callbackId, ...(count === undefined ? { id, expiry } : { count }), packet });
+}
+addTokenReply("issued", { id: TOKEN.id, expiry: "2026-12-14T20:00:00.000Z" });
+addTokenReply("issued-to-the-millisecond", { id: tokenDerivations[1].id, expiry: "2099-12-31T23:59:59.999Z" });
+addTokenReply("revoked", { count: 1 });
+addTokenReply("revoked-none", { count: 0 });
+
 const sections = {
   descriptors,
   tensors,
@@ -7905,6 +8097,11 @@ const sections = {
   raggedAccepts,
   raggedJson,
   raggedCasting,
+  tokenDerivations,
+  tokenIdRejects,
+  tokenHandshakes,
+  tokenRequests,
+  tokenReplies,
 };
 for (const [section, entries] of Object.entries(sections))
   if (new Set(entries.map((entry) => entry.name)).size !== entries.length)

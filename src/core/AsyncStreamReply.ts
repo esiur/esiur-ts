@@ -31,6 +31,16 @@ function createDeferred<T>(): Deferred<T> {
   return d;
 }
 
+/** @internal What a relay does with a stream of the next node; see {@link AsyncStreamReply.relayTo}. */
+export interface StreamRelay {
+  /** The peer says the stream has started. */
+  started(): void;
+  item(value: unknown): void;
+  /** The peer says the stream has ended; not told of a stream that is terminated here. */
+  completed(): void;
+  failed(error: AsyncException): void;
+}
+
 /**
  * Represents a remotely executing stream and exposes its lifecycle controls
  * (port of C# `AsyncStreamReply`/`AsyncStreamReply<T>`, collapsed into one
@@ -53,6 +63,7 @@ export class AsyncStreamReply<T = unknown> extends AsyncReply<T> implements Asyn
   private itemAvailable: Deferred<void> | undefined;
   private enumeratorCreated = false;
   private movePending = false;
+  private relay: StreamRelay | undefined;
 
   constructor(
     readonly streamMode: StreamMode,
@@ -116,12 +127,38 @@ export class AsyncStreamReply<T = unknown> extends AsyncReply<T> implements Asyn
     return reply;
   }
 
+  /**
+   * @internal Hands the stream to a relay as it comes, and keeps none of it. To be called in the
+   * turn the call is sent in; one that has failed already is told at once.
+   */
+  relayTo(relay: StreamRelay): void {
+    this.relay = relay;
+    this.enumeratorCreated = true;
+    // The error is the relay's to pass on.
+    this.error(() => undefined);
+    if (this.streamException) relay.failed(this.streamException);
+  }
+
+  /**
+   * @internal Sends `HaltExecution` for a relay, which passes the answer on: a refusal is not the
+   * end of the stream, as it is for the caller of {@link halt}.
+   */
+  sendHalt(): AsyncReply {
+    return this.haltFn();
+  }
+
+  /** @internal As {@link sendHalt}, `ResumeExecution`. */
+  sendResume(): AsyncReply {
+    return this.resumeFn();
+  }
+
   /** @internal Called by `EpConnection` when the peer's `Stream` reply arrives. */
   triggerStreamStarted(): void {
     if (this.streamCompleted || this.streamException != null) return;
     this.streamStarted = true;
     this.startedDeferred.resolve();
     this.onStreamStarted();
+    this.relay?.started();
   }
 
   /** @internal Called by `EpConnection` when the stream's `Completed` reply arrives. */
@@ -130,6 +167,7 @@ export class AsyncStreamReply<T = unknown> extends AsyncReply<T> implements Asyn
     this.streamCompleted = true;
     this.startedDeferred.resolve();
     this.onStreamCompleted();
+    this.relay?.completed();
   }
 
   /** @internal Called by `EpConnection` on an `ExecutionError`/`PermissionError` reply. */
@@ -140,6 +178,7 @@ export class AsyncStreamReply<T = unknown> extends AsyncReply<T> implements Asyn
     this.startedDeferred.reject(exception);
     this.onStreamError(exception);
     super.triggerError(exception);
+    this.relay?.failed(exception);
   }
 
   override triggerError(exception: Error | AsyncException): void {
@@ -160,6 +199,10 @@ export class AsyncStreamReply<T = unknown> extends AsyncReply<T> implements Asyn
 
   private receiveItem(item: T): void {
     if (this.streamCompleted || this.streamException != null) return;
+    if (this.relay) {
+      this.relay.item(item);
+      return;
+    }
     this.items.push(item);
     this.itemAvailable?.resolve();
     this.itemAvailable = undefined;
