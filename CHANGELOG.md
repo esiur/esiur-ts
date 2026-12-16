@@ -8,9 +8,9 @@
   type, as the .NET proxy does. No message changes its form.
   - For a resource that a TypeScript relay serves they send `InvokeFunction`, because the relay has
     no id of its own for the type.
-  - A C# relay answers `StaticCall` for a type it relays with `MethodNotFound`, to a C# client as
-    well. Call the function by index there: `resource.invoke(index, args)`, or `invokeStream` for
-    one that streams.
+  - A C# relay up to 4.0.0-preview.2 answers `StaticCall` for a type it relays with
+    `MethodNotFound`; a later one sends the call on. With the older one call the function by index:
+    `resource.invoke(index, args)`, or `invokeStream` for one that streams.
 - **New: `connection.staticStreamCall(streamMode, typeId, index, ...args)`** and
   `staticStreamCallWith(streamMode, typeId, index, args, options)`, the stream form of a static
   call (.NET's `StaticStreamCall`). `staticCall` of a static stream function returned a reply that
