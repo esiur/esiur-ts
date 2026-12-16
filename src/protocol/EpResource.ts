@@ -1,11 +1,11 @@
 import { EventHandler } from "../core/EventHandler.js";
 import { AsyncReply } from "../core/AsyncReply.js";
 import type { AsyncStreamReply } from "../core/AsyncStreamReply.js";
-import type { StreamMode } from "../data/types/StreamMode.js";
+import { StreamMode } from "../data/types/StreamMode.js";
 import { AsyncException } from "../core/AsyncException.js";
 import { ExceptionCode } from "../core/ExceptionCode.js";
 import type { DestroyedEvent } from "../core/IDestructible.js";
-import { TypeDef, type PropertyTemplate } from "../resource/template.js";
+import { TypeDef, type FunctionTemplate, type PropertyTemplate } from "../resource/template.js";
 import type { Instance, RemoteModificationDetail } from "../resource/Instance.js";
 import type { IResource, IResourceContext } from "../resource/IResource.js";
 import type { IDynamicRegionResource, TensorRegionRead } from "../resource/IDynamicResource.js";
@@ -2006,6 +2006,9 @@ export class EpResource implements IResource, IDynamicRegionResource {
   /**
    * Call the exported function `name` with `args`, as `proxy.Name(...args)` does: the way to
    * call a function whose name an `EpResource` member shadows on the proxy.
+   *
+   * A function that streams returns an {@link AsyncStreamReply}, which the declared type cannot
+   * say for a name: `call<number>("Numbers", 4) as AsyncStreamReply<number>`.
    */
   call<T = unknown>(name: string, ...args: unknown[]): AsyncReply<T> {
     const fn = this.typeDef.getFunctionByName(name);
@@ -2013,13 +2016,14 @@ export class EpResource implements IResource, IDynamicRegionResource {
       if (this.unavailableKind(name) === "function") throw this.missingMember(name, "function");
       throw this.missingMember(name, "function", `\`${this.typeDef.className}\` has no function \`${name}\`.`);
     }
-    return this.invoke(fn.index, args) as AsyncReply<T>;
+    return invokeFunction<T>(this, fn, args);
   }
 
   /**
    * Call the exported function `name` with `args` and call options: a `signal` to cancel it,
    * `onLeaseProgress` to follow its leased arguments, `leased` for the handle API
-   * (docs/file-transfer.md).
+   * (docs/file-transfer.md), a `deadline`. A function that streams returns an
+   * {@link AsyncStreamReply}, as for {@link call}.
    */
   callWith<T = unknown>(name: string, args: unknown[], options: EpCallOptions = {}): AsyncReply<T> {
     const fn = this.typeDef.getFunctionByName(name);
@@ -2027,7 +2031,7 @@ export class EpResource implements IResource, IDynamicRegionResource {
       if (this.unavailableKind(name) === "function") throw this.missingMember(name, "function");
       throw this.missingMember(name, "function", `\`${this.typeDef.className}\` has no function \`${name}\`.`);
     }
-    return this.invoke(fn.index, args, options) as AsyncReply<T>;
+    return invokeFunction<T>(this, fn, args, options);
   }
 
   /**
@@ -2151,7 +2155,10 @@ export class EpResource implements IResource, IDynamicRegionResource {
     return this.getModificationDate(index);
   }
 
-  /** Invoke a remote function by index — the same path the ergonomic proxy's function-call trap uses. */
+  /**
+   * Invoke a remote function by index. For one that streams use {@link invokeStream}; a call by
+   * name (`proxy.Name(...)`, {@link call}, {@link callWith}) chooses between the two.
+   */
   invoke(index: number, args: unknown[], options: EpCallOptions = {}): AsyncReply {
     return this.connection.invokeWith(
       this.instanceId,
@@ -2196,12 +2203,27 @@ function getOrCreate<K>(map: Map<K, Set<(value: unknown) => void>>, key: K): Set
   return set;
 }
 
+/**
+ * A call by name: the stream form for a function that streams. Not a member of `EpResource`,
+ * where its name would shadow a remote member on the proxy.
+ */
+function invokeFunction<T>(
+  resource: EpResource,
+  fn: FunctionTemplate,
+  args: unknown[],
+  options?: EpCallOptions,
+): AsyncReply<T> {
+  return fn.streamMode === StreamMode.None
+    ? (resource.invoke(fn.index, args, options) as AsyncReply<T>)
+    : resource.invokeStream<T>(fn.index, args, fn.streamMode, options);
+}
+
 const proxyHandler: ProxyHandler<EpResource> = {
   get(target, prop, receiver) {
     if (typeof prop === "string" && !(prop in target)) {
       const fn = target.typeDef.getFunctionByName(prop);
       if (fn) {
-        return (...args: unknown[]): AsyncReply => target.invoke(fn.index, args);
+        return (...args: unknown[]): AsyncReply => invokeFunction(target, fn, args);
       }
       const pt = target.typeDef.getPropertyByName(prop);
       if (pt) return target.getVisibleProperty(pt.index);

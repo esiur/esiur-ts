@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import type { AsyncStreamReply } from "../src/core/AsyncStreamReply.js";
 import { ErrorType } from "../src/core/ErrorType.js";
 import { ExceptionCode } from "../src/core/ExceptionCode.js";
 import { StreamMode } from "../src/data/types/StreamMode.js";
@@ -55,6 +56,7 @@ describe("a TypeScript relay of a C# node", () => {
     return {
       call: async (name: string, args: unknown[] = []): Promise<number> =>
         Number(await probe.invoke(index(name), args)),
+      ticksByName: () => probe.call<number>("Ticks") as AsyncStreamReply<number>,
       ticks: (options = {}) =>
         client.invokeStreamWith<number>(StreamMode.Pull, probe.instanceId, index("Ticks"), [], options),
     };
@@ -69,6 +71,18 @@ describe("a TypeScript relay of a C# node", () => {
       if (items.length === 5) break;
     }
     expect(items).toEqual([1, 2, 3, 4, 5]);
+    await expect.poll(() => call("Ended"), { timeout: 5000 }).toBe(ended + 1);
+  });
+
+  it("passes a stream called by name on", async () => {
+    const { call, ticksByName } = await start();
+    const ended = await call("Ended");
+    const items: number[] = [];
+    for await (const item of ticksByName()) {
+      items.push(Number(item));
+      if (items.length === 3) break;
+    }
+    expect(items).toEqual([1, 2, 3]);
     await expect.poll(() => call("Ended"), { timeout: 5000 }).toBe(ended + 1);
   });
 

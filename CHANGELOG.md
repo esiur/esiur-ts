@@ -1,5 +1,17 @@
 # Release notes
 
+## Unreleased
+
+- **A stream function called by name returns an `AsyncStreamReply`.** `proxy.Numbers(4)`,
+  `call("Numbers", 4)` and `callWith("Numbers", [4], options)` on a remote proxy returned a plain
+  `AsyncReply`, so `for await` over one threw "not async iterable" and only `invokeStream` by index
+  worked. The declared type of `call` and `callWith` stays `AsyncReply<T>`, of which
+  `AsyncStreamReply<T>` is a subtype: cast it to iterate. `invoke(index, ...)` is unchanged, and
+  there is no wire change. Awaiting such a call does what it did: it gives no items, resolves with
+  `undefined` when a push stream ends, and waits for ever for a pull stream that nobody pulls. What
+  changes for code that read a push stream with `.chunk()` alone: the reply now also keeps the items
+  for an iteration, so use `for await` for a long one, or `invoke(index, ...)` to keep none.
+
 ## 4.0.0-preview.2 (2026-12-16)
 
 Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, React

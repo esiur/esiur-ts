@@ -7,6 +7,7 @@ import { t } from "../../src/data/descriptors.js";
 import { StreamMode } from "../../src/data/types/StreamMode.js";
 import { EpPacketRequest } from "../../src/net/packets/EpPacketRequest.js";
 import { EpConnection, type EpCallOptions } from "../../src/protocol/EpConnection.js";
+import type { EpResource } from "../../src/protocol/EpResource.js";
 import { EpServer } from "../../src/protocol/EpServer.js";
 import { Export } from "../../src/resource/decorators.js";
 import { Resource } from "../../src/resource/Resource.js";
@@ -166,11 +167,14 @@ async function start(configure?: (client: Warehouse) => void) {
     return original(action, ...args);
   }) as typeof upstream.sendRequest;
 
+  const proxy = (await client.get("sys/relay")) as EpResource & Record<string, (...args: unknown[]) => unknown>;
   const [relayEnd] = [...relayServer.connections];
   return {
     model,
     upstream,
     client,
+    /** The relayed resource as the client holds it, for a call by name. */
+    proxy,
     originServer,
     /** How often the relay asked the origin for this. */
     sent: (request: EpPacketRequest) => sent.filter((action) => action === request).length,
@@ -231,6 +235,21 @@ describe("a stream through a relay", () => {
     expect(error.message).toContain(message);
     expect(error.message.split("Error:")).toHaveLength(2);
     expect(items).toEqual(before);
+    await nothingIsLeft(relay);
+  });
+
+  it("is called by name", async () => {
+    const relay = await start();
+    const { proxy } = relay;
+    expect(await within(all(proxy.numbers(4) as AsyncStreamReply))).toEqual([0, 1, 2, 3]);
+    expect(await within(all(proxy.call("burst", 4) as AsyncStreamReply))).toEqual([0, 1, 2, 3]);
+    expect(await within(all(proxy.callWith("numbers", [4]) as AsyncStreamReply))).toEqual([0, 1, 2, 3]);
+    await nothingIsLeft(relay);
+
+    relay.model.cleanedUp = false;
+    const error = await failure(all(proxy.callWith("ticks", [], { deadline: 500 }) as AsyncStreamReply));
+    expect(error.code).toBe(ExceptionCode.DeadlineExceeded);
+    await until(() => relay.model.cleanedUp, "the source to stop");
     await nothingIsLeft(relay);
   });
 

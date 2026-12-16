@@ -195,16 +195,24 @@ class Counter extends Resource {
 }
 ```
 
-The client calls it with `invokeStream(streamMode, instanceId, index, ...args)`,
-which returns an `AsyncStreamReply` — an async iterable, so you can consume it
-with `for await`, or drive it manually with `.pull()`/`.halt()`/`.resume()`/
-`.terminate()`:
+The client calls it by name like any other function. The call returns an
+`AsyncStreamReply` — an async iterable, so you can consume it with `for await`,
+or drive it manually with `.pull()`/`.halt()`/`.resume()`/`.terminate()`:
 
 ```ts
-for await (const n of client.invokeStream(StreamMode.Pull, instanceId, countToIndex, 5)) {
+const counter = await client.get("sys/counter");
+for await (const n of counter.countTo(5)) {
   console.log(n);
 }
 ```
+
+`counter.call("countTo", 5)` does the same, and `counter.callWith("countTo", [5], { deadline: 1000 })`
+takes call options; TypeScript sees an `AsyncReply` from both, so cast it to
+`AsyncStreamReply<number>`. By index it is
+`client.invokeStream(streamMode, instanceId, index, ...args)`.
+
+Iterate the call rather than awaiting it: `await` gives no items, only the end of
+the stream, and a pull stream that nobody pulls never ends.
 
 ## Files
 

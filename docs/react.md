@@ -245,7 +245,7 @@ async function save(files: EpResource, id: bigint, name: string, onProgress: (sh
 ```
 
 A node that serves a file as a `[Stream]` of `byte[]` chunks instead works today with any node:
-`streamToBlob(files.call("DownloadStream", id), { totalBytes, onProgress })`.
+`streamToBlob(files.call("DownloadStream", id) as AsyncStreamReply, { totalBytes, onProgress })`.
 
 What to know:
 

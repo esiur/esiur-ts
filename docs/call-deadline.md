@@ -193,7 +193,7 @@ TypeScript give the time left in the invocation context; in Go it is in `ctx`; P
 | Library | Caller | Taken by |
 |---|---|---|
 | .NET | `EpCallOptions.Deadline` (`TimeSpan?`) | the overloads that take options: `InvokeWith`, `InvokeStreamWith`, `CallWith`, `StaticCall` and its variants on `EpConnection`; `_Invoke` and `_InvokeStream` on `EpResource`. The methods of a generated proxy do not. |
-| TypeScript | `EpCallOptions.deadline` (milliseconds) | `invokeWith`, `invokeWithArguments`, `invokeStreamWith` and `staticCallWith` on `EpConnection`; `invoke` and `invokeLeased` on `EpResource`. |
+| TypeScript | `EpCallOptions.deadline` (milliseconds) | `invokeWith`, `invokeWithArguments`, `invokeStreamWith` and `staticCallWith` on `EpConnection`; `invoke`, `invokeStream`, `invokeLeased` and `callWith` on `EpResource`. |
 | Python | `deadline=` (seconds, as `asyncio` counts) | `send_call` and `invoke_with` on `EpConnection`; `EpResource.call_with` |
 | Go | the deadline of the caller's `ctx`, sent without further options | every call |
 

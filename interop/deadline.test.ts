@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AsyncException } from "../src/core/AsyncException.js";
+import type { AsyncStreamReply } from "../src/core/AsyncStreamReply.js";
 import { ErrorType } from "../src/core/ErrorType.js";
 import { ExceptionCode } from "../src/core/ExceptionCode.js";
 import type { AsyncReply } from "../src/core/AsyncReply.js";
@@ -95,6 +96,39 @@ describe("cross-language call deadlines: TS client ↔ C# Esiur server", () => {
       expect(items.length).toBeGreaterThan(0);
       expect(items).toEqual(items.map((_, i) => i + 1));
       await count("Ended", ended + 1);
+    } finally {
+      client.close();
+    }
+  });
+
+  it("streams when it is called by name", async () => {
+    const { client, probe, call, count } = await attach();
+    try {
+      const ended = await call("Ended");
+      const byName = [
+        () => (probe as unknown as { Ticks(): AsyncStreamReply<number> }).Ticks(),
+        () => probe.call<number>("Ticks") as AsyncStreamReply<number>,
+        () => probe.callWith<number>("Ticks", []) as AsyncStreamReply<number>,
+      ];
+      for (const ticks of byName) {
+        const items: number[] = [];
+        for await (const item of ticks()) {
+          items.push(Number(item));
+          if (items.length === 3) break;
+        }
+        expect(items).toEqual([1, 2, 3]);
+      }
+      await count("Ended", ended + byName.length);
+
+      const items: number[] = [];
+      const reading = (async () => {
+        const stream = probe.callWith<number>("Ticks", [], { deadline: 1000 }) as AsyncStreamReply<number>;
+        for await (const item of stream) items.push(Number(item));
+      })();
+      expect(await failure(reading)).toMatchObject(exceeded(1000));
+      expect(items.length).toBeGreaterThan(0);
+      expect(items).toEqual(items.map((_, i) => i + 1));
+      await count("Ended", ended + byName.length + 1);
     } finally {
       client.close();
     }
