@@ -252,6 +252,8 @@ var ragged = await wh.Put("sys/ragged", new RaggedProbe());
 ragged.Instance.Managers.Add(allowPropertySet);
 // Call deadlines: interop/deadline.test.ts.
 await wh.Put("sys/deadline", new DeadlineProbe());
+// For interop/relay.test.ts, which runs beside interop/deadline.test.ts: each counts its own calls.
+await wh.Put("sys/relayed-deadline", new DeadlineProbe());
 await wh.Put("sys/static", new StaticProbe());
 await wh.Put("sys/records", new RecordProbe());
 // A connection that dies without closing: interop/keep-alive.test.ts.
