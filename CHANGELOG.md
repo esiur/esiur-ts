@@ -1,6 +1,11 @@
 # Release notes
 
-## Unreleased
+## 4.0.0-preview.2 (2026-12-16)
+
+Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, React
+bindings over a connection with a state, and connections that notice when their peer is gone. The
+wire encoding is meant to be the one of 4.0.0. "Migration notes" at the end of this section says
+what an application has to change.
 
 - **A stream function called by name returns an `AsyncStreamReply`.** `proxy.Numbers(4)`,
   `call("Numbers", 4)` and `callWith("Numbers", [4], options)` on a remote proxy returned a plain
@@ -11,14 +16,6 @@
   `undefined` when a push stream ends, and waits for ever for a pull stream that nobody pulls. What
   changes for code that read a push stream with `.chunk()` alone: the reply now also keeps the items
   for an iteration, so use `for await` for a long one, or `invoke(index, ...)` to keep none.
-
-## 4.0.0-preview.2 (2026-12-16)
-
-Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, React
-bindings over a connection with a state, and connections that notice when their peer is gone. The
-wire encoding is meant to be the one of 4.0.0. "Migration notes" at the end of this section says
-what an application has to change.
-
 - **Streams work through a relay** (`docs/call-deadline.md`, "Streams through a relay"). A call of a
   stream function of a relayed resource was answered `NotSupported`. The relay now passes the items,
   the end and an error of the next node on as they come, and `PullStream`, `HaltExecution`,
