@@ -132,7 +132,7 @@ async function direct() {
   return { client, proxy, sent: record(client), index, typeId: warehouse.getLocalTypeDefByType(Statics).id };
 }
 
-async function relayed() {
+async function relayed(withoutTypeId = false) {
   const origin = await host();
   await origin.put("sys/model", new Statics());
   const typeId = origin.getLocalTypeDefByType(Statics).id;
@@ -146,6 +146,15 @@ async function relayed() {
   await relay.put("sys/relay", upstream.getAttachedResource(held.instanceId)!);
 
   const client = await connect(relay);
+  if (withoutTypeId) {
+    const original = client.sendRequest.bind(client);
+    client.sendRequest = ((action: EpPacketRequest, ...args: unknown[]) => {
+      const reply = original(action, ...args);
+      return action === EpPacketRequest.AttachResource
+        ? reply.then((answer) => [0n, ...(answer as unknown[]).slice(1)])
+        : reply;
+    }) as typeof client.sendRequest;
+  }
   const proxy = (await client.get("sys/relay")) as Proxy;
   return { client, proxy, relay, origin, upstream, sent: record(client), forwarded: record(upstream) };
 }
@@ -195,7 +204,7 @@ describe.each(forms)("a static function called by name with %s", (_, call) => {
     expect(await call(proxy, "twice", [4])).toBe(8);
     expect(await all(call(proxy, "numbers", [3]) as AsyncStreamReply<number>)).toEqual([0, 1, 2]);
     expect(await all(call(proxy, "burst", [3]) as AsyncStreamReply<number>)).toEqual([0, 1, 2]);
-    expect(sent).toEqual(Array(3).fill(EpPacketRequest.InvokeFunction));
+    expect(sent).toEqual(Array(3).fill(EpPacketRequest.StaticCall));
   });
 });
 
@@ -225,6 +234,16 @@ describe("a static function called by name", () => {
       code: ExceptionCode.Cancelled,
     });
     await expect.poll(() => ended).toBe(before + 1);
+  });
+});
+
+describe("a relay that reports type id 0, as one up to 4.0.0-preview.2 does", () => {
+  it("gets a static function called by name through the resource", async () => {
+    const { proxy, sent } = await relayed(true);
+    expect(await proxy.twice(4)).toBe(8);
+    expect(await proxy.call("twice", 5)).toBe(10);
+    expect(await all(proxy.callWith("numbers", [3]) as AsyncStreamReply<number>)).toEqual([0, 1, 2]);
+    expect(sent).toEqual(Array(3).fill(EpPacketRequest.InvokeFunction));
   });
 });
 

@@ -3886,8 +3886,8 @@ export class EpConnection extends NetworkConnection {
    * The definition of the type a freshly attached resource reports. This connection's map has it
    * when `SyncTypeDefs` validated it or an earlier fetch brought it, so only a miss asks the node:
    * by type id, and through the resource when the node does not serve the type by id (a node
-   * reports id 0 for a resource it relays, which has no type id of its own, and may allow viewing
-   * a definition through the resource but not by id).
+   * may allow viewing a definition through the resource but not by id, and a TypeScript relay up
+   * to 4.0.0-preview.2 reports id 0).
    *
    * `requestedWithAttach` is a by-resource request already made together with the attach; it is
    * not repeated when it failed.
@@ -5099,12 +5099,12 @@ export class EpConnection extends NetworkConnection {
   }
 
   /**
-   * The type id this node reports for a resource it serves. A relayed resource (an `EpResource`)
-   * has no type id of this node's own, so it reports 0 and the peer asks for the definition
-   * through the resource (`TypeDefByResourceId`) instead of looking the id up here.
+   * The type id this node reports for a resource it serves. The definition of a relayed resource
+   * (an `EpResource`) has an id that this node gave it, never the next node's, which can name
+   * another class here (dotnet's `RemoteTypeDef.ServedId`).
    */
   private reportedTypeDefId(resource: IResource): bigint {
-    if (resource instanceof EpResource) return 0n;
+    if (resource instanceof EpResource) return this.warehouse!.relayedTypeDefId(resource.instance!.definition);
     return this.warehouse!.getLocalTypeDefByType(resource.constructor).id;
   }
 
@@ -5533,6 +5533,12 @@ export class EpConnection extends NetworkConnection {
     }
 
     const id = asBigInt(this.decode(tdu));
+    const relayed = this.relayedResourceOf(id);
+    if (relayed) {
+      await this.sendTypeDefOf(callbackId, relayed);
+      return;
+    }
+
     let local: ITypeDef;
     try {
       local = this.warehouse.getLocalTypeDefById(id);
@@ -5575,7 +5581,11 @@ export class EpConnection extends NetworkConnection {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ResourceNotFound);
       return;
     }
+    await this.sendTypeDefOf(callbackId, resource);
+  }
 
+  /** Answers with the definition of `resource`, when its managers let the peer view it. */
+  private async sendTypeDefOf(callbackId: number, resource: IResource): Promise<void> {
     if (
       !(await this.tryApplyManagers(
         null,
@@ -5588,23 +5598,14 @@ export class EpConnection extends NetworkConnection {
     )
       return;
 
-    // A relayed EpResource has no LocalTypeDef registration of its own on
-    // this warehouse. Its definition goes out under an id this node gives it,
-    // never the next node's, which can name another class here (dotnet's
-    // RemoteTypeDef.ServedId).
-    let id: bigint;
-    let kind: TypeDefKind;
-    if (resource instanceof EpResource) {
-      id = this.warehouse.relayedTypeDefId(resource.instance.definition);
-      kind = TypeDefKind.Resource;
-    } else {
-      const local = this.warehouse.getLocalTypeDefByType(resource.constructor);
-      id = local.id;
-      kind = local.kind;
-    }
-
-    const info = typeDefInfoFromTypeDef(id, kind, resource.instance.definition);
-    info.signature = computeTypeDefSignature(kind, resource.instance.definition, this.warehouse);
+    const warehouse = this.warehouse!;
+    const { definition } = resource.instance!;
+    const kind =
+      resource instanceof EpResource
+        ? TypeDefKind.Resource
+        : warehouse.getLocalTypeDefByType(resource.constructor).kind;
+    const info = typeDefInfoFromTypeDef(this.reportedTypeDefId(resource), kind, definition);
+    info.signature = computeTypeDefSignature(kind, definition, warehouse);
     this.sendReply(EpPacketReply.Completed, callbackId, compose(info, this.warehouse, this));
   }
 

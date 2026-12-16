@@ -6,7 +6,8 @@
   `callWith("twice", [3], options)` on a remote proxy failed on a TypeScript node with
   `TypeError: resource[ft.name] is not a function`. They now send `StaticCall` with the id of the
   type, as the .NET proxy does. No message changes its form.
-  - For a resource that a TypeScript relay serves they send `InvokeFunction`.
+  - A TypeScript relay up to 4.0.0-preview.2 reports no id for a type it relays; a resource of one
+    gets `InvokeFunction`.
   - A C# relay up to 4.0.0-preview.2 answers `StaticCall` for a type it relays with
     `MethodNotFound`; a later one sends the call on. With the older one call the function by index:
     `resource.invoke(index, args)`, or `invokeStream` for one that streams.
@@ -14,13 +15,15 @@
   `staticStreamCallWith(streamMode, typeId, index, args, options)`, the stream form of a static
   call (.NET's `StaticStreamCall`). `staticCall` of a static stream function returned a reply that
   cannot be iterated. A static stream function called by name returns an `AsyncStreamReply`.
-- **Fixed: a TypeScript relay could run, or show, the wrong class.** It sent the definition of a
-  resource it relays with the type id of the next node, which can be the id of a class of its own.
-  A `StaticCall` by that id, which is what a C# client sends for a static function, then ran a
-  function of that class, and a client that used both resources could take one definition for the
-  other. The relay now gives the type an id of its own and sends a `StaticCall` by it on to the next
-  node, streams included; the managers of the relayed resource judge it. No message changes its
-  form.
+- **Fixed: a C# client could not attach a resource through a TypeScript relay.** The relay reported
+  type id 0 for it, and the client failed with `TypeDefNotFound`. The relay now gives the type an id
+  of its own, reports it, and answers `TypeDefById` for it, as a C# relay does. No message changes
+  its form.
+- **Fixed: a TypeScript relay could run, or show, the wrong class.** The definition of a relayed
+  resource carried the type id of the next node, which can be the id of a class of the relay. A
+  `StaticCall` by it ran a function of that class, and a client that used both resources could take
+  one definition for the other. A `StaticCall` by the relay's id is now sent on to the next node,
+  streams included; the managers of the relayed resource judge it.
 - **A TypeScript node takes `InvokeFunction` for a static function**, as a C# node does, so
   `invoke(index, args)` works for one, also through a relay.
 

@@ -2207,8 +2207,8 @@ function getOrCreate<K>(map: Map<K, Set<(value: unknown) => void>>, key: K): Set
 
 /**
  * A call by name: the stream form for a function that streams, and a `StaticCall` by the type id
- * for a static one, as the .NET proxy sends. A TypeScript relay gets the static call through the
- * resource (see `typeIdOfNextNode`). Not a member of `EpResource`, where its name would shadow
+ * for a static one, as the .NET proxy sends. An older TypeScript relay gets the static call through
+ * the resource (see `typeIdOfNextNode`). Not a member of `EpResource`, where its name would shadow
  * a remote member on the proxy.
  */
 function invokeFunction<T>(
