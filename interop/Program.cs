@@ -234,6 +234,7 @@ var ragged = await wh.Put("sys/ragged", new RaggedProbe());
 ragged.Instance.Managers.Add(allowPropertySet);
 // Call deadlines: interop/deadline.test.ts.
 await wh.Put("sys/deadline", new DeadlineProbe());
+await wh.Put("sys/static", new StaticProbe());
 // A connection that dies without closing: interop/keep-alive.test.ts.
 await wh.Put("sys/alive", new KeepAliveProbe());
 // A model served behind a batcher, and its status: docs/serving.md, ServingProbe.cs.

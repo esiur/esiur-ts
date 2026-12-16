@@ -11,7 +11,7 @@ anything is sent. No wire change: the bytes are the ones the declared type has a
 | --- | --- |
 | `proxy.Name(...)`, `resource.invoke(index, args)`, `invokeLeased`, generated stubs (`_Invoke`) | yes, by the node's definition |
 | `proxy.Prop = v`, `setProperty`, `setResourceProperty`, `SetResourcePropertyAsync` | yes |
-| `connection.staticCall(typeId, ...)` and its variants | when the connection holds that TypeDef (`fetchTypeDefById`), otherwise as given |
+| `connection.staticCall(typeId, ...)`, `staticStreamCall` and their variants | when the connection holds that TypeDef (`fetchTypeDefById`), otherwise as given |
 | `connection.invoke(instanceId, ...)`, `connection.invokeWith(...)`, `connection.set(...)` | no: these are the raw calls, and send values as they are |
 | A relay forwarding a call (`forward: true`) | no: the node that binds the arguments judges them |
 

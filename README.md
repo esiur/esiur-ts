@@ -172,8 +172,12 @@ answers the full EP resource-management surface:
 // Create a resource of a registered type, with initial property values.
 const id = await client.createResource("sys/counter", typeDefId, new Map([[0, 42]]));
 
-// Static/class-level calls — no resource instance required.
+// Static/class-level calls — by type id, no resource instance required.
 const sum = await client.staticCall(typeDefId, addFunctionIndex, 3, 4);
+
+// The same by name, on any resource of the type the client holds.
+const calculator = await client.get("sys/calculator");
+const same = await calculator.add(3, 4);
 
 // Rename, detach (stop this connection's subscription), or delete.
 await client.moveResource(id, "renamed");
@@ -210,6 +214,11 @@ for await (const n of counter.countTo(5)) {
 takes call options; TypeScript sees an `AsyncReply` from both, so cast it to
 `AsyncStreamReply<number>`. By index it is
 `client.invokeStream(streamMode, instanceId, index, ...args)`.
+
+A `static` function can stream too. By name it is called like the others; by type
+id use `client.staticStreamCall(streamMode, typeDefId, index, ...args)`, or
+`staticStreamCallWith(streamMode, typeDefId, index, args, options)` for call
+options. `staticCall` gives a plain `AsyncReply`, which cannot be iterated.
 
 Iterate the call rather than awaiting it: `await` gives no items, only the end of
 the stream, and a pull stream that nobody pulls never ends.

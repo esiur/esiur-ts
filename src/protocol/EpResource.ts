@@ -13,7 +13,7 @@ import { ResourceOperation } from "../resource/ResourceOperation.js";
 import { ResourceCursor } from "../resource/ResourceCursor.js";
 import type { TypeDefLayout } from "./TypeDefSync.js";
 import { EpMemberUnavailableError } from "./EpMemberUnavailableError.js";
-import { adaptContract } from "./contractBinding.js";
+import { adaptContract, typeIdOfNextNode } from "./contractBinding.js";
 import {
   castArguments,
   castPropertyValue,
@@ -304,6 +304,8 @@ export class EpResource implements IResource, IDynamicRegionResource {
   attached = false;
 
   typeDefId?: bigint;
+  /** @internal See {@link typeIdOfNextNode}. */
+  [typeIdOfNextNode] = false;
   age = 0;
   cursor = ResourceCursor.empty();
   link = "";
@@ -2204,8 +2206,10 @@ function getOrCreate<K>(map: Map<K, Set<(value: unknown) => void>>, key: K): Set
 }
 
 /**
- * A call by name: the stream form for a function that streams. Not a member of `EpResource`,
- * where its name would shadow a remote member on the proxy.
+ * A call by name: the stream form for a function that streams, and a `StaticCall` by the type id
+ * for a static one, as the .NET proxy sends. A relay that has no id of its own for the type gets
+ * the static call through the resource. Not a member of `EpResource`, where its name would shadow
+ * a remote member on the proxy.
  */
 function invokeFunction<T>(
   resource: EpResource,
@@ -2213,6 +2217,17 @@ function invokeFunction<T>(
   args: unknown[],
   options?: EpCallOptions,
 ): AsyncReply<T> {
+  // As the node has it: a compiled contract may not say.
+  const { isStatic } = resource.remoteTemplate?.getFunctionByIndex(fn.index) ?? fn;
+  const typeId = isStatic && !resource[typeIdOfNextNode] ? resource.typeDefId : undefined;
+  if (typeId) {
+    // Checked and encoded like any call of the resource, with its declared return type.
+    const sent = resource["castArguments"](fn.index, args);
+    const given = resource["callOptions"](fn.index, options ?? {});
+    return fn.streamMode === StreamMode.None
+      ? (resource.connection.staticCallWith(typeId, fn.index, sent, given) as AsyncReply<T>)
+      : resource.connection.staticStreamCallWith<T>(fn.streamMode, typeId, fn.index, sent, given);
+  }
   return fn.streamMode === StreamMode.None
     ? (resource.invoke(fn.index, args, options) as AsyncReply<T>)
     : resource.invokeStream<T>(fn.index, args, fn.streamMode, options);

@@ -1,5 +1,23 @@
 # Release notes
 
+## Unreleased
+
+- **A static function can be called by name.** `proxy.twice(3)`, `call("twice", 3)` and
+  `callWith("twice", [3], options)` on a remote proxy failed on a TypeScript node with
+  `TypeError: resource[ft.name] is not a function`. They now send `StaticCall` with the id of the
+  type, as the .NET proxy does. No message changes its form.
+  - For a resource that a TypeScript relay serves they send `InvokeFunction`, because the relay has
+    no id of its own for the type.
+  - A C# relay answers `StaticCall` for a type it relays with `MethodNotFound`, to a C# client as
+    well. Call the function by index there: `resource.invoke(index, args)`, or `invokeStream` for
+    one that streams.
+- **New: `connection.staticStreamCall(streamMode, typeId, index, ...args)`** and
+  `staticStreamCallWith(streamMode, typeId, index, args, options)`, the stream form of a static
+  call (.NET's `StaticStreamCall`). `staticCall` of a static stream function returned a reply that
+  cannot be iterated. A static stream function called by name returns an `AsyncStreamReply`.
+- **A TypeScript node takes `InvokeFunction` for a static function**, as a C# node does, so
+  `invoke(index, args)` works for one, also through a relay.
+
 ## 4.0.0-preview.2 (2026-12-16)
 
 Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, React

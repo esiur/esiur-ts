@@ -173,7 +173,7 @@ import {
   wellKnownTypeDefById,
   wellKnownTypeDefByType,
 } from "../data/wellKnown.js";
-import { adaptContract } from "./contractBinding.js";
+import { adaptContract, typeIdOfNextNode } from "./contractBinding.js";
 import { TypedMap } from "../data/descriptors.js";
 import { ServedDeadline, callCancelled, deadlineExceeded, monotonicNow, startDeadlineTimer } from "./CallDeadline.js";
 import { RelayedInvocationContext, ServerInvocationContext, isIterableResult } from "./ServerInvocationContext.js";
@@ -2232,9 +2232,41 @@ export class EpConnection extends NetworkConnection {
 
   /** As {@link staticCall}, with the arguments in either form and the options of the call. */
   staticCallWith(typeId: bigint, index: number, args: unknown, options: EpCallOptions): AsyncReply {
+    return this.sendRequest(EpPacketRequest.StaticCall, this.staticCallPayload(typeId, index, args, options));
+  }
+
+  /**
+   * As {@link staticCall}, for a function that streams: the counterpart of {@link invokeStream}.
+   * A stream called with `staticCall` cannot be iterated or pulled.
+   */
+  staticStreamCall<T = unknown>(
+    streamMode: StreamMode,
+    typeId: bigint,
+    index: number,
+    ...args: unknown[]
+  ): AsyncStreamReply<T> {
+    return this.staticStreamCallWith<T>(streamMode, typeId, index, args, {});
+  }
+
+  /** As {@link staticStreamCall}, with the arguments in either form and the options of the call. */
+  staticStreamCallWith<T = unknown>(
+    streamMode: StreamMode,
+    typeId: bigint,
+    index: number,
+    args: unknown,
+    options: EpCallOptions,
+  ): AsyncStreamReply<T> {
+    return this.sendStreamRequest<T>(
+      streamMode,
+      EpPacketRequest.StaticCall,
+      this.staticCallPayload(typeId, index, args, options),
+    );
+  }
+
+  private staticCallPayload(typeId: bigint, index: number, args: unknown, options: EpCallOptions): CallPayload {
     const fn = this.cachedTypeDefs.get(typeId)?.template.getFunctionByIndex(index);
     if (fn && options.forward !== true) args = encodeArguments(fn, castArguments(fn, args));
-    return this.sendRequest(EpPacketRequest.StaticCall, new CallPayload([u64(typeId), u16(index)], args, options));
+    return new CallPayload([u64(typeId), u16(index)], args, options);
   }
 
   /** The low bit of the lease ids the peer allocates. */
@@ -3783,6 +3815,7 @@ export class EpConnection extends NetworkConnection {
       // one triple per property in index order.
       const list = reply as unknown[];
       let typeDefId = asBigInt(list[0]);
+      const withoutTypeId = typeDefId === 0n;
       const cursor = cursorFromWire(list[1], list[2]);
       const link = String(list[3] ?? "");
       const hops = asNumber(list[4]);
@@ -3828,6 +3861,7 @@ export class EpConnection extends NetworkConnection {
         link,
         hops,
       });
+      resource[typeIdOfNextNode] = withoutTypeId;
       // Publish the identity before decoding properties. Any back-reference in
       // the graph can now resolve to this placeholder instead of awaiting the
       // same attachment forever.
@@ -6421,13 +6455,18 @@ export class EpConnection extends NetworkConnection {
       }
       // A relayed EpResource has no real class method matching `ft.name` —
       // only its own bespoke invoke-by-index, which forwards the call to
-      // the upstream connection it's a proxy for.
-      result =
-        resource instanceof EpResource
-          ? resource.invoke(index, args, forwarding)
-          : (resource as unknown as Record<string, (...a: unknown[]) => unknown>)[ft.name](
-              ...withInvocationContext(ft, args, deadline),
-            );
+      // the upstream connection it's a proxy for. A static function goes on
+      // as the InvokeFunction it came as, which every node and relay takes.
+      if (resource instanceof EpResource) result = resource.invoke(index, args, forwarding);
+      else {
+        const values = withInvocationContext(ft, args, deadline);
+        // A static function is a member of the class; a C# node takes it through a resource too.
+        const local = ft.isStatic ? this.warehouse.getLocalTypeDefByType(resource.constructor) : null;
+        result =
+          local instanceof LocalTypeDef
+            ? local.invokeStaticFunction(ft.name, values)
+            : (resource as unknown as Record<string, (...a: unknown[]) => unknown>)[ft.name](...values);
+      }
     } catch (e) {
       this.failCall(callbackId, bound.call, e);
       return true;
