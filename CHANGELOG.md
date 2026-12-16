@@ -1,6 +1,11 @@
 # Release notes
 
-## Unreleased
+## 4.0.0-preview.2 (2026-12-16)
+
+Files, session tokens, call deadlines and cancellation, ragged and quantized tensors, React
+bindings over a connection with a state, and connections that notice when their peer is gone. The
+wire encoding is meant to be the one of 4.0.0. "Migration notes" at the end of this section says
+what an application has to change.
 
 - **Streams work through a relay** (`docs/call-deadline.md`, "Streams through a relay"). A call of a
   stream function of a relayed resource was answered `NotSupported`. The relay now passes the items,
@@ -104,8 +109,8 @@
   secrets of the session tokens issued in it, so code that reads it could sign in as the account.
   Nothing in the library needs a caller to have it; check `isAuthenticated` instead.
 
-- **Packaging.** Each entry point is one bundled file, which a build test keeps so. The README describes Esiur 4, links the React guide and shows how to
-  install a local tarball from `npm pack`.
+- **Packaging.** Each entry point is one bundled file, which a build test keeps so. The README
+  describes Esiur 4, links the React guide and shows how to install a local tarball from `npm pack`.
 
 - **Interop with the C# node's client-visible changes** (`interop/client-gaps.test.ts`). Checked
   against esiur-dotnet: a property the session may not read arrives as `null` in an attach; a
@@ -378,6 +383,32 @@
   queue of a served model or one that is stopping, answers an Execution error with this code.
   TypeScript nodes do not serve models. The interop suite calls the model the C# node serves
   behind a batcher, reads its `ServingStatus` and is told `Busy` (`interop/serving.test.ts`).
+
+### Migration notes
+
+Coming from 3.2, read the notes of 4.0.0-preview.1 below as well.
+
+- Upgrade a node and its clients together, also from 4.0.0-preview.1. Both previews speak protocol
+  version 2, so they accept each other's connection, and then calls between them fail with
+  `ParseError`. An encrypted session does not open between them.
+- A client of a node whose synchronous functions run for 30 s or longer raises `keepAliveTime`, or
+  sets `keepAliveInterval: 0`; otherwise the client takes the connection for lost while such a
+  function runs.
+- Automatic reconnect backs off from 1 s to 30 s instead of every 5 s. `reconnectBackoff: false`
+  keeps the fixed interval.
+- `onClose` is raised, and pending requests fail, during the call to `close()`, not after it.
+- A value that does not fit the type a node declares throws `DeclaredTypeError` before it is sent: a
+  fraction for an integer, a number out of range, `null` for a number.
+- A property write that the node refuses is rolled back, and reported by `propertyWriteFailed`. Use
+  `setProperty` to wait for the answer.
+- Code that looked for `InvokeDenied` (8) to see a rate limit looks for `RateLimitExceeded` (41). A
+  node with a rate policy now closes a connection after five denials within 60 s; set
+  `warehouse.configuration.rateControl.denialsBeforeConnectionBlock` to 0 to keep it open.
+- `EpConnection.authenticationSessionKey` is gone; check `isAuthenticated`.
+- A parameter's `maximumBytes` now also refuses an argument sent inline. Check the limits that are
+  below 4 MiB.
+- An application that carried its own `Symbol.metadata` shim for 4.0.0-preview.1, or an alias for
+  `ws` in Metro, can remove it.
 
 ## 4.0.0-preview.1
 
