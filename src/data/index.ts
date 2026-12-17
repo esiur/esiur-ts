@@ -23,6 +23,7 @@ export * from "./TensorHead.js";
 export * from "./TensorSource.js";
 export * from "./TensorChunks.js";
 export * from "./Leases.js";
+export * from "./StreamItems.js";
 export * from "./TensorCast.js";
 export * from "./types/ITypeDef.js";
 export * from "./types/TypeDefInfo.js";

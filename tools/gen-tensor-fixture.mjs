@@ -45,6 +45,9 @@
 // The callDeadlines section (docs/call-deadline.md) holds whole call requests that end in a
 // Deadline, and the ones a node refuses for it.
 //
+// The stream sections (streamItems, streamItemRejects, pulls, pullRejects: docs/stream-items.md)
+// hold whole Chunk replies and PullStream requests, and the ones a reader refuses.
+//
 // The token sections (tokenDerivations, tokenIdRejects, tokenHandshakes, tokenRequests,
 // tokenReplies: docs/session-token.md of esiur-dotnet) hold the values a session token is made
 // of, texts that are no id, a whole token-sha3-v1 handshake with fixed nonces, and the packets of
@@ -4704,7 +4707,7 @@ const {
 
 // The codes of the document, checked against the library's.
 const CODES = {
-  request: { InvokeFunction: 0x0, GetPropertyRegion: 0x6, GetLeaseRegion: 0x7, ProcedureCall: 0x19, StaticCall: 0x1a },
+  request: { InvokeFunction: 0x0, GetPropertyRegion: 0x6, GetLeaseRegion: 0x7, ProcedureCall: 0x19, StaticCall: 0x1a, PullStream: 0x1c },
   reply: { Completed: 0x0, Leased: 0x3, PermissionError: 0x4, ExecutionError: 0x5, Chunk: 0x9 },
   notification: { EventOccurred: 0x1, LeaseEnded: 0xc },
   exception: { RuntimeException: 0, ParseError: 36, Timeout: 37, ParserLimitExceeded: 42, LeaseNotFound: 48, TransferFailed: 49, DeadlineExceeded: 50 },
@@ -6094,6 +6097,118 @@ for (const [name, item] of [
   ["float", [0x1a, ...elements("Float32", [250])]],
 ])
   await addCallDeadline(name, { item, error: "The deadline must be an integer from 0 to 2147483647." });
+
+// ---- streams (docs/stream-items.md) ------------------------------------------------
+//
+// `streamItems` holds Chunk replies, each a list that starts with `value`, the item: tagged as in
+// the lease sections, with { list: [...] } for a List. `records` is as there. `composed` says
+// whether a node composes these bytes; the others have items after the value, which a reader
+// ignores. `streamItemRejects` holds Chunk replies that end the request with the Management error
+// ParseError and `message`. `pulls` holds PullStream requests for the stream `execution`, and
+// `pullRejects` the ones a node answers with ParseError and `message`.
+
+const { composeStreamItem, readStreamItem, composePullStream, readPullStream, StreamErrors } = lib;
+
+const listV = (...values) => ({ list: values });
+const referenceItem = (value) => ("list" in value ? tdu(LIST, value.list.flatMap(referenceItem)) : referenceArgument(value));
+const libItem = (value) =>
+  "list" in value ? value.list.map(libItem) : "uint8" in value ? u8(value.uint8) : libArgument(value);
+const taggedItem = (value) =>
+  value === null
+    ? nullV
+    : typeof value === "number"
+      ? uint8V(value)
+      : Array.isArray(value)
+        ? listV(...value.map(taggedItem))
+        : taggedArgument(value);
+/** The value of a whole packet, measured. */
+function valueOf(bytes, action) {
+  const packet = new EpPacket();
+  if (packet.parse(Uint8Array.from(bytes), 0, bytes.length) !== bytes.length || packet.action !== action)
+    throw new Error(`streams: ${hex(bytes)} is not the packet it is meant to be.`);
+  return packet.tdu;
+}
+
+const streamItems = [];
+function addStreamItem(name, value, more = null) {
+  const callbackId = 5;
+  const reference = referenceReply(CODES.reply.Chunk, callbackId, tdu(LIST, concat(referenceItem(value), more ?? [])));
+  const library = EpPacket.composeReply(EpPacketReply.Chunk, callbackId, composeStreamItem(libItem(value), LEASE_WAREHOUSE));
+  if (more === null) agree(`streamItems/${name}`, reference, library);
+  else if (hex(library) === hex(reference)) throw new Error(`streamItems/${name}: a node composes no more than the value.`);
+  const item = readStreamItem(valueOf(reference, EpPacketReply.Chunk));
+  const read = taggedItem(Codec.parse(item.data, item.tduOffset, LEASE_WAREHOUSE));
+  if (!same(read, value)) throw new Error(`streamItems/${name}: the library reads ${JSON.stringify(read)}.`);
+  checked++;
+  streamItems.push({ name, callbackId, value, records: recordsUsed([value]), composed: more === null, packet: hex(reference) });
+}
+addStreamItem("null", nullV);
+addStreamItem("integer", uint8V(5));
+addStreamItem("text", textV("Hello"));
+// 303 bytes of value: the length of the list takes two bytes.
+addStreamItem("text-of-300", textV("x".repeat(300)));
+addStreamItem("empty-list", listV());
+addStreamItem("list", listV(uint8V(1), uint8V(2)));
+addStreamItem("tensor", tensorV("Float32", [2, 3], sixFloats));
+addStreamItem("record", recordV("LeasedOuter", [textV("a"), textV("b")]));
+addStreamItem("two-items-after-the-value", textV("Hello"), concat(referenceUInt32List([1, 3]), referenceValue(textV("a later item"))));
+// The example under "Cost" of the document.
+if (streamItems.find((entry) => entry.name === "text").packet !== "a905000000" + "4a07" + "490548656c6c6f")
+  throw new Error("streamItems/text: not the bytes of the document.");
+
+const streamItemRejects = [];
+function addStreamItemReject(name, value) {
+  const callbackId = 5;
+  // A reply without a value has no HAS_VALUE bit and ends after the callback id.
+  const reference = value === null ? concat([0x80 | CODES.reply.Chunk], u32(callbackId)) : referenceReply(CODES.reply.Chunk, callbackId, value);
+  const refusal = thrownNow(() => readStreamItem(valueOf(reference, EpPacketReply.Chunk)));
+  if (refusal !== StreamErrors.item) throw new Error(`streamItemRejects/${name}: the library says ${JSON.stringify(refusal)}.`);
+  checked++;
+  streamItemRejects.push({ name, callbackId, message: refusal, packet: hex(reference) });
+}
+addStreamItemReject("no-value", null);
+addStreamItemReject("bare-text", referenceValue(textV("Hello")));
+addStreamItemReject("bare-null", [0x00]);
+// A typed list is a value, and no List.
+addStreamItemReject("bare-typed-list", referenceUInt32List([1, 2]));
+addStreamItemReject("empty-list", tdu(LIST, []));
+
+const pulls = [];
+function addPull(name, execution, { item = null, more = [] } = {}) {
+  const callbackId = 7;
+  const composed = item === null && more.length === 0;
+  const reference = referenceRequest(
+    CODES.request.PullStream, callbackId, tdu(LIST, concat(item ?? unsigned(BigInt(execution)), more)));
+  const library = EpPacket.composeRequest(EpPacketRequest.PullStream, callbackId, composePullStream(execution));
+  if (composed) agree(`pulls/${name}`, reference, library);
+  else if (hex(library) === hex(reference)) throw new Error(`pulls/${name}: a caller composes this.`);
+  if (readPullStream(valueOf(reference, EpPacketRequest.PullStream)) !== execution)
+    throw new Error(`pulls/${name}: the library reads another id.`);
+  checked++;
+  pulls.push({ name, callbackId, execution, composed, packet: hex(reference) });
+}
+addPull("one-byte", 5);
+addPull("two-bytes", 300);
+addPull("four-bytes", 70_000);
+addPull("largest", 0xffffffff);
+// Read at any width, signed or not.
+addPull("as-int64", 5, { item: [0x21, ...littleEndian(5n, 8)] });
+addPull("an-item-after-the-id", 5, { more: unsigned(16n) });
+
+const pullRejects = [];
+function addPullReject(name, value) {
+  const callbackId = 7;
+  const reference = referenceRequest(CODES.request.PullStream, callbackId, value);
+  const refusal = thrownNow(() => readPullStream(valueOf(reference, EpPacketRequest.PullStream)));
+  if (refusal !== StreamErrors.pull) throw new Error(`pullRejects/${name}: the library says ${JSON.stringify(refusal)}.`);
+  checked++;
+  pullRejects.push({ name, callbackId, message: refusal, packet: hex(reference) });
+}
+addPullReject("bare-id", unsigned(5n));
+addPullReject("empty-list", tdu(LIST, []));
+addPullReject("text-first", tdu(LIST, referenceValue(textV("5"))));
+addPullReject("float-first", tdu(LIST, [0x1a, ...elements("Float32", [5])]));
+addPullReject("negative-first", tdu(LIST, [0x09, 0xff]));
 
 // ---- quantized tensors (docs/tensor-quantized.md) --------------------------------
 //
@@ -8086,6 +8201,10 @@ const sections = {
   leaseRejects,
   leaseScripts,
   callDeadlines,
+  streamItems,
+  streamItemRejects,
+  pulls,
+  pullRejects,
   wellKnown,
   quantized,
   quantizedAccepts,

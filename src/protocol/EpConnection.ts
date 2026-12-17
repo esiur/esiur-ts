@@ -131,6 +131,7 @@ import {
   type LeasedReplyRead,
 } from "../data/Leases.js";
 import { LeaseRef } from "../data/LeaseRef.js";
+import { composePullStream, composeStreamItem, readPullStream, readStreamItem } from "../data/StreamItems.js";
 import {
   ConnectionLeases,
   LeaseCopies,
@@ -2706,7 +2707,7 @@ export class EpConnection extends NetworkConnection {
     const streamReply = (callbackId: number): AsyncStreamReply<T> =>
       new AsyncStreamReply<T>(
         streamMode,
-        () => this.sendRequest(EpPacketRequest.PullStream, callbackId),
+        () => this.sendRequest(EpPacketRequest.PullStream, new PullPayload(callbackId)),
         () => this.sendRequest(EpPacketRequest.TerminateExecution, callbackId),
         () => this.sendRequest(EpPacketRequest.HaltExecution, callbackId),
         () => this.sendRequest(EpPacketRequest.ResumeExecution, callbackId),
@@ -4351,13 +4352,21 @@ export class EpConnection extends NetworkConnection {
     this.sendReply(EpPacketReply.Progress, callbackId, value, max);
   }
 
-  /** Encode request/reply arguments: one value as-is, multiple as a list, none → no TDU. */
+  /**
+   * Encode request/reply arguments: one value as-is, multiple as a list, none → no TDU. The two
+   * messages of a stream that are lists of one item are given as their payload classes.
+   */
   private composeArgs(args: unknown[]): Uint8Array | undefined {
     // A call is composed by sendCall, which decides its leases; nothing else composes one.
     if (args.some((arg) => arg instanceof CallPayload))
       throw new TypeError("A call request is composed with its leases when it is sent; it is not a value.");
     if (args.length === 0) return undefined;
-    if (args.length === 1) return compose(args[0], this.warehouse, this);
+    if (args.length === 1) {
+      const [arg] = args;
+      if (arg instanceof ChunkPayload) return composeStreamItem(arg.value, this.warehouse, this);
+      if (arg instanceof PullPayload) return composePullStream(arg.execution, this);
+      return compose(arg, this.warehouse, this);
+    }
     return compose(args, this.warehouse, this);
   }
 
@@ -7012,8 +7021,7 @@ export class EpConnection extends NetworkConnection {
    * validation") or one the peer's limits refuse: an item cannot be a head
    * (docs/tensor-arguments.md, "Events and stream items"). Returns false when it sent the error.
    */
-  private sendFunctionResult(
-    action: EpPacketReply,
+  private sendStreamItem(
     callbackId: number,
     ft: FunctionTemplate | undefined,
     result: unknown,
@@ -7032,7 +7040,7 @@ export class EpConnection extends NetworkConnection {
         return false;
       }
     }
-    return this.sendReply(action, callbackId, value);
+    return this.sendReply(EpPacketReply.Chunk, callbackId, new ChunkPayload(value));
   }
 
   /**
@@ -7122,7 +7130,7 @@ export class EpConnection extends NetworkConnection {
         if (!begun || context.isTerminated || !this.invocations.has(callbackId)) return;
         let sent = false;
         try {
-          sent = this.sendFunctionResult(EpPacketReply.Chunk, callbackId, ft, value);
+          sent = this.sendStreamItem(callbackId, ft, value);
         } catch (error) {
           guarded(() => this.sendFailure(callbackId, error, true));
         }
@@ -7174,7 +7182,7 @@ export class EpConnection extends NetworkConnection {
         if (context.isTerminated) return;
         if (r.done) break;
         // An item the declared return type does not accept ends the stream with that error.
-        if (!this.sendFunctionResult(EpPacketReply.Chunk, executionCallbackId, context.definition, r.value)) {
+        if (!this.sendStreamItem(executionCallbackId, context.definition, r.value)) {
           this.invocations.delete(executionCallbackId);
           await this.terminateQuietly(context);
           return;
@@ -7208,12 +7216,18 @@ export class EpConnection extends NetworkConnection {
 
   /** Server handler (PullStream): advance a `Pull`-mode stream by one item. */
   private async epRequestPullStream(callbackId: number, tdu: PlainTdu | null): Promise<void> {
-    if (!tdu || !this.warehouse) {
+    if (!this.warehouse) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError);
       return;
     }
 
-    const executionCallbackId = Number(this.decode(tdu));
+    let executionCallbackId: number;
+    try {
+      executionCallbackId = readPullStream(tdu);
+    } catch (error) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.ParseError, (error as Error).message);
+      return;
+    }
     const context = this.invocations.get(executionCallbackId);
     if (!context || context.streamMode !== StreamMode.Pull) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAllowed);
@@ -7247,7 +7261,7 @@ export class EpConnection extends NetworkConnection {
         this.invocations.delete(executionCallbackId);
         this.sendReply(EpPacketReply.Completed, executionCallbackId);
       } else if (
-        !this.sendFunctionResult(EpPacketReply.Chunk, executionCallbackId, context.definition, r.value)
+        !this.sendStreamItem(executionCallbackId, context.definition, r.value)
       ) {
         // An item the declared return type does not accept ends the stream with that error.
         this.invocations.delete(executionCallbackId);
@@ -8698,7 +8712,7 @@ export class EpConnection extends NetworkConnection {
     const previous = this.chunkDecodeQueues.get(callbackId) ?? Promise.resolve();
     const next = previous
       .then(async () => {
-        const value = await this.decodeAsync(tdu);
+        const value = await this.decodeAsync(readStreamItem(tdu));
         // An item with a QuantizedTensor that breaks a rule of its own ends the stream with
         // Execution RuntimeException (docs/tensor-quantized.md, "Validation").
         if (checked && holdsWellKnownRecord(value)) validateQuantizedDeep(value);
@@ -9227,6 +9241,16 @@ class CallPayload {
     readonly args: unknown,
     readonly options: EpCallOptions = {},
   ) {}
+}
+
+/** The value of a `Chunk`, `[Value]` (docs/stream-items.md). */
+class ChunkPayload {
+  constructor(readonly value: unknown) {}
+}
+
+/** The value of a `PullStream`, `[Execution]` (docs/stream-items.md). */
+class PullPayload {
+  constructor(readonly execution: number) {}
 }
 
 /** A leased value could not be read, sent or found (docs/tensor-arguments.md, "Exception codes"). */

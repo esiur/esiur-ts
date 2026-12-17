@@ -23,6 +23,7 @@ import {
   readLeasedReply,
   readRegionReply,
 } from "../../src/data/Leases.js";
+import { StreamErrors, composePullStream, composeStreamItem, readPullStream, readStreamItem } from "../../src/data/StreamItems.js";
 import {
   Tensor,
   float8E4M3FromNumber,
@@ -126,6 +127,9 @@ import { composeForSignature, name64, signatureOf } from "../../src/data/typeDef
  * connection.
  * `callDeadlines` (docs/call-deadline.md) holds call requests that end in a
  * `Deadline`, and the ones refused for it.
+ * The stream sections (docs/stream-items.md): `streamItems` holds `Chunk`
+ * replies and the item of each, `pulls` `PullStream` requests and the stream
+ * each names; `streamItemRejects` and `pullRejects` the ones refused.
  * The quantized sections (docs/tensor-quantized.md): `wellKnown` pins the
  * built-in definition of `Esiur.QuantizedTensor` (its fixed TypeDefInfo and
  * signature) and the references to it; `quantized` holds records that compose
@@ -550,6 +554,22 @@ interface TensorFixture {
     error: string | null;
     packet: string;
   }>;
+  /** `Chunk` replies: `value` is the item. */
+  streamItems: Array<{
+    name: string;
+    callbackId: number;
+    value: StreamItemValue;
+    records: LeaseRecordType[];
+    /** Whether a node composes these bytes; the others have items after the value. */
+    composed: boolean;
+    packet: string;
+  }>;
+  /** `Chunk` replies that end the request with `ParseError` and `message`. */
+  streamItemRejects: Array<{ name: string; callbackId: number; message: string; packet: string }>;
+  /** `PullStream` requests. */
+  pulls: Array<{ name: string; callbackId: number; execution: number; composed: boolean; packet: string }>;
+  /** `PullStream` requests a node answers with `ParseError` and `message`. */
+  pullRejects: Array<{ name: string; callbackId: number; message: string; packet: string }>;
   /** The well-known definitions (docs/tensor-quantized.md): the definition, its references, and a reject. */
   wellKnown: Array<
     | {
@@ -648,6 +668,9 @@ type LeaseValue =
   | { record: { typeDefId: string; fields: LeaseValue[] } }
   | { tuple: { types: string[]; elements: LeaseValue[] } }
   | { int32List: number[] };
+
+/** An item of a stream: a value of the lease sections, or a `List`. */
+type StreamItemValue = LeaseValue | { null: true } | { uint8: number } | { list: StreamItemValue[] };
 
 interface LeaseHead {
   leaseId: number;
@@ -3015,6 +3038,74 @@ describe("tensor conformance fixture (tensor-v1.json)", () => {
     ]);
     expect(LeaseErrors.deadlineExceeded(250)).toBe("The deadline of 250 ms passed.");
     expect(ExceptionCode.DeadlineExceeded).toBe(50);
+  });
+
+  describe("stream items", () => {
+    const itemOf = (value: StreamItemValue): unknown => {
+      if ("null" in value) return null;
+      if ("uint8" in value) return u8(value.uint8);
+      if ("list" in value) return value.list.map(itemOf);
+      return leaseArgument(value);
+    };
+    const describeItem = (value: unknown): unknown => {
+      if (value === null) return { null: true };
+      if (typeof value === "number") return { uint8: value };
+      if (Array.isArray(value)) return { list: value.map(describeItem) };
+      return describeLease(value);
+    };
+    const tduOf = (packet: string): EpPacket["tdu"] => {
+      const parsed = new EpPacket();
+      const data = bytes(packet);
+      expect(parsed.parse(data, 0, data.length)).toBe(data.length);
+      return parsed.tdu;
+    };
+
+    const names = (entries: ReadonlyArray<{ name: string }>): string[] => entries.map((entry) => entry.name);
+
+    it("are the cases of the document", () => {
+      expect(names(fixture.streamItems)).toEqual([
+        "null", "integer", "text", "text-of-300", "empty-list", "list", "tensor", "record", "two-items-after-the-value",
+      ]);
+      expect(names(fixture.streamItemRejects)).toEqual(["no-value", "bare-text", "bare-null", "bare-typed-list", "empty-list"]);
+      expect(names(fixture.pulls)).toEqual(["one-byte", "two-bytes", "four-bytes", "largest", "as-int64", "an-item-after-the-id"]);
+      expect(names(fixture.pullRejects)).toEqual(["bare-id", "empty-list", "text-first", "float-first", "negative-first"]);
+      expect(fixture.streamItems.find((entry) => entry.name === "text")!.packet).toBe("a905000000" + "4a07490548656c6c6f");
+    });
+
+    it.each(fixture.streamItems)("$name", async (entry) => {
+      const composed = hex(
+        EpPacket.composeReply(EpPacketReply.Chunk, entry.callbackId, composeStreamItem(itemOf(entry.value), leaseWarehouse)),
+      );
+      if (entry.composed) expect(composed).toBe(entry.packet);
+      else expect(composed).not.toBe(entry.packet);
+
+      expectPacket(bytes(entry.packet), EpPacketMethod.Reply, EpPacketReply.Chunk, entry.callbackId);
+      const item = readStreamItem(tduOf(entry.packet));
+      expect(describeItem(parse(item.data, item.tduOffset, leaseWarehouse))).toEqual(entry.value);
+      expect(describeItem((await parseAsync(item.data, item.tduOffset, leaseWarehouse, undefined, null)).value)).toEqual(entry.value);
+    });
+
+    it.each(fixture.streamItemRejects)("refuses $name", (entry) => {
+      expectPacket(bytes(entry.packet), EpPacketMethod.Reply, EpPacketReply.Chunk, entry.callbackId);
+      expect(entry.message).toBe(StreamErrors.item);
+      expect(() => readStreamItem(tduOf(entry.packet))).toThrow(new CallValueError(entry.message));
+    });
+
+    it.each(fixture.pulls)("pull $name", (entry) => {
+      const composed = hex(
+        EpPacket.composeRequest(EpPacketRequest.PullStream, entry.callbackId, composePullStream(entry.execution)),
+      );
+      if (entry.composed) expect(composed).toBe(entry.packet);
+      else expect(composed).not.toBe(entry.packet);
+      expectPacket(bytes(entry.packet), EpPacketMethod.Request, EpPacketRequest.PullStream, entry.callbackId);
+      expect(readPullStream(tduOf(entry.packet))).toBe(entry.execution);
+    });
+
+    it.each(fixture.pullRejects)("refuses the pull $name", (entry) => {
+      expectPacket(bytes(entry.packet), EpPacketMethod.Request, EpPacketRequest.PullStream, entry.callbackId);
+      expect(entry.message).toBe(StreamErrors.pull);
+      expect(() => readPullStream(tduOf(entry.packet))).toThrow(new CallValueError(entry.message));
+    });
   });
 
   describe("call deadlines", () => {
