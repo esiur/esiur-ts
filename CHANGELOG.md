@@ -1,6 +1,10 @@
 # Release notes
 
-## Unreleased
+## 4.0.0-preview.3 (2026-12-17)
+
+Stream messages in the form 4.0.0 keeps, relays that pass on what a call sends, and a faster restore
+after a reconnect. Streams do not work between this version and 4.0.0-preview.2: upgrade a node and
+its clients together.
 
 - **Breaking for 4.0 previews.** Two messages of a stream are lists now (`docs/stream-items.md`), so
   that they can be given more items later without another break: the reply `Chunk` is `[Value]`
@@ -40,6 +44,9 @@
   ids a reference could lead to another resource, or start an attach the node refused as a duplicate.
 - **A change that arrives while its resource is restored is kept.** The older state of the restore
   could overwrite it.
+- **A .NET node of the same version has its port to itself on Windows**, where a second one could
+  listen on the same port without an error. Nothing changes in this library: an `EpServer` or
+  `EpHttpServer` on a taken port and address was refused already (`EADDRINUSE`).
 
 ## 4.0.0-preview.2 (2026-12-16)
 
