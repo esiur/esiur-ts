@@ -245,6 +245,8 @@ await wh.Put("sys/tensor", new TensorProbe());
 await wh.Put("sys/quantized", new QuantizedProbe());
 // Leased arguments and results: interop/tensor-calls.test.ts.
 await wh.Put("sys/lease", new LeaseProbe());
+// For interop/deadline.test.ts, which runs beside interop/tensor-calls.test.ts: each counts its own calls.
+await wh.Put("sys/cancelled-lease", new LeaseProbe());
 // Files as leased UInt8 tensors: interop/file-transfer.test.ts.
 await wh.Put("sys/file", new FileLeaseProbe());
 // The node of esiur-dotnet docs/file-transfer.md, "Facts for the other libraries": FileProbe.cs is

@@ -219,7 +219,7 @@ describe("cross-language call deadlines: TS client ↔ C# Esiur server", () => {
     const client = await EpConnection.connect(endpoint, new Warehouse(), { inlineTensorLimit: 1024 });
     const staleFlushPollMs = EpConnection.StaleFlushPollMs;
     try {
-      const probe = (await client.get("sys/lease")) as EpResource;
+      const probe = (await client.get("sys/cancelled-lease")) as EpResource;
       const index = (name: string): number => probe.typeDef.getFunctionByName(name)!.index;
       const calls = async (): Promise<number> => Number(await probe.invoke(index("Calls"), []));
       const before = await calls();
