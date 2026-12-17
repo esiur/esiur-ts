@@ -122,8 +122,11 @@ describe.each([
   });
 });
 
-it("a TypeScript client gets the chunks of a C# call that is not a stream", async () => {
-  const client = await EpConnection.connect(node, new Warehouse());
+it.each([
+  ["directly", false],
+  ["through a TypeScript relay", true],
+] as const)("a TypeScript client gets the chunks of a C# call that is not a stream, %s", async (_, relay) => {
+  const client = await EpConnection.connect(relay ? await host(true) : node, new Warehouse());
   cleanup.push(() => client.close());
   const probe = (await client.get("sys/stream")) as EpResource;
   const received: unknown[] = [];

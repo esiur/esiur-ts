@@ -22,6 +22,22 @@ export function isResource(value: unknown): value is IResource {
   );
 }
 
+let refusing = 0;
+
+/**
+ * Composes a value for the caller of a function. A resource of another node that this node has
+ * not put in its warehouse has no id here under which the caller could attach it: it fails the
+ * composition, where a property or an event holds `null` for it.
+ */
+export function refusingUnheldResources<T>(compose: () => T): T {
+  refusing++;
+  try {
+    return compose();
+  } finally {
+    refusing--;
+  }
+}
+
 /**
  * Compose an IResource reference using the same ownership direction as dotnet:
  * a proxy owned by the destination connection is LocalResource; a resource
@@ -35,6 +51,10 @@ export function resourceCompose(
   const remote = value as RemoteResourceLike;
   const isLocalToPeer = remote.connection != null && remote.connection === connection;
   const instanceId = isLocalToPeer ? remote.instanceId : value.instance?.id;
+
+  const isRemote = remote.connection != null && remote.instanceId != null;
+  if (refusing > 0 && isRemote && !isLocalToPeer && value.instance == null)
+    throw new Error("A resource of another node cannot be passed on: this node has not put it in its warehouse.");
 
   if (
     instanceId == null ||

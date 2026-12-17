@@ -19,6 +19,16 @@
   before, now ends its stream with `ParserLimitExceeded`.
 - **The shared conformance fixture has stream vectors**: `streamItems`, `streamItemRejects`, `pulls`
   and `pullRejects`, 25 entries.
+- **A relay passes on the chunks of a call that is not a stream**, which a function of a .NET node
+  sends with `InvocationContext.Chunk`. They were dropped at the relay, and only the result arrived.
+- **A stream whose item the caller cannot read is stopped at the node.** Only the caller's end failed
+  before, so the function stayed open at the node until the connection closed. The caller now
+  sends `TerminateExecution` for it, as it does when it leaves a stream early.
+- **A relay no longer answers `null` for a resource it does not hold.** A result, stream item or chunk
+  that refers to a resource of another node, which the relay has not put in its warehouse, now fails
+  with Execution `RuntimeException` ("A resource of another node cannot be passed on: this node has
+  not put it in its warehouse."). A property or an event still holds `null` for it, so that the
+  resource it belongs to can be attached.
 
 ## 4.0.0-preview.2 (2026-12-16)
 

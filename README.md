@@ -163,6 +163,10 @@ A third node connecting only to B can now attach `sys/relay` and use it
 exactly as if it were local to B, including calls and events that round-trip
 back through B to the original resource on A.
 
+B passes on only resources it has put in its own warehouse. A call whose
+result refers to another resource of A fails with an error that says so; a
+property or an event holds `null` for it.
+
 ## Resource lifecycle, static calls, and streaming
 
 Beyond property/function/event access, a server built with `EpServer`

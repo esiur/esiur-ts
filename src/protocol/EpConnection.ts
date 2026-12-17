@@ -83,7 +83,7 @@ import {
 } from "../resource/WarehouseConfiguration.js";
 import { TypeDef, type ArgumentTemplate, type MemberTemplate, type FunctionTemplate } from "../resource/template.js";
 import type { IResource } from "../resource/IResource.js";
-import "../resource/resources.js";
+import { refusingUnheldResources } from "../resource/resources.js";
 import {
   isDynamicRegionResource,
   isDynamicResource,
@@ -357,6 +357,11 @@ export interface EpCallOptions {
   /** @internal The connection whose `maximumLeases` forwarding leases count against. */
   countAgainst?: EpConnection;
   /**
+   * @internal Given the chunks of a call that is not a stream, in their order and before its
+   * result: a relay passes them on.
+   */
+  onChunk?: (value: unknown) => void;
+  /**
    * Progress of the call's leased arguments, as the node reads them (docs/file-transfer.md): the
    * bytes served so far and the bytes of every leased argument of the call. Served bytes are the
    * highest offset each lease was read to, so they never go back when the node reads a region
@@ -401,6 +406,8 @@ interface ServedCall {
   readonly end: () => void;
   /** The deadline of the call, which answers it when it passes. */
   readonly deadline: ServedDeadline | null;
+  /** Set once a relayed chunk was answered with an error: the call has had its ending reply. */
+  refused?: boolean;
 }
 
 const NO_SERVED_CALL: ServedCall = { relay: false, session: null, end: () => undefined, deadline: null };
@@ -2075,8 +2082,10 @@ export class EpConnection extends NetworkConnection {
   /** Send a request and return a reply that settles when the peer responds. */
   sendRequest(action: EpPacketRequest, ...args: unknown[]): AsyncReply {
     // A call composes its tensors through the head-or-inline decision (docs/tensor-arguments.md).
-    if (args.length === 1 && args[0] instanceof CallPayload)
-      return this.sendCall(action, args[0], () => new AsyncReply());
+    if (args.length === 1 && args[0] instanceof CallPayload) {
+      const { onChunk } = args[0].options;
+      return this.sendCall(action, args[0], () => (onChunk ? new AsyncReply().chunk(onChunk) : new AsyncReply()));
+    }
     const reply = new AsyncReply();
     if (!this.isConnected) {
       reply.triggerError(
@@ -4304,7 +4313,8 @@ export class EpConnection extends NetworkConnection {
     this.runtimeMetrics?.sentReply(isErrorReply);
     let packet: Uint8Array;
     try {
-      packet = EpPacket.composeReply(action, callbackId, this.composeArgs(args));
+      const compose = (): Uint8Array => EpPacket.composeReply(action, callbackId, this.composeArgs(args));
+      packet = args[0] instanceof ChunkPayload ? refusingUnheldResources(compose) : compose();
     } catch (error) {
       if (isErrorReply) throw error;
       // The reply value can't be serialized (an unsupported type, or one over
@@ -6544,8 +6554,10 @@ export class EpConnection extends NetworkConnection {
       // only its own bespoke invoke-by-index, which forwards the call to
       // the upstream connection it's a proxy for. A static function goes on
       // as the InvokeFunction it came as, which every node and relay takes.
-      if (resource instanceof EpResource) result = resource.invoke(index, args, forwarding);
-      else {
+      if (resource instanceof EpResource) {
+        forwarding.onChunk = (value) => this.relayChunk(callbackId, value, bound.call);
+        result = resource.invoke(index, args, forwarding);
+      } else {
         const values = withInvocationContext(ft, args, deadline);
         // A static function is a member of the class; a C# node takes it through a resource too.
         const local = ft.isStatic ? this.warehouse!.getLocalTypeDefByType(resource.constructor) : null;
@@ -6933,7 +6945,7 @@ export class EpConnection extends NetworkConnection {
    * if its timer is late (docs/call-deadline.md, "Node", step 4).
    */
   private answers(call: ServedCall): boolean {
-    if (call.deadline?.check()) return false;
+    if (call.refused || call.deadline?.check()) return false;
     return call.session === null ? this.isConnected : this.leases.isSession(call.session);
   }
 
@@ -6986,17 +6998,19 @@ export class EpConnection extends NetworkConnection {
       return;
     }
     if (prepared.registered.length === 0 && prepared.returned.length === 0) {
-      this.sendReply(EpPacketReply.Completed, callbackId, prepared.values[0]);
+      refusingUnheldResources(() => this.sendReply(EpPacketReply.Completed, callbackId, prepared.values[0]));
       return;
     }
 
     let packet: Uint8Array;
     try {
-      const composed = composeLeasedReply(prepared.values[0], {
-        warehouse: this.warehouse,
-        connection: this,
-        senderParity: this.ownLeaseParity,
-      });
+      const composed = refusingUnheldResources(() =>
+        composeLeasedReply(prepared.values[0], {
+          warehouse: this.warehouse,
+          connection: this,
+          senderParity: this.ownLeaseParity,
+        }),
+      );
       packet = EpPacket.composeReply(EpPacketReply.Leased, callbackId, composed.value);
     } catch (error) {
       // Ending a forwarding lease releases the handle it reads.
@@ -7154,6 +7168,20 @@ export class EpConnection extends NetworkConnection {
           if (answers) this.sendFailure(callbackId, error, true);
         }),
     });
+  }
+
+  /**
+   * Passes on a chunk of a relayed call that is not a stream. One the caller cannot be sent was
+   * answered with its error, which ends the call: what comes after it is dropped.
+   */
+  private relayChunk(callbackId: number, value: unknown, call: ServedCall): void {
+    try {
+      if (!this.answers(call) || this.sendReply(EpPacketReply.Chunk, callbackId, new ChunkPayload(value))) return;
+    } catch {
+      return; // the connection cannot send
+    }
+    call.refused = true;
+    call.deadline?.clear();
   }
 
   /**
@@ -8534,7 +8562,9 @@ export class EpConnection extends NetworkConnection {
     }
     this.requests.delete(callbackId);
     this.calls.delete(callbackId);
-    void this.receiveLeased(req, state, tdu);
+    const chunks = this.chunkDecodeQueues.get(callbackId);
+    this.chunkDecodeQueues.delete(callbackId);
+    void this.receiveLeased(req, state, tdu, chunks);
   }
 
   /** Releases the leases a `Leased` reply names, when nothing waits for its value. */
@@ -8556,7 +8586,13 @@ export class EpConnection extends NetworkConnection {
     this.leases.releaseIds(read.leases.map((ref) => ref.leaseId));
   }
 
-  private async receiveLeased(req: AsyncReply, state: CallState, tdu: PlainTdu | null): Promise<void> {
+  private async receiveLeased(
+    req: AsyncReply,
+    state: CallState,
+    tdu: PlainTdu | null,
+    /** The chunks of the call that are still decoded, which come before its result. */
+    chunks?: Promise<void>,
+  ): Promise<void> {
     const session = this.leases.sessionToken;
     let read: LeasedReplyRead;
     try {
@@ -8631,6 +8667,7 @@ export class EpConnection extends NetworkConnection {
 
     if (state.options.leased) {
       if (!checkRecord()) return;
+      if (chunks) await chunks;
       req.trigger(replaceLeaseRefs(read.value, (ref) => values.get(ref)));
       return;
     }
@@ -8677,6 +8714,7 @@ export class EpConnection extends NetworkConnection {
       req.triggerError(AsyncException.from(error));
       return;
     }
+    if (chunks) await chunks;
     req.trigger(replaceLeaseRefs(read.value, (ref) => values.get(ref)));
   }
 
@@ -8712,16 +8750,36 @@ export class EpConnection extends NetworkConnection {
     const previous = this.chunkDecodeQueues.get(callbackId) ?? Promise.resolve();
     const next = previous
       .then(async () => {
+        if (req.failed) return; // an item before this one ended the request
         const value = await this.decodeAsync(readStreamItem(tdu));
         // An item with a QuantizedTensor that breaks a rule of its own ends the stream with
         // Execution RuntimeException (docs/tensor-quantized.md, "Validation").
         if (checked && holdsWellKnownRecord(value)) validateQuantizedDeep(value);
         req.triggerChunk(value);
       })
-      .catch((error) => {
-        req.triggerError(decodeFailure(error));
-      });
+      .catch((error) => this.failByChunk(callbackId, req, decodeFailure(error)));
     this.chunkDecodeQueues.set(callbackId, next);
+    // With none left to wait for, the error of a stream is told at once, and not after the answer
+    // to a PullStream that came with it.
+    void next.then(() => {
+      if (this.chunkDecodeQueues.get(callbackId) === next) this.chunkDecodeQueues.delete(callbackId);
+    });
+  }
+
+  /**
+   * Ends a request whose chunk this side cannot take. The node knows nothing of it, so the source
+   * of a stream that is still running there is stopped; the answer is not waited for.
+   */
+  private failByChunk(callbackId: number, req: AsyncReply, error: AsyncException): void {
+    const pending = this.requests.get(callbackId) === req;
+    if (pending) this.failRequest(callbackId, error);
+    else req.triggerError(error);
+    if (!pending || !(req instanceof AsyncStreamReply) || !this.isConnected) return;
+    try {
+      this.sendRequest(EpPacketRequest.TerminateExecution, callbackId).error(() => undefined);
+    } catch {
+      /* the connection cannot send: the node ends the stream with it */
+    }
   }
 
   private replyWarning(callbackId: number, tdu: PlainTdu | null): void {

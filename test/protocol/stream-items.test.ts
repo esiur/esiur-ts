@@ -35,11 +35,23 @@ class Label extends EsiurRecord {
 
 class Source extends Resource {
   items: unknown[] = [];
+  closed = 0;
+  @Export(t.dynamic) accessor linked: unknown = null;
   never: Promise<void> = new Promise(() => {});
 
   @Export(t.dynamic, [], { streamMode: StreamMode.Pull })
   async *pulled(): AsyncGenerator<unknown> {
-    yield* this.items;
+    try {
+      yield* this.items;
+    } finally {
+      this.closed++;
+    }
+  }
+
+  /** A function that returns what the node gives it. */
+  @Export(t.dynamic)
+  first(): unknown {
+    return this.items[0];
   }
 
   @Export(t.dynamic, [], { streamMode: StreamMode.Push })
@@ -86,13 +98,17 @@ async function start(relayed = false) {
   const origin = await host();
   const source = await origin.warehouse.put("sys/source", new Source());
   let { server } = origin;
+  let holder = origin.warehouse;
+  let upstream: EpConnection | undefined;
   if (relayed) {
     const relay = await host();
-    const upstream = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, relay.warehouse);
-    cleanup.push(() => upstream.close());
+    const next = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, relay.warehouse);
+    upstream = next;
+    cleanup.push(() => next.close());
     const held = (await upstream.get("sys/source")) as EpResource;
     await relay.warehouse.put("sys/source", upstream.getAttachedResource(held.instanceId)!);
     server = relay.server;
+    holder = relay.warehouse;
   }
   const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, new Warehouse());
   cleanup.push(() => client.close());
@@ -111,7 +127,9 @@ async function start(relayed = false) {
     };
     return sent;
   };
-  return { source, client, node, proxy, index, record, id: proxy.instanceId };
+  /** The end at the node of the source: of the client's connection, or of the relay's. */
+  const originNode = [...origin.server.connections][0] as EpConnection;
+  return { source, client, node, originNode, origin: origin.warehouse, holder, upstream, proxy, index, record, id: proxy.instanceId };
 }
 
 const valueBytes = (packet: EpPacket): Uint8Array =>
@@ -324,5 +342,134 @@ describe("a Chunk", () => {
     node.send(chunk(requests[0].callbackId, Uint8Array.of(0x4a, 0x03, 0x49, 0x05, 0x48)));
     expect(await failure(reply)).toMatchObject({ type: ErrorType.Management, code: ExceptionCode.ParseError });
     expect(client.isConnected).toBe(true);
+  });
+});
+
+const internals = (connection: EpConnection) =>
+  connection as unknown as Record<"requests" | "calls" | "invocations" | "chunkDecodeQueues", Map<number, unknown>>;
+
+const bare = (callbackId: number): Uint8Array => EpPacket.composeReply(EpPacketReply.Chunk, callbackId, compose("bare"));
+
+describe.each([
+  ["directly", false],
+  ["through a relay", true],
+] as const)("an item the caller cannot take, %s", (_, relayed) => {
+  it("stops the source at the node, and leaves nothing of the stream", async () => {
+    const { source, client, originNode, node, index, record, id } = await start(relayed);
+    source.items = ["kept", "never asked for"];
+    const calls = record(client);
+    const stream = client.invokeStream(StreamMode.Pull, id, index("pulled"));
+    const items = stream[Symbol.asyncIterator]();
+    expect((await items.next()).value).toBe("kept");
+
+    // The node sends one the connection next to it cannot read.
+    const [callbackId] = internals(originNode).invocations.keys();
+    originNode.send(bare(callbackId));
+    expect(await failure(items.next())).toMatchObject({ code: ExceptionCode.ParseError, message: StreamErrors.item });
+
+    await until(() => source.closed === 1);
+    for (const connection of [originNode, node]) await until(() => internals(connection).invocations.size === 0);
+    const { requests, calls: pending, chunkDecodeQueues } = internals(client);
+    await until(() => requests.size === 0);
+    expect([pending.size, chunkDecodeQueues.size]).toEqual([0, 0]);
+    expect(client.isConnected).toBe(true);
+    const ended = calls.filter((packet) => packet.method === EpPacketMethod.Request && packet.request === EpPacketRequest.TerminateExecution);
+    // Through a relay it is the relay that could not read the item, and that stops the source.
+    expect(ended).toHaveLength(relayed ? 0 : 1);
+  });
+});
+
+describe("a call that is not a stream, through a relay", () => {
+  async function waiting() {
+    const started = await start(true);
+    const { client, originNode, index, id } = started;
+    const sent: number[] = [];
+    const received: unknown[] = [];
+    const request = originNode as unknown as { servedCalls: Map<number, unknown> };
+    const reply = client.invoke(id, index("waits"));
+    reply.chunk((item) => received.push(item));
+    await until(() => request.servedCalls.size === 1);
+    sent.push(...request.servedCalls.keys());
+    const send = (value: Uint8Array, kind = EpPacketReply.Chunk): void => originNode.send(EpPacket.composeReply(kind, sent[0], value));
+    return { ...started, reply, received, send };
+  }
+
+  it("gives its caller the chunks, in their order and before the result", async () => {
+    const { source, originNode, reply, received, send } = await waiting();
+    const label = new Label();
+    label.text = "waits for its type";
+    send(compose([label], source.instance!.warehouse, originNode));
+    send(compose([[1, 2]]));
+    send(compose(["last"]));
+    send(compose("done"), EpPacketReply.Completed);
+    expect(await reply).toBe("done");
+    expect(received).toHaveLength(3);
+    expect((received[0] as Label).text).toBe("waits for its type");
+    expect(received.slice(1)).toEqual([[1, 2], "last"]);
+  });
+
+  it("ends with the error of a chunk its caller cannot be sent, once", async () => {
+    const { node, received, reply, send, record } = await waiting();
+    const replies = record(node);
+    Object.defineProperty(node, "session", { value: { ...node.session, remoteMaximumPacketSize: 200 } });
+    send(compose(["first"]));
+    send(compose(["x".repeat(300)]));
+    send(compose(["dropped"]));
+    send(compose("dropped too"), EpPacketReply.Completed);
+    expect(await failure(reply)).toMatchObject({ type: ErrorType.Exception, code: ExceptionCode.ParserLimitExceeded });
+    await until(() => (node as unknown as { servedCalls: Map<number, unknown> }).servedCalls.size === 0);
+    expect(received).toEqual(["first"]);
+    expect(replies.map((packet) => packet.reply)).toEqual([EpPacketReply.Chunk, EpPacketReply.ExecutionError]);
+  });
+});
+
+describe("a resource of the node that its relay has not put in its warehouse", () => {
+  const MESSAGE = "A resource of another node cannot be passed on: this node has not put it in its warehouse.";
+
+  async function withOther() {
+    const started = await start(true);
+    const other = await started.origin.put("sys/other", new Source());
+    return { ...started, other };
+  }
+
+  it("fails the call that returns it, alone or inside a value", async () => {
+    const { source, client, other, index, id } = await withOther();
+    for (const result of [other, [other, source], [1, [other]]]) {
+      source.items = [result];
+      expect(await failure(client.invoke(id, index("first")))).toMatchObject({
+        type: ErrorType.Exception,
+        code: ExceptionCode.RuntimeException,
+        message: expect.stringContaining(MESSAGE),
+      });
+    }
+    source.items = [[source, null]];
+    expect(((await client.invoke(id, index("first"))) as EpResource[])[0].instanceId).toBe(id);
+  });
+
+  it("ends a stream, after the items before it, and stops the source", async () => {
+    const { source, client, other, index, id } = await withOther();
+    source.items = ["before", other, "after"];
+    const stream = client.invokeStream(StreamMode.Pull, id, index("pulled"));
+    const items = stream[Symbol.asyncIterator]();
+    expect((await items.next()).value).toBe("before");
+    expect((await failure(items.next())).message).toContain(MESSAGE);
+    await until(() => source.closed === 1);
+  });
+
+  it("arrives once the relay has put it there", async () => {
+    const { source, client, other, index, id, holder, upstream } = await withOther();
+    const held = (await upstream!.get("sys/other")) as EpResource;
+    await holder.put("sys/other", upstream!.getAttachedResource(held.instanceId)!);
+    source.items = [other];
+    expect(await client.invoke(id, index("first"))).toBeInstanceOf(EpResource);
+  });
+
+  it("is null in a property, so that the resource holding it can be attached", async () => {
+    const { source, proxy, other } = await withOther();
+    const held = proxy as unknown as { linked: unknown };
+    source.linked = "set";
+    await until(() => held.linked === "set");
+    source.linked = other;
+    await until(() => held.linked === null);
   });
 });
