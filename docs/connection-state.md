@@ -124,3 +124,23 @@ Those are the defaults. The delay before attempt `n` (0 for the first after the 
 The fixed interval used before (5 s by default) is still available: `reconnectBackoff: false` uses
 `reconnectInterval`, and giving `reconnectInterval` (or .NET's `ReconnectInterval`) without
 `reconnectBackoff` keeps that behaviour, as before this change.
+
+## Restoring
+
+After a reconnect the client reattaches every resource the application still holds, and the node
+answers each with what changed meanwhile. The state becomes `ready` when all of them are done.
+
+- **Up to 64 requests wait for their answer at once**, or `resourceAttachments.maximumPendingAttachmentsPerConnection`
+  if that is lower. A round trip is therefore paid once per 64 resources and not once per resource.
+- **One that fails costs itself and not the others.** It counts in `lastReconnectMetrics.failedResources`,
+  the connection becomes `ready` without it, and the next reconnect asks for it again. The exception is
+  one whose state holds a record that breaks its rules (`tensor-quantized.md`).
+- **A node with a lower limit** answers some with `AttachmentLimitExceeded`. Those are asked for
+  again, one at a time, once the others are answered.
+- **A reference to a resource that is being restored is the proxy the application holds**, also when
+  the node was restarted and gives every resource another id. A value that refers to an id waits
+  until the ids of all of them are known, and so do notifications and an attach the application asks
+  for meanwhile.
+
+Nothing of this changes the wire: it is `ReattachResource`, or `AttachResource` for a node without
+the `Reattach` feature, as before.

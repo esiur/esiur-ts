@@ -29,6 +29,17 @@
   with Execution `RuntimeException` ("A resource of another node cannot be passed on: this node has
   not put it in its warehouse."). A property or an event still holds `null` for it, so that the
   resource it belongs to can be attached.
+- **A reconnect restores resources many at a time** (docs/connection-state.md, "Restoring"): up to 64
+  reattaches wait for their answer at once, where each waited for the one before it. On a link with a
+  long round trip this was most of the time a reconnect took. No wire change.
+- **One resource that cannot be restored no longer fails the reconnect.** A refused attach, for
+  instance, made every attempt fail, so the connection never became `ready` again. It counts in
+  `lastReconnectMetrics.failedResources` now, its `attached` is false, and the next reconnect asks for
+  it again.
+- **A reconnect to a node that was restarted works when resources refer to one another.** With the new
+  ids a reference could lead to another resource, or start an attach the node refused as a duplicate.
+- **A change that arrives while its resource is restored is kept.** The older state of the restore
+  could overwrite it.
 
 ## 4.0.0-preview.2 (2026-12-16)
 

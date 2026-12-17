@@ -158,6 +158,7 @@ import {
   type EpResourceOptions,
   type RemotePropertyValue,
 } from "./EpResource.js";
+import { ResourceRestore, RestoreWindow } from "./ResourceRestore.js";
 import { RemoteTypeDef } from "./RemoteTypeDef.js";
 import {
   TypeDefCacheEntry,
@@ -508,7 +509,8 @@ export class EpConnection extends NetworkConnection {
     (id: bigint, sequence: readonly bigint[] | null) => this.fetchTypeDef(id, sequence),
     {
       resolveRemoteResource: (id: number, sequence: readonly bigint[] | null) => {
-        const attached = this.attachedResources.get(id);
+        // While a reconnect restores resources, an id may be that of another one than it was.
+        const attached = this.restore ? undefined : this.attachedResources.get(id);
         return attached
           ? EpResource.createProxy(attached)
           : this.attachResource(id, undefined, sequence);
@@ -1017,6 +1019,8 @@ export class EpConnection extends NetworkConnection {
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectReply?: AsyncReply<boolean>;
   private manualClose = false;
+  /** The resources a reconnect is restoring, while it does. */
+  private restore?: ResourceRestore;
   private lastRestoreStats = { restored: 0, failed: 0 };
 
   /** Begin the client-side handshake; resolves via {@link whenReady}. */
@@ -3712,6 +3716,45 @@ export class EpConnection extends NetworkConnection {
     target: EpResourceAttachTarget<T> | undefined,
     requestSequence: readonly bigint[] | null,
   ): AsyncReply {
+    return this.restore?.concerns(instanceId)
+      ? this.attachDuringRestore(this.restore, instanceId, target, requestSequence)
+      : this.attachResourceNow(instanceId, target, requestSequence);
+  }
+
+  /**
+   * {@link attachResource} while a reconnect restores resources, one of which `instanceId` may
+   * be. Within a graph its proxy is enough, and waiting for it could be a cycle; the application
+   * gets it once it is restored.
+   */
+  private attachDuringRestore<T extends EpResource>(
+    restore: ResourceRestore,
+    instanceId: number,
+    target: EpResourceAttachTarget<T> | undefined,
+    requestSequence: readonly bigint[] | null,
+  ): AsyncReply {
+    const reply = new AsyncReply();
+    void (async () => {
+      try {
+        if (requestSequence && requestSequence.length > 0) {
+          const restoring = await restore.proxyOf(instanceId);
+          if (restoring) {
+            reply.trigger(EpResource.createProxy(restoring));
+            return;
+          }
+        } else await restore.ready(instanceId);
+        reply.trigger(await this.attachResourceNow(instanceId, target, requestSequence));
+      } catch (error) {
+        reply.triggerError(AsyncException.from(error));
+      }
+    })();
+    return reply;
+  }
+
+  private attachResourceNow<T extends EpResource>(
+    instanceId: number,
+    target: EpResourceAttachTarget<T> | undefined,
+    requestSequence: readonly bigint[] | null,
+  ): AsyncReply {
     const attached = this.attachedResources.get(instanceId);
     if (attached) return AsyncReply.fromResult(EpResource.createProxy(attached));
 
@@ -4093,6 +4136,8 @@ export class EpConnection extends NetworkConnection {
       const list = reply as unknown[];
       const oldId = resource.instanceId;
       const resolvedId = asNumber(list[0]);
+      // Before the delta is read: what it refers to may wait for this id.
+      this.restore?.identified(resource, resolvedId);
       const remoteCursor = cursorFromWire(list[2], list[3]);
       const sameGeneration =
         !resource.cursor.isEmpty && resource.cursor.generation.equals(remoteCursor.generation);
@@ -4178,6 +4223,7 @@ export class EpConnection extends NetworkConnection {
     instanceId: number,
     resource: EpResource,
     refused?: (error: AsyncException) => Promise<void>,
+    answered?: () => void,
   ): Promise<{
     typeDefId: bigint;
     cursor: ResourceCursor;
@@ -4195,6 +4241,7 @@ export class EpConnection extends NetworkConnection {
     }
     if (!Array.isArray(reply))
       throw new AsyncException(ErrorType.Management, ExceptionCode.ResourceNotFound, "Null response");
+    answered?.();
     const list = reply as unknown[];
     const raw = list[5];
     return {
@@ -4230,7 +4277,9 @@ export class EpConnection extends NetworkConnection {
       }
     }
 
-    const attached = await this.attachState(resolvedId, resource);
+    const attached = await this.attachState(resolvedId, resource, undefined, () =>
+      this.restore?.identified(resource, resolvedId),
+    );
     resource.setRemoteIdentity({
       instanceId: resolvedId,
       typeDefId: attached.typeDefId,
@@ -4571,39 +4620,99 @@ export class EpConnection extends NetworkConnection {
     return merge(...parts);
   }
 
+  /**
+   * Reattaches every attached resource after a reconnect, many at a time. One that fails costs
+   * itself and not the others. Throws when the session is lost on the way.
+   */
   private async restoreAttachedResources(): Promise<void> {
-    const resources = [...this.attachedResources.values()];
+    const resources = [...new Set(this.attachedResources.values())];
     const stats = { restored: 0, failed: 0 };
-    for (const resource of resources) {
-      try {
-        // Only a node that lists the feature is asked to reattach; another one is asked for
-        // the resource again (docs/protocol-compatibility.md).
-        if (this.supports(EpFeature.Reattach))
-          await this.reattach(resource.link || resource.instanceId, resource.reattachCursor, resource);
-        else await this.attachAgain(resource);
-        resource.resubscribeAfterReconnect();
-        stats.restored++;
-      } catch (e) {
-        const error = AsyncException.from(e);
-        // A record the reply holds broke its own rules: the attach of this resource fails, and
-        // it is not reattached on its own (docs/tensor-quantized.md, "Validation").
-        if (error.code === ExceptionCode.ResourceNotFound || error.inner instanceof QuantizedTensorError) {
-          if (error.inner instanceof QuantizedTensorError) {
-            // The proxy is no longer attached on this connection: notifications the node still
-            // sends for it are not applied on top of the state it lacks, and the next reconnect
-            // does not restore it. Should the application reattach it, it asks for every property.
-            for (const [id, attached] of this.attachedResources)
-              if (attached === resource) this.attachedResources.delete(id);
-            resource.attached = false;
-            resource.needsFullReattach = true;
-          }
-          stats.failed++;
-          continue;
-        }
-        throw e;
+    // A node counts the attaches in progress of a connection against this limit.
+    const limit = (this.warehouse?.configuration.resourceAttachments
+      ?? this.defaultResourceAttachmentConfiguration).maximumPendingAttachmentsPerConnection;
+    const restore = new ResourceRestore(
+      resources,
+      limit > 0 ? Math.min(limit, RestoreWindow) : RestoreWindow,
+    );
+    const restoring: Promise<void>[] = [];
+    let lost: AsyncException | undefined;
+
+    const start = (resource: EpResource, mayAskAgain: boolean): void => {
+      restoring.push(
+        this.restoreResource(resource).then(
+          () => {
+            stats.restored++;
+            restore.settled(resource);
+          },
+          (e: unknown) => {
+            const error = AsyncException.from(e);
+            if (!this.isConnected) lost ??= error;
+            else if (mayAskAgain && error.code === ExceptionCode.AttachmentLimitExceeded) {
+              restore.refused(resource);
+              return;
+            } else {
+              stats.failed++;
+              this.restoreFailed(resource, error);
+            }
+            restore.settled(resource);
+          },
+        ),
+      );
+    };
+
+    this.restore = restore;
+    try {
+      for (const resource of resources) {
+        await restore.takeSlot();
+        if (!this.isConnected) break;
+        start(resource, true);
       }
+
+      if (this.isConnected) await restore.allAnswered();
+
+      // A node with a lower limit refused some. One at a time is within any limit.
+      for (const resource of restore.takeRefused()) {
+        if (!this.isConnected) break;
+        await restore.takeSlot();
+        start(resource, false);
+        await restore.allAnswered();
+      }
+
+      restore.stopExpecting();
+      await Promise.all(restoring);
+    } finally {
+      restore.stopExpecting();
+      if (this.restore === restore) this.restore = undefined;
     }
+
+    if (!this.isConnected) throw lost ?? this.connectionError ?? closedError();
     this.lastRestoreStats = stats;
+  }
+
+  private async restoreResource(resource: EpResource): Promise<void> {
+    // Only a node that lists the feature is asked to reattach; another one is asked for
+    // the resource again (docs/protocol-compatibility.md).
+    if (this.supports(EpFeature.Reattach))
+      await this.reattach(resource.link || resource.instanceId, resource.reattachCursor, resource);
+    else await this.attachAgain(resource);
+    resource.resubscribeAfterReconnect();
+  }
+
+  /** The node answered, and `resource` is not restored. The next reconnect asks for it again. */
+  private restoreFailed(resource: EpResource, error: AsyncException): void {
+    if (error.code === ExceptionCode.ResourceNotFound) return;
+    resource.attached = false;
+
+    // A record the reply holds broke its own rules: the attach of this resource fails, and
+    // it is not reattached on its own (docs/tensor-quantized.md, "Validation").
+    if (error.inner instanceof QuantizedTensorError) {
+      // The proxy is no longer attached on this connection: notifications the node still
+      // sends for it are not applied on top of the state it lacks, and the next reconnect
+      // does not restore it. Should the application reattach it, it asks for every property.
+      for (const [id, attached] of this.attachedResources)
+        if (attached === resource) this.attachedResources.delete(id);
+      resource.needsFullReattach = true;
+    }
   }
 
   // ---- outbound (encrypted transport) ------------------------------------------
@@ -8181,11 +8290,17 @@ export class EpConnection extends NetworkConnection {
           // and the copy of the property is behind from here on, so the node is asked for its
           // state (docs/protocol-compatibility.md).
           const head = this.readNotificationHead(tdu);
+          if (this.restore) {
+            await this.restore.ready(Number(head[0]));
+            if (generation !== this.notificationGeneration) return;
+          }
           this.attachedResources
             .get(Number(head[0]))
             ?.distrustProperty(memberIndexFromWire(head[4]), asBigInt(head[2]));
           return;
         }
+        // The state a resource is restored with is older than what follows it.
+        if (this.restore) await this.restore.ready(Number(a[0]));
         if (generation !== this.notificationGeneration) return;
         const resource = this.attachedResources.get(Number(a[0]));
         if (!resource) return;
@@ -8218,6 +8333,7 @@ export class EpConnection extends NetworkConnection {
           this.readNotificationHead(tdu);
           return;
         }
+        if (this.restore) await this.restore.ready(Number(a[0]));
         if (generation !== this.notificationGeneration) return;
         // An occurrence with a QuantizedTensor that breaks its own rules is dropped.
         if (!passesQuantizedRules(a[5], holdsWellKnownRecord(a))) return;
