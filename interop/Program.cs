@@ -78,6 +78,15 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         return;
     }
 
+    // Streams only, of a node of another port or through a relay of one (docs/stream-items.md).
+    if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "streams")
+    {
+        await StreamClient.RunAsync(connection);
+        connection.Destroy();
+        await clientWarehouse.Close();
+        return;
+    }
+
     // Static functions only, through a relay of another port.
     if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "static")
     {
@@ -256,6 +265,8 @@ await wh.Put("sys/deadline", new DeadlineProbe());
 await wh.Put("sys/relayed-deadline", new DeadlineProbe());
 await wh.Put("sys/static", new StaticProbe());
 await wh.Put("sys/records", new RecordProbe());
+// Items of every kind: interop/stream-items.test.ts.
+await wh.Put("sys/stream", new StreamProbe());
 // A connection that dies without closing: interop/keep-alive.test.ts.
 await wh.Put("sys/alive", new KeepAliveProbe());
 // A model served behind a batcher, and its status: docs/serving.md, ServingProbe.cs.
