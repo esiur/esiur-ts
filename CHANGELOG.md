@@ -501,6 +501,10 @@ Coming from 3.2, read the notes of 4.0.0-preview.1 below as well.
   below 4 MiB.
 - An application that carried its own `Symbol.metadata` shim for 4.0.0-preview.1, or an alias for
   `ws` in Metro, can remove it.
+- **Security: a peer cannot write a read-only property.** A node ignored `readOnly` in a property's
+  definition, which a relay serves for a property its upstream node declares read-only. It now
+  answers a write to one, whole or of a region, with `ReadOnlyProperty` (29), after the permission
+  check. No decorator declares such a property yet.
 
 ## 4.0.0-preview.1
 
