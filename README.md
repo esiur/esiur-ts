@@ -10,14 +10,16 @@ support (hosting your own resources) through the optional `ws` package.
 ## Install
 
 ```bash
-npm install esiur
+npm install esiur@beta
 ```
+
+Esiur 4 is in beta. Without `@beta`, npm installs the latest stable version.
 
 For Node.js 18-20 clients or Node.js servers, install the optional WebSocket
 peer dependency as well:
 
 ```bash
-npm install esiur ws
+npm install esiur@beta ws
 ```
 
 Node.js 21+ and browsers can use the native `WebSocket` implementation for
@@ -323,7 +325,7 @@ To try an unpublished build in an app, pack it and install the tarball:
 ```bash
 npm pack                      # runs the build (prepack), writes esiur-<version>.tgz
 cd ../my-app
-npm install ../esiur-ts/esiur-4.0.0-preview.3.tgz
+npm install ../esiur-ts/esiur-4.0.0-beta.1.tgz
 ```
 
 `dist/` is not tracked; `npm pack` rebuilds it, so the tarball never ships a

@@ -1,5 +1,18 @@
 # Release notes
 
+## 4.0.0-beta.1 (2026-12-21)
+
+The first 4.0 version on npm, under the tag `beta`. It is 4.0.0-preview.3 with one security fix, and
+the wire encoding is unchanged. Coming from 3.2, read the sections of the 4.0 previews below as
+well: they hold what is new in 4.0, and "Migration notes" at the end of the one of 4.0.0-preview.2
+says what an application has to change. A version range sorts `beta` before `preview`, so an
+application on a 4.0 preview has to name this version.
+
+- **Security: a peer cannot write a read-only property.** A node ignored `readOnly` in a property's
+  definition, which a relay serves for a property its upstream node declares read-only. It now
+  answers a write to one, whole or of a region, with `ReadOnlyProperty` (29), after the permission
+  check. No decorator declares such a property yet.
+
 ## 4.0.0-preview.3 (2026-12-17)
 
 Stream messages in the form 4.0.0 keeps, relays that pass on what a call sends, and a faster restore
@@ -501,10 +514,6 @@ Coming from 3.2, read the notes of 4.0.0-preview.1 below as well.
   below 4 MiB.
 - An application that carried its own `Symbol.metadata` shim for 4.0.0-preview.1, or an alias for
   `ws` in Metro, can remove it.
-- **Security: a peer cannot write a read-only property.** A node ignored `readOnly` in a property's
-  definition, which a relay serves for a property its upstream node declares read-only. It now
-  answers a write to one, whole or of a region, with `ReadOnlyProperty` (29), after the permission
-  check. No decorator declares such a property yet.
 
 ## 4.0.0-preview.1
 
