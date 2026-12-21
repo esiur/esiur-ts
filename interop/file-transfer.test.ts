@@ -50,8 +50,14 @@ function noise(length: number, seed = 1): Uint8Array<ArrayBuffer> {
 }
 
 // A collection before each memory sample, so a peak is what was held, not garbage not yet collected.
+// Two of them: V8 frees the buffers a collection found dead on another thread, and `arrayBuffers`
+// counts them until it has. The second collection waits for the first one to be done.
 setFlagsFromString("--expose-gc");
-const collect = runInNewContext("gc") as () => void;
+const gc = runInNewContext("gc") as () => void;
+const collect = (): void => {
+  gc();
+  gc();
+};
 
 /** Timings go to the file ESIUR_FILE_TIMINGS names, when set: vitest keeps the console quiet here. */
 function report(line: string): void {
@@ -269,33 +275,19 @@ describe("files: TS client ↔ C# Esiur server", () => {
       const { path, hash } = await noiseFile(MAXIMUM_UPLOAD, 21);
       const blob = await openAsBlob(path);
 
-      collect();
-      const base = process.memoryUsage();
-      let peakBuffers = 0;
-      let peakRss = 0;
-      const sampler = setInterval(() => {
-        collect();
-        const now = process.memoryUsage();
-        peakBuffers = Math.max(peakBuffers, now.arrayBuffers - base.arrayBuffers);
-        peakRss = Math.max(peakRss, now.rss - base.rss);
-      }, 20);
       const progress: Array<[number, number]> = [];
-      const started = Date.now();
-      try {
-        const result = await probe.invoke(indexOf(probe, "Upload"), ["file.bin", blob], {
+      const run = await measured(() =>
+        probe.invoke(indexOf(probe, "Upload"), ["file.bin", blob], {
           onLeaseProgress: (done, total) => progress.push([done, total]),
-        });
-        expect(result).toBe(`${MAXIMUM_UPLOAD}:${hash}`);
-      } finally {
-        clearInterval(sampler);
-      }
-      const seconds = (Date.now() - started) / 1000;
+        }),
+      );
+      expect(run.value).toBe(`${MAXIMUM_UPLOAD}:${hash}`);
       report(
-        `50 MiB file-backed Blob upload: ${seconds.toFixed(2)} s, ${(50 / seconds).toFixed(1)} MiB/s; ` +
-          `peak arrayBuffers +${(peakBuffers / MiB).toFixed(1)} MiB, peak rss +${(peakRss / MiB).toFixed(1)} MiB`,
+        `50 MiB file-backed Blob upload: ${run.seconds.toFixed(2)} s, ${rate(MAXIMUM_UPLOAD, run.seconds)}; ` +
+          `peak arrayBuffers +${(run.buffers / MiB).toFixed(1)} MiB, peak rss +${(run.rss / MiB).toFixed(1)} MiB`,
       );
       // At most a few chunks are in memory at once, never the file.
-      expect(peakBuffers).toBeLessThan(25 * MiB); // half the file; runs vary from 3 to 17 MiB
+      expect(run.buffers).toBeLessThan(25 * MiB); // half the file; what is held is a few MiB
       expect(progress.at(-1)).toEqual([MAXIMUM_UPLOAD, MAXIMUM_UPLOAD]);
       expect(client.leases.ownedCount).toBe(0);
       expect(await call(probe, "FilesLeft")).toBe(0);
@@ -405,10 +397,26 @@ function bytesOf(item: unknown): Uint8Array {
   throw new TypeError(`A stream item is ${Object.prototype.toString.call(item)}.`);
 }
 
+/**
+ * Memory once what came before is gone: a base that still counted the 50 MiB a test has just made
+ * would hide as much growth.
+ */
+async function settled(): Promise<NodeJS.MemoryUsage> {
+  collect();
+  let now = process.memoryUsage();
+  for (let still = 0, i = 0; still < 3 && i < 50; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    collect();
+    const next = process.memoryUsage();
+    still = next.arrayBuffers < now.arrayBuffers ? 0 : still + 1;
+    now = next;
+  }
+  return now;
+}
+
 /** Peak growth of arrayBuffers and rss held while `run` runs, sampled after a collection every 20 ms. */
 async function measured<T>(run: () => Promise<T>): Promise<{ value: T; seconds: number; buffers: number; rss: number }> {
-  collect();
-  const base = process.memoryUsage();
+  const base = await settled();
   let buffers = 0;
   let rss = 0;
   const sampler = setInterval(() => {
@@ -540,7 +548,7 @@ describe("files: TS client ↔ C# FileProbe (sys/files)", () => {
         `peak arrayBuffers +${(run.buffers / MiB).toFixed(1)} MiB, rss +${(run.rss / MiB).toFixed(1)} MiB`,
     );
     expect(run.value).toBe(`${hash.digest("hex")}:${50 * MiB}`);
-    expect(run.buffers).toBeLessThan(25 * MiB); // half the file; runs vary from 3 to 17 MiB
+    expect(run.buffers).toBeLessThan(25 * MiB); // half the file; what is held is a few MiB
     expect(progress.at(-1)).toBe(50 * MiB);
     expect(await node.call("Exists", "a.bin")).toBe(true);
     expect(node.client.leases.ownedCount).toBe(0);
