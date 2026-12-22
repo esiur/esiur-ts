@@ -30,6 +30,16 @@ Fixes from a security review. The wire encoding is unchanged.
   a manager of the resource or of its class that denies one of them was never asked.
 - **Security: a handshake has one Initialize.** A second one on the same connection, or one sent
   to the side that opened it, ends the handshake.
+- **Security: a name that has no account is challenged as one that has.** `password-sha3-v1`
+  answered an unknown name with a failure at once and a known one with a challenge, which told a
+  peer which names exist. An unknown name now gets a salt of its own and fails where a wrong
+  password fails. `decoySaltLength` of the provider is the length of that salt, 16 by default: set it to
+  the length of the salts of the real accounts. The salt lasts as long as the process does.
+- **Security: a connection may have 1,024 calls in progress.** One past that is answered
+  `RateLimitExceeded`. `connections.maximumCallsPerConnection` sets the limit; `0` turns it off.
+- **Security: bytes that arrive in small pieces are not copied again for every piece.** A large
+  packet sent a few bytes at a time kept a node busy copying what it already held.
+- **Security: a typed value whose type runs past its declared length is refused.**
 
 ## 4.0.0-beta.1 (2026-12-21)
 

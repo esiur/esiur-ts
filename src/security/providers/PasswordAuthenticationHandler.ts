@@ -7,6 +7,7 @@ import type { IAuthenticationHandler } from "../IAuthenticationHandler.js";
 import { sha3 } from "../sha3.js";
 import { randomBytes } from "../random.js";
 import type { PasswordAuthenticationProvider } from "./PasswordAuthenticationProvider.js";
+import { PasswordHash } from "./PasswordHash.js";
 
 /**
  * Implements Esiur's `"password-sha3-v1"` SHA3 nonce/challenge-response authentication, and the
@@ -149,7 +150,7 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
       if (!this.validRemoteNonce(this.remoteNonce) || !this.initiatorIdentity)
         return this.failedAndStop();
 
-      const credential = this.provider.getHostedAccountCredential(this.initiatorIdentity, this.domain);
+      const credential = this.hostedOrDecoy(this.initiatorIdentity);
       this.localSalt = credential.salt;
       this.initiatorPassword = credential.hash;
       if (!this.localSalt || !this.initiatorPassword) return failed();
@@ -341,10 +342,7 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
         return this.failedAndStop();
       if (!this.loadResponderSelfPassword()) return failed();
 
-      const initiatorCredential = this.provider.getHostedAccountCredential(
-        this.initiatorIdentity,
-        this.domain,
-      );
+      const initiatorCredential = this.hostedOrDecoy(this.initiatorIdentity);
       this.localSalt = initiatorCredential.salt;
       this.initiatorPassword = initiatorCredential.hash;
       if (!this.localSalt || !this.initiatorPassword) return failed();
@@ -384,6 +382,26 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
     local.push(localChallenge);
     this.step = -1;
     return succeeded(local, this.initiatorIdentity, this.responderIdentity, sessionKey);
+  }
+
+  /**
+   * The stored credential of the account a peer names, or one made up for a name that has none.
+   * The made-up one has a salt that stays the same for the name while the process runs and a
+   * hash nobody knows, so the exchange goes on and fails where a wrong password fails.
+   */
+  private hostedOrDecoy(identity: string): PasswordHash {
+    const credential = this.provider.getHostedAccountCredential(identity, this.domain);
+    const length = this.provider.decoySaltLength;
+    if ((credential.salt && credential.hash) || !(length > 0)) return credential;
+
+    const name = stringToBytes(`${this.domain ?? ""}\u0000${identity}`);
+    const salt = new Uint8Array(length);
+    for (let filled = 0, block = 0; filled < length; block++) {
+      const part = sha3(merge(DECOY_SECRET, Uint8Array.of(1, block), name));
+      salt.set(part.subarray(0, Math.min(part.length, length - filled)), filled);
+      filled += part.length;
+    }
+    return new PasswordHash(sha3(merge(DECOY_SECRET, Uint8Array.of(2), name)), salt);
   }
 
   private loadInitiatorSelfPassword(): boolean {
@@ -429,6 +447,9 @@ export class PasswordAuthenticationHandler implements IAuthenticationHandler {
     return failed();
   }
 }
+
+/** Known to this process alone: what the credential made up for an unknown name comes from. */
+const DECOY_SECRET = randomBytes(32);
 
 function asAuthArray(value: unknown): unknown[] | null {
   if (value == null) return null;

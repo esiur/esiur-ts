@@ -86,6 +86,9 @@ export class ParsedTdu {
     // branch below, matching esiur-dotnet's exact `(h & 0xC7) == 0x80` check.
     if (cls === TduClass.Typed && (h & 0xc7) === 0x80) {
       const { value: tru, size } = parseTruSync(data, pos, warehouse);
+      // The type is part of what the value declared as its length: one that runs past it would
+      // leave a payload of negative length, read out of what follows the value.
+      if (size > cl) throw new Error("The type of a typed value is longer than the value.");
       pos += size;
       const t = new ParsedTdu();
       t.data = data;
@@ -177,6 +180,9 @@ export class ParsedTdu {
         remoteResolver,
         requestSequence,
       );
+      // The type is part of what the value declared as its length: one that runs past it would
+      // leave a payload of negative length, read out of what follows the value.
+      if (size > cl) throw new Error("The type of a typed value is longer than the value.");
       pos += size;
       const t = new ParsedTdu();
       t.data = data;

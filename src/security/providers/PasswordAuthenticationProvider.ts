@@ -70,6 +70,13 @@ export class PasswordAuthenticationProvider implements IAuthenticationProvider {
     return new PasswordHash();
   }
 
+  /**
+   * Length of the salt sent for an account that does not exist, so that the answer to its name
+   * is the one a wrong password gets and a peer cannot tell which names exist. Set it to the
+   * length of the salts of the real accounts. `0` answers an unknown name with a failure at once.
+   */
+  decoySaltLength = 16;
+
   getSelfIdentityAndCredential(_domain: string | null, _hostname: string | null): IdentityPassword {
     return new IdentityPassword();
   }

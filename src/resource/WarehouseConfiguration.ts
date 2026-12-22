@@ -50,6 +50,13 @@ export class ConnectionConfiguration {
 
   /** Length of the attempt window in milliseconds. `0` disables rate limits. */
   connectionAttemptWindowMs = 60_000;
+
+  /**
+   * Maximum calls one connection may have in progress at once, streams included. A call past it
+   * is answered `RateLimitExceeded`, so that a peer cannot have a node run, and hold the
+   * arguments of, as many calls as it can send. `0` disables.
+   */
+  maximumCallsPerConnection = 1_024;
 }
 
 /** Bounds encrypted transport records before peer-controlled allocation. */

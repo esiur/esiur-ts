@@ -8,17 +8,36 @@ import { combine } from "../data/DC.js";
  * for more bytes.
  */
 export class NetworkBuffer {
-  private data: Uint8Array = new Uint8Array(0);
+  // The bytes held are the first `length` of `store`, which grows by doubling: a unit that
+  // arrives in many small pieces is then copied a few times, and not once for every piece.
+  private store: Uint8Array = new Uint8Array(0);
+  private length = 0;
   private neededDataLength = 0;
+
+  private get data(): Uint8Array {
+    return this.store.subarray(0, this.length);
+  }
+
+  private set data(value: Uint8Array) {
+    this.store = value;
+    this.length = value.length;
+  }
+
+  /** The bytes held, as an array of their own that the caller keeps. */
+  private take(): Uint8Array {
+    const rt = this.length === this.store.length ? this.store : this.store.slice(0, this.length);
+    this.data = new Uint8Array(0);
+    return rt;
+  }
 
   /** True while more bytes are required before the held data can be read. */
   get protected_(): boolean {
-    return this.neededDataLength > this.data.length;
+    return this.neededDataLength > this.length;
   }
 
   /** Number of buffered bytes. */
   get available(): number {
-    return this.data.length;
+    return this.length;
   }
 
   /** Hold the next write, expecting at least `src.length + 1` bytes total. */
@@ -29,7 +48,7 @@ export class NetworkBuffer {
   /** Prepend `src[offset..offset+size]` to the buffer and wait for `needed` bytes. */
   holdFor(src: Uint8Array, offset: number, size: number, needed: number): void {
     if (size >= needed) throw new Error("Size >= Needed!");
-    this.data = combine(src, offset, size, this.data, 0, this.data.length);
+    this.data = combine(src, offset, size, this.data, 0, this.length);
     this.neededDataLength = needed;
   }
 
@@ -48,32 +67,30 @@ export class NetworkBuffer {
 
   /** Append bytes to the buffer. */
   write(src: Uint8Array, offset = 0, length = src.length - offset): void {
-    const out = new Uint8Array(this.data.length + length);
-    out.set(this.data, 0);
-    out.set(src.subarray(offset, offset + length), this.data.length);
-    this.data = out;
+    const end = this.length + length;
+    if (end > this.store.length) {
+      const grown = new Uint8Array(this.length === 0 ? end : Math.max(end, this.store.length * 2));
+      grown.set(this.store.subarray(0, this.length), 0);
+      this.store = grown;
+    }
+    this.store.set(src.subarray(offset, offset + length), this.length);
+    this.length = end;
   }
 
   /** True if a full held unit (or any data, when not holding) is available. */
   get canRead(): boolean {
-    return this.data.length > 0 && this.data.length >= this.neededDataLength;
+    return this.length > 0 && this.length >= this.neededDataLength;
   }
 
   /** Take all buffered bytes if available (respecting any hold), else null. */
   read(): Uint8Array | null {
-    if (this.data.length === 0) return null;
+    if (this.length === 0) return null;
 
-    if (this.neededDataLength === 0) {
-      const rt = this.data;
-      this.data = new Uint8Array(0);
-      return rt;
-    }
+    if (this.neededDataLength === 0) return this.take();
 
-    if (this.data.length >= this.neededDataLength) {
-      const rt = this.data;
-      this.data = new Uint8Array(0);
+    if (this.length >= this.neededDataLength) {
       this.neededDataLength = 0;
-      return rt;
+      return this.take();
     }
 
     return null;

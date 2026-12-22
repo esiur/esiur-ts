@@ -15,6 +15,8 @@ import type { IResource } from "../../src/resource/IResource.js";
 import { Resource } from "../../src/resource/Resource.js";
 import type { MemberTemplate } from "../../src/resource/template.js";
 import { Warehouse } from "../../src/resource/Warehouse.js";
+import { AuthenticationDirection } from "../../src/security/AuthenticationDirection.js";
+import { AuthenticationRuling } from "../../src/security/AuthenticationRuling.js";
 import { AuthenticationMode } from "../../src/security/AuthenticationMode.js";
 import { ActionType } from "../../src/security/permissions/ActionType.js";
 import type { IPermissionsManager } from "../../src/security/permissions/IPermissionsManager.js";
@@ -248,5 +250,31 @@ describe("a session whose credentials are right", () => {
         throw new Error("disabled");
       }),
     ).rejects.toBeTruthy();
+  });
+});
+
+describe("a name that has no account", () => {
+  const answer = (identity: string): { ruling: AuthenticationRuling; data: Uint8Array[] } => {
+    const handler = new PasswordAuthenticationHandler(
+      AuthenticationMode.InitializerIdentity,
+      AuthenticationDirection.Responder,
+      null,
+      null,
+      null,
+      null,
+      new PasswordAuthenticationProvider(),
+    );
+    const nonce = new Uint8Array(PasswordAuthenticationHandler.nonceLength).fill(7);
+    const result = handler.process([nonce, identity]);
+    return { ruling: result.ruling, data: (result.authenticationData ?? []) as Uint8Array[] };
+  };
+
+  it("is challenged as a name that has one is, with a salt that stays its own", () => {
+    const first = answer("nobody");
+    expect(first.ruling).toBe(AuthenticationRuling.InProgress);
+    expect(first.data).toHaveLength(3);
+    expect(first.data[1]).toHaveLength(16);
+    expect(answer("nobody").data[1]).toEqual(first.data[1]);
+    expect(answer("somebody").data[1]).not.toEqual(first.data[1]);
   });
 });

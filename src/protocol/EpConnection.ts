@@ -6727,6 +6727,17 @@ export class EpConnection extends NetworkConnection {
    * `serve` is; one that was bound ends with `ServedCall.end`.
    */
   private async serveCall(callbackId: number, serve: (deadline: ServedDeadline) => Promise<boolean>): Promise<void> {
+    const limit = this.warehouse?.configuration.connections.maximumCallsPerConnection ?? 0;
+    if (limit > 0 && this.servedCalls.size >= limit && !this.servedCalls.has(callbackId)) {
+      this.sendError(
+        ErrorType.Management,
+        callbackId,
+        ExceptionCode.RateLimitExceeded,
+        `This connection has ${limit} calls in progress, which is the most it may have.`,
+      );
+      return;
+    }
+
     const session = this.leases.sessionToken;
     // The call is in progress, and can be cancelled, until it is answered or ends.
     const deadline: ServedDeadline = new ServedDeadline(

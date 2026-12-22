@@ -103,6 +103,24 @@ describe("a second Initialize on one connection", () => {
   });
 });
 
+describe("a unit that arrives in many small pieces", () => {
+  it("is gathered without copying what is held for every piece", () => {
+    const buffer = new NetworkBuffer();
+    const piece = new Uint8Array(64).fill(9);
+    const total = 4 * 1024 * 1024;
+    buffer.holdFor(Uint8Array.of(1), 0, 1, total);
+    const started = performance.now();
+    for (let held = 1; held < total; held += piece.length) buffer.write(piece);
+    expect(performance.now() - started).toBeLessThan(2_000);
+
+    const read = buffer.read()!;
+    expect(read.length).toBeGreaterThanOrEqual(total);
+    expect(read.buffer.byteLength).toBe(read.length);
+    expect([read[0], read[1], read[read.length - 1]]).toEqual([1, 9, 9]);
+    expect(buffer.read()).toBeNull();
+  });
+});
+
 describe("a record property the peer named __proto__", () => {
   it("is an ordinary property and does not become the record's prototype", () => {
     const typeDef = new RemoteTypeDef();
