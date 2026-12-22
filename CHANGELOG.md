@@ -25,6 +25,11 @@ Fixes from a security review. The wire encoding is unchanged.
 - **Security: a value nested too deeply is refused.** A list inside a list, and so on, cost a
   frame for every level and ended the parser with a stack overflow. `parser.maximumValueDepth`
   limits it, at 128 by default as in esiur-dotnet; `0` turns the limit off.
+- **Security: a request on a stream asks the managers of its resource.** `PullStream`,
+  `TerminateExecution`, `HaltExecution` and `ResumeExecution` asked the default managers only, so
+  a manager of the resource or of its class that denies one of them was never asked.
+- **Security: a handshake has one Initialize.** A second one on the same connection, or one sent
+  to the side that opened it, ends the handshake.
 
 ## 4.0.0-beta.1 (2026-12-21)
 

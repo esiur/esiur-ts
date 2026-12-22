@@ -396,6 +396,13 @@ interface CallState {
 }
 
 /** What the node does at the end of a call it serves (docs/tensor-arguments.md, "Node"). */
+/** What a call in progress is a call of: a function of a resource, or a static one of a type. */
+interface CallTarget {
+  readonly member: FunctionTemplate;
+  readonly resource: IResource | null;
+  readonly typeDef: ITypeDef | null;
+}
+
 interface ServedCall {
   /** A relay: handles are forwarded, and errors from upstream are passed on as they are. */
   readonly relay: boolean;
@@ -802,6 +809,12 @@ export class EpConnection extends NetworkConnection {
    * (docs/call-deadline.md, "Cancel").
    */
   private readonly servedCalls = new Map<number, ServedDeadline>();
+  /**
+   * What each call in progress is a call of, so that a request to pull, halt, resume or end it
+   * asks the managers of that resource or type, as the call itself did.
+   */
+  private readonly callTargets = new Map<number, CallTarget>();
+  private readonly streamTargets = new WeakMap<object, CallTarget>();
   /** Preserves property/event delivery order while async decoding attaches referenced resources. */
   private notificationQueue: Promise<void> = Promise.resolve();
   private notificationGeneration = 0;
@@ -1027,6 +1040,9 @@ export class EpConnection extends NetworkConnection {
   /** The resources a reconnect is restoring, while it does. */
   private restore?: ResourceRestore;
   private lastRestoreStats = { restored: 0, failed: 0 };
+
+  /** Whether the peer has sent the Initialize of this handshake. */
+  private initializeReceived = false;
 
   /** Begin the client-side handshake; resolves via {@link whenReady}. */
   startInitiatorHandshake(domain = ""): void {
@@ -1533,6 +1549,15 @@ export class EpConnection extends NetworkConnection {
   }
 
   private handleAuthInitialize(packet: EpAuthPacket): void {
+    // A handshake has one Initialize, from the side that opened the connection. A second one
+    // would start the exchange again with what the first left behind: another try at the
+    // credentials under the same deadline, and other headers under a handler already chosen.
+    if (this.direction === "initiator")
+      throw new Error("Bad authentication packet received. Connection is initiator but received an initialization packet.");
+    if (this.initializeReceived)
+      throw new Error("Bad authentication packet received. The handshake was already initialized.");
+    this.initializeReceived = true;
+
     const { headers: remoteHeaders, authData: remoteAuthData } = this.parseAuthHeaders(packet);
     this.remoteHeaders.clear();
     for (const [key, value] of remoteHeaders) this.remoteHeaders.set(key, value);
@@ -1956,6 +1981,7 @@ export class EpConnection extends NetworkConnection {
   /** Forget the cipher of the previous session: a new handshake is plaintext and derives its own. */
   private resetEncryption(): void {
     this.encryptionAttempt++;
+    this.initializeReceived = false;
     this.clearPendingInbound();
     this.symetricCipher = null;
     this.encryptionProvider = null;
@@ -5182,6 +5208,37 @@ export class EpConnection extends NetworkConnection {
    * "later" from "never"; one that permissions or auditing deny too is answered `denialCode`.
    * Either counts towards blocking the connection ({@link countRateControlDenial}).
    */
+  /** The target of a call stays known for as long as its stream does. */
+  private keepStreamTarget(callbackId: number, context: object): void {
+    const target = this.callTargets.get(callbackId);
+    if (target) this.streamTargets.set(context, target);
+  }
+
+  /**
+   * Asks the managers about a request that acts on a call in progress. They are those of the
+   * resource or the type the call is on: with the default managers alone, one that denies
+   * `PullStream` or `TerminateExecution` on a resource would never be asked.
+   */
+  private tryApplyCallManagers(
+    executionCallbackId: number,
+    action: ActionType,
+    callbackId: number,
+  ): Promise<boolean> {
+    const context = this.invocations.get(executionCallbackId);
+    const target =
+      (context && this.streamTargets.get(context)) ?? this.callTargets.get(executionCallbackId);
+    return this.tryApplyManagers(
+      target?.member ?? null,
+      target?.resource ?? null,
+      action,
+      callbackId,
+      ErrorType.Management,
+      ExceptionCode.NotAllowed,
+      false,
+      target?.typeDef ?? null,
+    );
+  }
+
   private async tryApplyManagers(
     member: MemberTemplate | null,
     resource: IResource | null,
@@ -6682,7 +6739,10 @@ export class EpConnection extends NetworkConnection {
         }
       },
       () => {
-        if (this.servedCalls.get(callbackId) === deadline) this.servedCalls.delete(callbackId);
+        if (this.servedCalls.get(callbackId) === deadline) {
+          this.servedCalls.delete(callbackId);
+          this.callTargets.delete(callbackId);
+        }
       },
     );
     this.servedCalls.set(callbackId, deadline);
@@ -6767,6 +6827,8 @@ export class EpConnection extends NetworkConnection {
     const relay = resource instanceof EpResource;
     const bound = await this.bindCall(callbackId, ft, read, relay, session, deadline);
     if (!bound) return false;
+    if (this.servedCalls.get(callbackId) === deadline)
+      this.callTargets.set(callbackId, { member: ft, resource, typeDef: null });
 
     // A tensor that the declared argument does not accept is answered with an execution error
     // naming the argument (docs/tensor-type.md, "Shape validation").
@@ -7322,6 +7384,7 @@ export class EpConnection extends NetworkConnection {
 
     const { deadline } = call;
     const context = new ServerInvocationContext(result, ft.streamMode, ft.pausable, ft, deadline);
+    this.keepStreamTarget(callbackId, context);
     // The argument leases of a streamed call end with the stream.
     context.whenEnded(call.end);
     if (!this.answers(call)) {
@@ -7363,6 +7426,7 @@ export class EpConnection extends NetworkConnection {
   private relayStream(callbackId: number, ft: FunctionTemplate, upstream: AsyncStreamReply, call: ServedCall): void {
     // The argument leases of a streamed call end with the stream.
     const context = new RelayedInvocationContext(upstream, ft.streamMode, call.deadline, call.end);
+    this.keepStreamTarget(callbackId, context);
     let begun = false;
     const begin = (): boolean => {
       // Never after the answer of its deadline or of a cancel, nor for a caller that has gone.
@@ -7513,14 +7577,7 @@ export class EpConnection extends NetworkConnection {
     }
 
     if (
-      !(await this.tryApplyManagers(
-        null,
-        null,
-        ActionType.PullStream,
-        callbackId,
-        ErrorType.Management,
-        ExceptionCode.NotAllowed,
-      ))
+      !(await this.tryApplyCallManagers(executionCallbackId, ActionType.PullStream, callbackId))
     )
       return;
 
@@ -7575,14 +7632,7 @@ export class EpConnection extends NetworkConnection {
     }
 
     if (
-      !(await this.tryApplyManagers(
-        null,
-        null,
-        ActionType.TerminateExecution,
-        callbackId,
-        ErrorType.Management,
-        ExceptionCode.NotAllowed,
-      ))
+      !(await this.tryApplyCallManagers(executionCallbackId, ActionType.TerminateExecution, callbackId))
     )
       return;
 
@@ -7625,14 +7675,7 @@ export class EpConnection extends NetworkConnection {
     }
 
     if (
-      !(await this.tryApplyManagers(
-        null,
-        null,
-        ActionType.HaltExecution,
-        callbackId,
-        ErrorType.Management,
-        ExceptionCode.NotAllowed,
-      ))
+      !(await this.tryApplyCallManagers(executionCallbackId, ActionType.HaltExecution, callbackId))
     )
       return;
 
@@ -7664,14 +7707,7 @@ export class EpConnection extends NetworkConnection {
     }
 
     if (
-      !(await this.tryApplyManagers(
-        null,
-        null,
-        ActionType.ResumeExecution,
-        callbackId,
-        ErrorType.Management,
-        ExceptionCode.NotAllowed,
-      ))
+      !(await this.tryApplyCallManagers(executionCallbackId, ActionType.ResumeExecution, callbackId))
     )
       return;
 
@@ -7757,6 +7793,8 @@ export class EpConnection extends NetworkConnection {
 
     const bound = await this.bindCall(callbackId, ft, read, false, session, deadline);
     if (!bound) return false;
+    if (this.servedCalls.get(callbackId) === deadline)
+      this.callTargets.set(callbackId, { member: ft, resource: null, typeDef: local });
 
     let result: unknown;
     try {
@@ -9221,6 +9259,7 @@ export class EpConnection extends NetworkConnection {
     // The calls of the closed session go on as they did (docs/call-deadline.md, "A closed
     // connection"); a TerminateExecution of the next session does not reach them.
     this.servedCalls.clear();
+    this.callTargets.clear();
 
     if (this.opening) return; // the open or reconnect in progress reports the failure itself
     if (this.shouldAutoReconnect()) this.scheduleReconnect(connectionClosed);

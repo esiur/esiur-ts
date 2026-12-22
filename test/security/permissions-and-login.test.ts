@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { merge, stringToBytes } from "../../src/data/DC.js";
 import { t } from "../../src/data/descriptors.js";
+import { StreamMode } from "../../src/data/types/StreamMode.js";
 import { EpConnection } from "../../src/protocol/EpConnection.js";
 import { EpServer } from "../../src/protocol/EpServer.js";
 import {
@@ -67,6 +68,33 @@ class Admin extends Resource {
   }
 }
 
+/** Lets a call be made and denies drawing from its stream. */
+class NoPull implements IPermissionsManager {
+  readonly managerCategory = "permissions" as const;
+  readonly settings = undefined;
+  applicable(_resource: IResource | null, _session: unknown, action: ActionType): Ruling {
+    return action === ActionType.PullStream ? Ruling.Denied : Ruling.DontCare;
+  }
+  initialize(): boolean {
+    return true;
+  }
+}
+
+@PermissionsManager(NoPull)
+class Guarded extends Resource {
+  @Export(t.i32, [], { streamMode: StreamMode.Pull })
+  async *count(): AsyncGenerator<number> {
+    for (let i = 1; ; i++) yield i;
+  }
+}
+
+class Feed extends Resource {
+  @Export(t.i32, [], { streamMode: StreamMode.Pull })
+  async *count(): AsyncGenerator<number> {
+    for (let i = 1; ; i++) yield i;
+  }
+}
+
 class Open extends Resource {
   @Export(t.i32)
   static ping(): number {
@@ -83,9 +111,12 @@ async function start() {
   const warehouse = new Warehouse();
   warehouse.registerManager(new Rules(), true);
   warehouse.registerManager(new AdminOnly());
+  warehouse.registerManager(new NoPull());
   await warehouse.put("sys", new MemoryStore());
   const vault = await warehouse.put("sys/vault", new Vault());
   await warehouse.put("sys/hidden", new Vault());
+  await warehouse.put("sys/guarded", new Guarded());
+  await warehouse.put("sys/feed", new Feed());
   await warehouse.open();
   const server = await EpServer.listen({ port: 0, warehouse });
   cleanup.push(() => server.close());
@@ -142,6 +173,27 @@ describe("a static call", () => {
     await expect(
       connection.staticCall(admin.id, warehouse.getTypeDef(Admin).getFunctionByName("shutdown")!.index),
     ).rejects.toBeTruthy();
+  });
+});
+
+describe("a request on a stream in progress", () => {
+  it("asks the managers of the resource the stream is of", async () => {
+    const { warehouse, connection } = await start();
+    const first = async (path: string, type: typeof Resource): Promise<number> => {
+      await connection.get(path);
+      const id = ((await warehouse.get(path)) as IResource).instance!.id;
+      const index = warehouse.getTypeDef(type).getFunctionByName("count")!.index;
+      const stream = connection.invokeStream<number>(StreamMode.Pull, id, index);
+      try {
+        for await (const item of stream) return item;
+        return 0;
+      } finally {
+        void stream.terminate();
+      }
+    };
+
+    expect(await first("sys/feed", Feed)).toBe(1);
+    await expect(first("sys/guarded", Guarded)).rejects.toBeTruthy();
   });
 });
 

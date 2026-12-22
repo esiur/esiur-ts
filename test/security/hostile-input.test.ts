@@ -7,8 +7,10 @@ import { TduIdentifier } from "../../src/data/TduIdentifier.js";
 import { NetworkBuffer } from "../../src/net/NetworkBuffer.js";
 import type { ISocket } from "../../src/net/sockets/ISocket.js";
 import { SocketState } from "../../src/net/sockets/SocketState.js";
+import { EpAuthPacketCommand } from "../../src/net/packets/EpAuthPacketCommand.js";
 import { EpConnection } from "../../src/protocol/EpConnection.js";
 import { EpHttpServer } from "../../src/protocol/EpHttpHandler.js";
+import { AuthenticationMode } from "../../src/security/AuthenticationMode.js";
 import { RemoteTypeDef } from "../../src/protocol/RemoteTypeDef.js";
 import { Warehouse } from "../../src/resource/Warehouse.js";
 import { MemoryStore } from "../../src/stores/MemoryStore.js";
@@ -78,6 +80,26 @@ describe("an error thrown while reading what a peer sent", () => {
     buffer.write(Uint8Array.of(1, 2, 3));
     expect(() => connection.networkReceive(socket, buffer)).not.toThrow();
     expect(close).toHaveBeenCalled();
+  });
+});
+
+describe("a second Initialize on one connection", () => {
+  it("is refused instead of starting the handshake again", () => {
+    const connection = new EpConnection();
+    connection.startResponderHandshake();
+    cleanup.push(() => connection.close());
+    const inner = connection as unknown as {
+      failAuthentication(error: unknown): void;
+      handleAuthPacket(packet: unknown): void;
+    };
+    // Kept from closing, so that what the second one meets is seen.
+    const failed = vi.spyOn(inner, "failAuthentication").mockImplementation(() => undefined);
+    const packet = { command: EpAuthPacketCommand.Initialize, authMode: AuthenticationMode.None };
+
+    inner.handleAuthPacket(packet);
+    expect(failed.mock.calls.map(([error]) => String(error)).join()).not.toMatch(/already initialized/);
+    inner.handleAuthPacket(packet);
+    expect(String(failed.mock.calls.at(-1)![0])).toMatch(/already initialized/);
   });
 });
 
