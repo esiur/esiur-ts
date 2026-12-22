@@ -37,7 +37,11 @@ export class EpAuthPacket {
   }
 
   /** Parse an auth packet; returns bytes consumed or `-bytesNeeded`. */
-  parse(data: Uint8Array, offset: number, ends: number): number {
+  /**
+   * `maximumPayloadLength` is the largest payload the host takes in one packet, its parser's
+   * `maximumPacketSize`; 8 MiB when it is left out, and `0` for no limit.
+   */
+  parse(data: Uint8Array, offset: number, ends: number, maximumPayloadLength?: number): number {
     this.tdu = null;
     const start = offset;
 
@@ -57,7 +61,7 @@ export class EpAuthPacket {
 
     if (this.hasTdu) {
       if (this.notEnough(offset, ends, 1)) return -this.dataLengthNeeded;
-      this.tdu = PlainTdu.parse(data, offset, ends);
+      this.tdu = PlainTdu.parse(data, offset, ends, maximumPayloadLength);
       if (this.tdu.tduClass === TduClass.Invalid) return -this.tdu.totalLength;
       offset += this.tdu.totalLength;
     }

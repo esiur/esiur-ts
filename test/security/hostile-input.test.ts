@@ -83,6 +83,29 @@ describe("an error thrown while reading what a peer sent", () => {
   });
 });
 
+describe("a packet that declares more than the host's maximumPacketSize", () => {
+  it("closes the connection instead of being waited for", () => {
+    function feed(limit: number | undefined) {
+      const warehouse = new Warehouse();
+      if (limit !== undefined) warehouse.configuration.parser.maximumPacketSize = limit;
+      const connection = new EpConnection();
+      connection.warehouse = warehouse;
+      const close = vi.fn();
+      const socket = { state: SocketState.Established, send: vi.fn(), close, destroy: vi.fn() } as unknown as ISocket;
+      connection.assign(socket);
+      connection.startResponderHandshake();
+      cleanup.push(() => connection.close());
+      const buffer = new NetworkBuffer();
+      // An Initialize whose value declares 1 MiB, of which nothing has come.
+      buffer.write(Uint8Array.of(0x20, 0x58, 0x10, 0x00, 0x00));
+      connection.networkReceive(socket, buffer);
+      return close;
+    }
+    expect(feed(undefined)).not.toHaveBeenCalled();
+    expect(feed(64 * 1024)).toHaveBeenCalled();
+  });
+});
+
 describe("a second Initialize on one connection", () => {
   it("is refused instead of starting the handshake again", () => {
     const connection = new EpConnection();

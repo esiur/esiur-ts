@@ -23,7 +23,7 @@ import {
 import { TduIdentifier } from "../data/TduIdentifier.js";
 import { TduClass } from "../data/TduClass.js";
 import { ParsedTdu } from "../data/ParsedTdu.js";
-import { ParserLimitException, RemoteParserLimitException } from "../data/ParserGuard.js";
+import { ParserLimitException, RemoteParserLimitException, maximumPacketSize } from "../data/ParserGuard.js";
 import { TypeDefKind, type ITypeDef } from "../data/types/ITypeDef.js";
 import { StreamMode } from "../data/types/StreamMode.js";
 import { Tru, TruComposite, TruRagged, TruTensor, TruTypeDef, type RemoteTypeDefResolver } from "../data/Tru.js";
@@ -5113,7 +5113,7 @@ export class EpConnection extends NetworkConnection {
       // Auth phase: consume auth packets until the session is established; the
       // handshake may finish mid-buffer and the rest continues as Ep packets.
       if (!this.authenticated) {
-        const consumed = this.authPacket.parse(msg, offset, ends);
+        const consumed = this.authPacket.parse(msg, offset, ends, this.packetLimit());
         if (consumed <= 0) {
           const size = ends - offset;
           buffer.holdFor(msg, offset, size, size + -consumed);
@@ -5124,7 +5124,7 @@ export class EpConnection extends NetworkConnection {
         continue;
       }
 
-      const consumed = this.packet.parse(msg, offset, ends);
+      const consumed = this.packet.parse(msg, offset, ends, this.packetLimit());
       if (consumed <= 0) {
         const size = ends - offset;
         buffer.holdFor(msg, offset, size, size + -consumed);
@@ -5133,6 +5133,11 @@ export class EpConnection extends NetworkConnection {
       offset += consumed;
       this.dispatch(this.packet);
     }
+  }
+
+  /** The largest packet payload this host takes: its parser's `maximumPacketSize`. */
+  private packetLimit(): number {
+    return maximumPacketSize(this.warehouse);
   }
 
   /**
@@ -5150,13 +5155,13 @@ export class EpConnection extends NetworkConnection {
         return;
       }
       if (!this.authenticated) {
-        const consumed = this.authPacket.parse(plaintext, offset, ends);
+        const consumed = this.authPacket.parse(plaintext, offset, ends, this.packetLimit());
         if (consumed <= 0) throw new Error("Truncated encrypted auth packet.");
         offset += consumed;
         this.handleAuthPacket(this.authPacket);
         continue;
       }
-      const consumed = this.packet.parse(plaintext, offset, ends);
+      const consumed = this.packet.parse(plaintext, offset, ends, this.packetLimit());
       if (consumed <= 0) throw new Error("Truncated encrypted packet.");
       offset += consumed;
       this.dispatch(this.packet);

@@ -91,15 +91,20 @@ Limits to plan around:
   requests to it.
 - Free-plan CPU and request-duration limits apply to long polls; lower `pollTimeoutMs`
   if needed.
-- Use `trustProxy: true` on Cloudflare so per-IP limits use `CF-Connecting-IP`.
+- Use `trustProxy: "cf-connecting-ip"` on Cloudflare so per-IP limits use the address Cloudflare saw.
 
 ## Security notes
 
 - Session ids are 128-bit random values; treat them like bearer tokens and use HTTPS.
 - Authentication, encryption and admission limits (`warehouse.configuration.connections`)
   apply as with `EpServer`; `/open` counts as a connection attempt.
-- `trustProxy` lets the client choose its address through headers, so enable it only behind
-  a proxy that overwrites them.
+- `trustProxy` takes the client address from a header, so enable it only behind a proxy.
+  `true` reads the last entry of `X-Forwarded-For`, the one your proxy added; give the number
+  of proxies when there is more than one, or the name of a header your proxy overwrites
+  (`"cf-connecting-ip"`, `"x-real-ip"`). Entries a client put in `X-Forwarded-For` itself are
+  not believed.
+- A page on any site can open a WebSocket to a server its visitor can reach. Where peers are
+  accepted without authentication, list the pages that may in `allowedOrigins`.
 - Cross-origin browser clients need `corsOrigins`.
 - Request bodies are capped (`maximumRequestBytes`), idle sessions are closed
   (`sessionIdleTimeoutMs`, 60 s) and output queued for a slow poller is bounded

@@ -4,6 +4,21 @@
 
 Fixes from a security review. The wire encoding is unchanged.
 
+- **Security, breaking: `BurstRatePolicy` counts an account, not a connection.** A peer had a
+  full allowance on each connection it opened, and a new one by reconnecting. `partition` is
+  `"peer"` by default: the account on however many connections, or the address of a peer that
+  did not authenticate. `"address"` and `"connection"` are the others; `maximumPartitions`
+  (65536) bounds the table.
+- **Security: `allowedOrigins`.** A page on any site can open a WebSocket to a server its
+  visitor can reach. `EpServer`, `EpHttpServer` and `EpHttpHandler` take the origins that may,
+  and answer the others 403. Any origin by default; a client that sends none is accepted.
+- **Security, breaking: `trustProxy` no longer believes what a client sent.** It took the first
+  entry of `X-Forwarded-For`, which is the client's own, and `CF-Connecting-IP` or `X-Real-IP`
+  from anyone. `true` now reads the last entry, the one the proxy added; a number is how many
+  proxies stand in front; a header name (`"cf-connecting-ip"`, `"x-real-ip"`) reads that
+  header alone.
+- **Security: `parser.maximumPacketSize` applies to the packets a connection reads.** A packet
+  was held to the default 8 MiB whatever the warehouse said.
 - **PPAP (`ppap-mlkem768-v1`), as in esiur-dotnet.** `esiur/ppap` has `PpapAuthenticationProvider`,
   `PpapLocalIdentity`, `PpapRegistrationRecord` and `InMemoryPpapRegistrationStore`: password and
   static-key identities, in initiator, responder and dual mode, with the protected phase that

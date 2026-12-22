@@ -1,3 +1,4 @@
+import { connect } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { merge, stringToBytes } from "../../src/data/DC.js";
 import { ExceptionCode } from "../../src/core/ExceptionCode.js";
@@ -5,6 +6,7 @@ import { EpConnection } from "../../src/protocol/EpConnection.js";
 import { t } from "../../src/data/descriptors.js";
 import { Export } from "../../src/resource/decorators.js";
 import { Resource } from "../../src/resource/Resource.js";
+import { EpHttpServer } from "../../src/protocol/EpHttpHandler.js";
 import { EpServer, type EpServerOptions } from "../../src/protocol/EpServer.js";
 import { Warehouse } from "../../src/resource/Warehouse.js";
 import { AuthenticationMode } from "../../src/security/AuthenticationMode.js";
@@ -96,6 +98,45 @@ describe("what a server accepts unless told otherwise", () => {
     await expect(signIn(await serve())).rejects.toThrow();
     expect(new Accounts().defaultName).toBe(PASSWORD[0]);
     expect((await signIn(await serve({ allowedAuthenticationProviders: PASSWORD }))).isAuthenticated).toBe(true);
+  });
+});
+
+describe("a WebSocket upgrade from a page", () => {
+  /** The status a raw upgrade is answered with. */
+  function upgrade(port: number, origin: string | null): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const socket = connect(port, "127.0.0.1", () =>
+        socket.write(
+          "GET /esiur HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: EP\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            (origin === null ? "" : `Origin: ${origin}\r\n`) +
+            "\r\n",
+        ),
+      );
+      let received = "";
+      socket.on("data", (chunk) => {
+        received += chunk.toString("latin1");
+        if (received.includes("\r\n")) {
+          socket.destroy();
+          resolve(received.split(" ")[1]!);
+        }
+      });
+      socket.on("error", reject);
+    });
+  }
+
+  it("is refused from an origin that is not allowed, by both servers", async () => {
+    const warehouse = new Warehouse();
+    await warehouse.put("sys", new MemoryStore());
+    await warehouse.open();
+    const options = { port: 0, warehouse, allowUnauthorized: true, allowedOrigins: ["https://app.example"] };
+    for (const server of [await EpServer.listen(options), await EpHttpServer.listen(options)]) {
+      cleanup.push(() => server.close());
+      expect(await upgrade(server.port, "https://elsewhere.example")).toBe("403");
+      expect(await upgrade(server.port, "https://app.example")).toBe("101");
+      expect(await upgrade(server.port, null)).toBe("101");
+    }
   });
 });
 

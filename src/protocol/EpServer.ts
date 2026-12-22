@@ -34,6 +34,12 @@ export interface EpServerOptions {
   allowedAuthenticationProviders?: readonly string[];
   /** The encryption providers a peer may choose. Default: every registered one. */
   allowedEncryptionProviders?: readonly string[];
+  /**
+   * The origins whose pages may open a WebSocket to this server (`https://app.example.com`).
+   * Default: any. A client that sends no `Origin`, which is any that is not a browser, is
+   * accepted whatever the list.
+   */
+  allowedOrigins?: readonly string[];
   /** Optional authentication provider to register on the served warehouse. */
   authenticationProvider?: IAuthenticationProvider;
   /** Maximum WebSocket upgrade header bytes. `0` disables. Default 64 KiB. */
@@ -91,6 +97,7 @@ export class EpServer {
       requireEncryption: options.requireEncryption,
       allowedAuthenticationProviders: options.allowedAuthenticationProviders,
       allowedEncryptionProviders: options.allowedEncryptionProviders,
+      allowedOrigins: options.allowedOrigins,
       authenticationProvider: options.authenticationProvider,
       authenticationTimeoutMs: options.authenticationTimeoutMs,
       inlineTensorLimit: options.inlineTensorLimit,
@@ -107,6 +114,10 @@ export class EpServer {
       }
       if (maximumHeaderLength > 0 && headerLength > maximumHeaderLength) {
         callback(false, 431, "WebSocket upgrade headers are too large.");
+        return;
+      }
+      if (!host.admitsOrigin(info.origin)) {
+        callback(false, 403, "This origin may not connect.");
         return;
       }
       const protocols = requestedProtocols(info.req.headers["sec-websocket-protocol"]);

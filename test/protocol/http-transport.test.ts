@@ -224,6 +224,20 @@ describe("EpHttpHandler request protocol", () => {
     expect((await open("203.0.113.1")).status).toBe(200);
     expect((await open("203.0.113.2")).status).toBe(200);
     expect((await open("203.0.113.1")).status).toBe(503);
+    // What a client wrote ahead of the entry the proxy added does not make it another client.
+    expect((await open("198.51.100.7, 203.0.113.2")).status).toBe(503);
+  });
+
+  it("takes the client address from the header it is told to, and no other", async () => {
+    const { wh } = await makeWarehouse();
+    wh.configuration.connections.maximumConnectionsPerIpAddress = 1;
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh, trustProxy: "X-Real-IP" });
+    cleanup.push(() => handler.close());
+    const open = (headers: Record<string, string>) => post(handler, "/esiur/open", undefined, headers);
+
+    expect((await open({ "x-real-ip": "203.0.113.1" })).status).toBe(200);
+    expect((await open({ "x-real-ip": "203.0.113.1", "x-forwarded-for": "198.51.100.7" })).status).toBe(503);
+    expect((await open({ "x-real-ip": "203.0.113.1", "cf-connecting-ip": "198.51.100.7" })).status).toBe(503);
   });
 });
 

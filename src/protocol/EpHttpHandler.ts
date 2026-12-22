@@ -47,12 +47,17 @@ export interface EpHttpHandlerOptions extends EpHostOptions {
   /** Origins allowed to call the endpoint cross-origin (browser clients on another domain), or `"*"`. Default none. */
   corsOrigins?: string[] | "*";
   /**
-   * Take the client address from `CF-Connecting-IP` / `X-Forwarded-For` /
-   * `X-Real-IP`. Enable only behind a proxy you control; otherwise a client can
-   * spoof it to dodge the per-IP limits. Without it all clients behind a reverse
-   * proxy look like one address (the proxy's) and share its per-IP limits.
+   * Take the client address from a header a reverse proxy sets. Enable only behind a proxy
+   * you control; otherwise a client can spoof it to dodge the per-IP limits. Without it all
+   * clients behind a reverse proxy look like one address (the proxy's) and share its limits.
+   *
+   * - `true`, or the number of proxies in front: the entry of `X-Forwarded-For` that the
+   *   outermost of them added, counted from the right. What stands to its left came from the
+   *   client and is not believed.
+   * - a header name (`"cf-connecting-ip"`, `"x-real-ip"`): that header alone, for a proxy that
+   *   overwrites it.
    */
-  trustProxy?: boolean;
+  trustProxy?: boolean | number | string;
   /** Maximum WebSocket upgrade header bytes. `0` disables. Default 64 KiB. */
   maximumHeaderLength?: number;
   /** Maximum WebSocket upgrade header fields. `0` disables. Default 100. */
@@ -106,7 +111,7 @@ export class EpHttpHandler {
   private readonly maximumQueuedBytes: number;
   private readonly maximumRequestBytes: number;
   private readonly corsOrigins: string[] | "*" | undefined;
-  private readonly trustProxy: boolean;
+  private readonly trustProxy: number | string;
   private readonly maximumHeaderLength: number;
   private readonly maximumHeaderCount: number;
   private websocketServers: { close(): void }[] = [];
@@ -133,7 +138,10 @@ export class EpHttpHandler {
         ) || DEFAULT_MAXIMUM_REQUEST_BYTES),
     );
     this.corsOrigins = options.corsOrigins;
-    this.trustProxy = options.trustProxy ?? false;
+    const trust = options.trustProxy ?? false;
+    if (typeof trust === "number" && (!Number.isInteger(trust) || trust < 0))
+      throw new RangeError("trustProxy must be a number of proxies, a header name, or a boolean.");
+    this.trustProxy = typeof trust === "boolean" ? Number(trust) : typeof trust === "string" ? trust.toLowerCase() : trust;
     this.maximumHeaderLength = nonNegative(
       "maximumHeaderLength",
       options.maximumHeaderLength ?? DEFAULT_MAXIMUM_HEADER_LENGTH,
@@ -321,11 +329,18 @@ export class EpHttpHandler {
   }
 
   private clientAddress(request: EpHttpRequest): string | null {
-    if (this.trustProxy) {
-      const forwarded =
-        request.header("cf-connecting-ip")
-        ?? request.header("x-forwarded-for")?.split(",")[0]?.trim()
-        ?? request.header("x-real-ip");
+    const trust = this.trustProxy;
+    if (typeof trust === "string") {
+      const named = request.header(trust)?.trim();
+      if (named) return normalizeAddress(named);
+    } else if (trust > 0) {
+      // Each proxy appends the address it took the request from, so the last `trust` entries
+      // are the proxies' own doing and everything before them is whatever the client sent.
+      const entries = (request.header("x-forwarded-for") ?? "")
+        .split(",")
+        .map((entry) => entry.trim())
+        .filter((entry) => entry !== "");
+      const forwarded = entries[entries.length - trust];
       if (forwarded) return normalizeAddress(forwarded);
     }
     return normalizeAddress(request.remoteAddress);
@@ -387,6 +402,8 @@ export class EpHttpHandler {
     if (!Pair) return new Response("WebSocket upgrades are not available in this runtime.", { status: 501 });
     if (!requestedProtocols(request.headers.get("sec-websocket-protocol")).includes(EP_WEBSOCKET_SUBPROTOCOL))
       return new Response(`The '${EP_WEBSOCKET_SUBPROTOCOL}' WebSocket subprotocol is required.`, { status: 400 });
+    if (!this.host.admitsOrigin(request.headers.get("origin")))
+      return new Response("This origin may not connect.", { status: 403 });
 
     const address = this.clientAddress({
       header: (name) => request.headers.get(name),
@@ -489,6 +506,9 @@ export class EpHttpHandler {
         return refuseUpgrade(socket, 431, "Request Header Fields Too Large");
       if (!requestedProtocols(req.headers["sec-websocket-protocol"]).includes(EP_WEBSOCKET_SUBPROTOCOL))
         return refuseUpgrade(socket, 400, "Bad Request");
+      const origin = req.headers["origin"];
+      if (!this.host.admitsOrigin(Array.isArray(origin) ? origin[0] : origin))
+        return refuseUpgrade(socket, 403, "Forbidden");
 
       const address = this.clientAddress({
         header: (name) => {

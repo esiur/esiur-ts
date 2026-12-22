@@ -233,25 +233,60 @@ describe("BurstRatePolicy", () => {
     expect(policy.applicable(makeContext())).toBe(Ruling.Denied);
   });
 
-  it("scopes buckets per connection: a fresh connection has its own budget", () => {
+  it("counts an account on every connection together, and a peer with neither on its own", () => {
+    const member = { name: "greet" } as unknown as import("../../src/resource/template.js").MemberTemplate;
+    const wh = new Warehouse();
+    const ask = (policy: BurstRatePolicy, connection: object, identity: string | null) =>
+      policy.applicable(
+        new RateControlContext(wh, connection as EpConnection, fakeSession(identity), null, member, ActionType.Execute),
+      );
+    const once = (partition?: BurstRatePolicy["partition"]) => {
+      const policy = new BurstRatePolicy("test");
+      policy.permitLimit = 1;
+      policy.period = 3_600_000;
+      if (partition) policy.partition = partition;
+      return policy;
+    };
+
+    let policy = once();
+    expect(ask(policy, {}, "alice")).toBe(Ruling.Allowed);
+    // Another connection of the same account has no allowance of its own.
+    expect(ask(policy, {}, "alice")).toBe(Ruling.Denied);
+    expect(ask(policy, {}, "bob")).toBe(Ruling.Allowed);
+    // No account: the address.
+    expect(ask(policy, { peerAddress: "203.0.113.1" }, null)).toBe(Ruling.Allowed);
+    expect(ask(policy, { peerAddress: "203.0.113.1" }, null)).toBe(Ruling.Denied);
+    expect(ask(policy, { peerAddress: "203.0.113.2" }, null)).toBe(Ruling.Allowed);
+    // Neither: the connection.
+    const bare = {};
+    expect(ask(policy, bare, null)).toBe(Ruling.Allowed);
+    expect(ask(policy, bare, null)).toBe(Ruling.Denied);
+    expect(ask(policy, {}, null)).toBe(Ruling.Allowed);
+
+    policy = once("address");
+    expect(ask(policy, { peerAddress: "203.0.113.1" }, "alice")).toBe(Ruling.Allowed);
+    expect(ask(policy, { peerAddress: "203.0.113.1" }, "bob")).toBe(Ruling.Denied);
+
+    policy = once("connection");
+    expect(ask(policy, {}, "alice")).toBe(Ruling.Allowed);
+    expect(ask(policy, {}, "alice")).toBe(Ruling.Allowed);
+  });
+
+  it("shares one count past its partitions", () => {
+    const member = { name: "greet" } as unknown as import("../../src/resource/template.js").MemberTemplate;
+    const wh = new Warehouse();
     const policy = new BurstRatePolicy("test");
     policy.permitLimit = 1;
-    policy.queueLimit = 0;
-
-    const member = { name: "greet" } as unknown as import("../../src/resource/template.js").MemberTemplate;
-    const connectionA = {} as EpConnection;
-    const connectionB = {} as EpConnection;
-    const wh = new Warehouse();
-
-    expect(
-      policy.applicable(new RateControlContext(wh, connectionA, fakeSession(), null, member, ActionType.Execute)),
-    ).toBe(Ruling.Allowed);
-    expect(
-      policy.applicable(new RateControlContext(wh, connectionA, fakeSession(), null, member, ActionType.Execute)),
-    ).toBe(Ruling.Denied);
-    expect(
-      policy.applicable(new RateControlContext(wh, connectionB, fakeSession(), null, member, ActionType.Execute)),
-    ).toBe(Ruling.Allowed);
+    policy.period = 3_600_000;
+    policy.maximumPartitions = 2;
+    const ask = (identity: string) =>
+      policy.applicable(
+        new RateControlContext(wh, {} as EpConnection, fakeSession(identity), null, member, ActionType.Execute),
+      );
+    expect(ask("one")).toBe(Ruling.Allowed);
+    expect(ask("two")).toBe(Ruling.Allowed);
+    expect(ask("three")).toBe(Ruling.Allowed);
+    expect(ask("four")).toBe(Ruling.Denied);
   });
 });
 

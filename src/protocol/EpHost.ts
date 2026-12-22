@@ -21,6 +21,14 @@ export interface EpHostOptions {
   allowedAuthenticationProviders?: readonly string[];
   /** The same for encryption providers. */
   allowedEncryptionProviders?: readonly string[];
+  /**
+   * The origins whose pages may open a WebSocket to this server, as a browser sends them in
+   * `Origin`: `https://app.example.com`. Default: any. With a list, an upgrade from another
+   * origin is refused with 403; one with no `Origin`, which is any client that is not a browser,
+   * is accepted. Set it on a server a browser can reach that accepts unauthenticated peers, or
+   * any page the user visits can connect to it.
+   */
+  allowedOrigins?: readonly string[];
   /** Optional authentication provider to register on the served warehouse. */
   authenticationProvider?: IAuthenticationProvider;
   /** Maximum authentication-handshake duration in milliseconds. Default 30 seconds. */
@@ -48,6 +56,7 @@ export class EpHost {
   private readonly requireEncryption: boolean;
   private readonly allowedAuthenticationProviders: readonly string[] | undefined;
   private readonly allowedEncryptionProviders: readonly string[] | undefined;
+  private readonly allowedOrigins: readonly string[] | undefined;
   private readonly authenticationTimeoutMs: number;
   /** See {@link EpHostOptions.inlineTensorLimit}. Applies to the connections accepted from now on. */
   inlineTensorLimit: number;
@@ -65,12 +74,19 @@ export class EpHost {
       && [...options.allowedAuthenticationProviders];
     this.allowedEncryptionProviders = options.allowedEncryptionProviders
       && [...options.allowedEncryptionProviders];
+    this.allowedOrigins = options.allowedOrigins?.map((origin) => origin.toLowerCase());
     this.authenticationTimeoutMs = options.authenticationTimeoutMs ?? 30_000;
     if (!Number.isFinite(this.authenticationTimeoutMs) || this.authenticationTimeoutMs < 0)
       throw new RangeError("authenticationTimeoutMs must be a non-negative finite number.");
     this.inlineTensorLimit = options.inlineTensorLimit ?? 0;
     if (options.authenticationProvider)
       options.warehouse.registerAuthenticationProvider(options.authenticationProvider);
+  }
+
+  /** Whether a WebSocket upgrade whose `Origin` header is `origin` may proceed. */
+  admitsOrigin(origin: string | null | undefined): boolean {
+    if (this.allowedOrigins === undefined || !origin) return true;
+    return this.allowedOrigins.includes(origin.toLowerCase());
   }
 
   /**
