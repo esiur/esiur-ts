@@ -1,5 +1,28 @@
 # Release notes
 
+## Unreleased
+
+Fixes from a security review. The wire encoding is unchanged.
+
+- **Security: a request target that is not a URL no longer ends the process.** `EpHttpHandler`
+  answers it with 400, as a request and as a WebSocket upgrade.
+- **Security: an error raised while reading what a peer sent closes that connection only.** It was
+  thrown into the socket's data event, where a Node host has no handler for it.
+- **Security, breaking: the provider's `login` decides.** A node asks it once the credentials are
+  accepted and opens the session only when it answers true; the answer was ignored. It is told
+  that the session is open only after that. `PasswordAuthenticationProvider.login` and `logout`
+  now answer true by default, as the C# provider does; a provider that overrides `login` to
+  return false refuses every session.
+- **Security: attaching is not reading.** A property a permissions manager denies `GetProperty` on
+  is sent as null with age 0 in an attach, is left out of a reattach, and its changes are not
+  sent. An event it denies `ReceiveEvent` on is not sent. Both were sent to every attached peer.
+- **Security: the managers of a class guard its static functions and its type definition.** A
+  static call and a request for a type definition asked the default managers only.
+- **Security: a resource a peer may not attach is not found by its link**, and its children are not
+  listed.
+- **Security: a record property named `__proto__` is an ordinary property.**
+- A detach ends the event subscriptions of the attachment.
+
 ## 4.0.0-beta.1 (2026-12-21)
 
 The first 4.0 version on npm, under the tag `beta`. It is 4.0.0-preview.3 with one security fix, and

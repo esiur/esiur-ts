@@ -82,11 +82,16 @@ export class PasswordAuthenticationProvider implements IAuthenticationProvider {
     return null;
   }
 
+  /**
+   * Whether the session, whose credentials were accepted, may be used. The answer is waited for
+   * and a session is refused on false. Accepts by default, as the C# provider does.
+   */
   login(_session: AuthenticationSession): AsyncReply<boolean> {
-    return AsyncReply.fromResult(false);
+    return AsyncReply.fromResult(true);
   }
 
+  /** Told when an established session ends. The reply is not waited for. */
   logout(_session: AuthenticationSession): AsyncReply<boolean> {
-    return AsyncReply.fromResult(false);
+    return AsyncReply.fromResult(true);
   }
 }

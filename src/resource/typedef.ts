@@ -25,6 +25,11 @@ export class LocalTypeDef implements ITypeDef {
     readonly constants?: TypeDefConstant[],
   ) {}
 
+  /** The class this definition was made from, when there is one: its managers guard the type. */
+  get definedType(): (new () => object) | undefined {
+    return this.ctor;
+  }
+
   get properties(): TypeDefProperty[] {
     return (this.cachedProperties ??= this.template.properties.map((p) => ({
       name: p.name,

@@ -74,6 +74,7 @@ import {
 } from "../security/providers/sessionTokens/SessionTokenDerivation.js";
 import { ResourceManagerContext } from "../security/management/ResourceManagerContext.js";
 import { ActionType } from "../security/permissions/ActionType.js";
+import type { IResourceManager } from "../security/management/IResourceManager.js";
 import { Ruling } from "../security/permissions/Ruling.js";
 import type { Warehouse } from "../resource/Warehouse.js";
 import {
@@ -853,6 +854,10 @@ export class EpConnection extends NetworkConnection {
    * parsed as plaintext, then replayed through the decryption path.
    */
   private encryptionPending = false;
+  /** The provider's `login` has not answered yet: nothing the peer sends is read as a request. */
+  private loginPending = false;
+  /** The rest of a decrypted record that arrived while {@link loginPending}. */
+  private pendingPlaintext: Uint8Array[] = [];
   /** Counts handshakes, so a cipher that becomes ready after its handshake ended is dropped. */
   private encryptionAttempt = 0;
   private pendingInbound: Uint8Array[] = [];
@@ -1545,9 +1550,10 @@ export class EpConnection extends NetworkConnection {
         return;
       }
 
-      this.sendAuthHeaders(EpAuthPacketMethod.SessionEstablished, localHeaders);
       this.authenticationMode = AuthenticationMode.None;
-      this.completeAuthentication(nullResult());
+      this.completeAuthentication(nullResult(), undefined, () =>
+        this.sendAuthHeaders(EpAuthPacketMethod.SessionEstablished, localHeaders),
+      );
       return;
     }
 
@@ -1595,8 +1601,15 @@ export class EpConnection extends NetworkConnection {
     } else {
       // The initiator needs the selected cipher and nonce of these headers to derive its own, so
       // they are the last plaintext packet; the Established that confirms the key is protected.
-      this.sendAuthHeaders(EpAuthPacketMethod.SessionEstablished, localHeaders);
-      this.completeAuthentication(authResult, () => this.sendAuth(EpAuthPacketMethod.Established));
+      // Without encryption they are also what tells the initiator the session is open, and are
+      // sent once the provider accepted it.
+      const established = (): void => this.sendAuthHeaders(EpAuthPacketMethod.SessionEstablished, localHeaders);
+      if (this.encryptionMode !== EncryptionMode.None) established();
+      this.completeAuthentication(
+        authResult,
+        () => this.sendAuth(EpAuthPacketMethod.Established),
+        established,
+      );
     }
   }
 
@@ -1696,8 +1709,9 @@ export class EpConnection extends NetworkConnection {
       }
 
       if (packet.method === EpAuthPacketMethod.FinalHandshake || authResult.authenticationData == null) {
-        this.sendAuth(EpAuthPacketMethod.Established);
-        this.completeAuthentication(authResult);
+        const established = (): void => this.sendAuth(EpAuthPacketMethod.Established);
+        if (this.encryptionMode !== EncryptionMode.None) established();
+        this.completeAuthentication(authResult, undefined, established);
       }
     }
   }
@@ -1869,13 +1883,21 @@ export class EpConnection extends NetworkConnection {
    * @param confirm what a responder sends as the first protected packets of an encrypted
    *   session, before anything else: its `Established`, which confirms to the initiator that
    *   both sides derived the same key (as the C# node's `SendPlaintextAndEnableEncryption`)
+   * @param announce what tells the peer of a session without encryption that it is open
+   *
+   * Both are sent only once the provider's `login` accepted the session, so a peer is never
+   * told that a session is open which is then refused.
    */
-  private completeAuthentication(result?: AuthenticationResult | null, confirm?: () => void): void {
+  private completeAuthentication(
+    result?: AuthenticationResult | null,
+    confirm?: () => void,
+    announce?: () => void,
+  ): void {
     if (result) this.storeAuthenticationResult(result);
     this.authSessionEstablished = true;
 
     if (this.encryptionMode === EncryptionMode.None) {
-      this.finishAuthenticationReady();
+      this.finishAuthenticationReady(announce);
       return;
     }
 
@@ -1891,8 +1913,7 @@ export class EpConnection extends NetworkConnection {
     // this point, so it's safe to derive the cipher and flip to encrypted transport here.
     this.whenCipherReady(() => {
       this.enableEncryption();
-      confirm?.();
-      this.finishAuthenticationReady();
+      this.finishAuthenticationReady(confirm);
     });
   }
 
@@ -1944,6 +1965,8 @@ export class EpConnection extends NetworkConnection {
 
   private clearPendingInbound(): void {
     this.encryptionPending = false;
+    this.loginPending = false;
+    this.pendingPlaintext = [];
     this.pendingInbound = [];
     this.pendingInboundBuffer = null;
   }
@@ -1967,7 +1990,65 @@ export class EpConnection extends NetworkConnection {
     this.networkReceive(this.socket, buffer);
   }
 
-  private finishAuthenticationReady(): void {
+  /**
+   * The handshake succeeded: ask the provider whether it accepts the session, and publish it
+   * only then (as the C# node's `AuthenticatonCompleted`). A provider that answers false, throws
+   * or fails refuses the session, whatever credentials it was opened with. The authentication
+   * deadline keeps running meanwhile, so a provider that never answers does not hold a slot.
+   */
+  private finishAuthenticationReady(announce?: () => void): void {
+    const publish = (): void => {
+      announce?.();
+      this.publishAuthentication();
+    };
+    const provider = this.authenticationProvider;
+    if (!provider?.login) return publish();
+
+    let reply: ReturnType<NonNullable<IAuthenticationProvider["login"]>>;
+    try {
+      reply = provider.login({ ...this.getAuthenticationSession(), authenticated: true });
+    } catch {
+      return this.refuseLogin();
+    }
+    if (reply instanceof AsyncReply && reply.ready && !reply.failed) reply = reply.result === true;
+    if (reply === true) return publish();
+    if (typeof reply === "boolean" || reply == null) return this.refuseLogin();
+
+    // What the peer sends meanwhile is held, and read once the session is published.
+    const socket = this.socket;
+    this.loginPending = true;
+    const settle = (accepted: boolean): void => {
+      if (!this.loginPending || this.socket !== socket) return;
+      this.loginPending = false;
+      if (!accepted) return this.refuseLogin();
+      publish();
+      const held = this.pendingPlaintext;
+      this.pendingPlaintext = [];
+      try {
+        for (const plaintext of held) this.dispatchPlaintext(plaintext);
+        this.replayPendingInbound();
+      } catch {
+        this.close();
+      }
+    };
+    Promise.resolve(reply).then(
+      (accepted) => settle(accepted === true),
+      () => settle(false),
+    );
+  }
+
+  /** The provider refused the session. The peer is told what it is told for wrong credentials. */
+  private refuseLogin(): void {
+    this.loginPending = false;
+    this.pendingPlaintext = [];
+    this.pendingInbound = [];
+    this.pendingInboundBuffer = null;
+    this.failAuthentication(
+      new AsyncException(ErrorType.Management, ExceptionCode.AccessDenied, "Authentication error."),
+    );
+  }
+
+  private publishAuthentication(): void {
     this.cancelAuthenticationDeadline();
     this.authenticated = true;
     // From here and not from `ready`: a reconnect still has its resources to restore, and would
@@ -1977,7 +2058,6 @@ export class EpConnection extends NetworkConnection {
     // A connection opened by open(), connect() or reconnect() is ready once that is done.
     if (!this.opening) this.setState("ready");
     this.readyReply?.trigger(true);
-    this.authenticationProvider?.login?.(this.getAuthenticationSession());
   }
 
   private failAuthentication(error: unknown, suppressSend = false): void {
@@ -4531,8 +4611,15 @@ export class EpConnection extends NetworkConnection {
     const instance = resource.instance;
     const dyn = isDynamicResource(resource) ? resource : undefined;
     const bag = resource as unknown as Record<string, unknown>;
-    const values = instance.definition.properties.map((p) => ({
-      value: declaredWireValue(p.valueType, dyn ? dyn.getResourceProperty(p.index) : bag[p.name]),
+    // Attaching does not imply reading: a property this peer may not read is not read, and is
+    // sent as the C# node sends it, null with age 0 (Instance.Hidden).
+    const readable = instance.definition.properties.map((p) =>
+      this.isActionAllowed(resource, ActionType.GetProperty, p),
+    );
+    const values = instance.definition.properties.map((p, at) => ({
+      value: readable[at]
+        ? declaredWireValue(p.valueType, dyn ? dyn.getResourceProperty(p.index) : bag[p.name])
+        : null,
     }));
     // A tensor the peer's limits refuse travels as a head, so that the resource attaches
     // whatever it holds (docs/tensor-large.md).
@@ -4540,8 +4627,10 @@ export class EpConnection extends NetworkConnection {
 
     const parts: Uint8Array[] = [];
     instance.definition.properties.forEach((p, at) => {
-      parts.push(compose(u64(BigInt(instance.getAge(p.index) ?? 0)), this.warehouse, this));
-      parts.push(compose(instance.getModificationDate(p.index) ?? new Date(0), this.warehouse, this));
+      const age = readable[at] ? (instance.getAge(p.index) ?? 0) : 0;
+      const date = readable[at] ? instance.getModificationDate(p.index) : undefined;
+      parts.push(compose(u64(BigInt(age)), this.warehouse, this));
+      parts.push(compose(date ?? new Date(0), this.warehouse, this));
       parts.push(compose(values[at].value, this.warehouse, this));
     });
     return merge(...parts);
@@ -4776,7 +4865,7 @@ export class EpConnection extends NetworkConnection {
       // The handshake just finished (possibly earlier in this same buffer)
       // and the session cipher is still being created: whatever follows is
       // already encrypted, so keep it for replay instead of parsing it.
-      if (this.encryptionPending) {
+      if (this.encryptionPending || this.loginPending) {
         this.holdPendingInbound(buffer, msg, offset);
         return;
       }
@@ -4858,6 +4947,10 @@ export class EpConnection extends NetworkConnection {
     let offset = 0;
     const ends = plaintext.length;
     while (offset < ends) {
+      if (this.loginPending) {
+        this.pendingPlaintext.push(plaintext.slice(offset));
+        return;
+      }
       if (!this.authenticated) {
         const consumed = this.authPacket.parse(plaintext, offset, ends);
         if (consumed <= 0) throw new Error("Truncated encrypted auth packet.");
@@ -5097,6 +5190,8 @@ export class EpConnection extends NetworkConnection {
     denialErrorType: ErrorType,
     denialCode: ExceptionCode,
     supportsDelay = false,
+    /** For an operation on a type and not on a resource: the type, whose managers are asked. */
+    typeDef: ITypeDef | null = null,
   ): Promise<boolean> {
     if (!this.warehouse) return true;
 
@@ -5114,7 +5209,7 @@ export class EpConnection extends NetworkConnection {
     );
 
     try {
-      const evaluation = this.warehouse.evaluateManagers(context);
+      const evaluation = this.warehouse.evaluateManagers(context, this.typeManagers(typeDef));
       const rateDenied = evaluation.rateControl === Ruling.Denied;
       if (rateDenied && evaluation.permissions === Ruling.Allowed && evaluation.auditing !== Ruling.Denied) {
         this.denyRateControlled(
@@ -5433,6 +5528,16 @@ export class EpConnection extends NetworkConnection {
         this.maximumRegionDeltaBoxes,
         boxFits,
       );
+      // As in an attach, what this peer may not read is left out, values and regions alike.
+      const mayRead = (index: number): boolean => {
+        const property = instance.definition.getPropertyByIndex(index);
+        return !!property && this.isActionAllowed(resource, ActionType.GetProperty, property);
+      };
+      delta.properties = delta.properties.filter((state) => mayRead(state.index));
+      if (delta.regions) {
+        for (const index of [...delta.regions.keys()]) if (!mayRead(index)) delta.regions.delete(index);
+        if (delta.regions.size === 0) delta.regions = undefined;
+      }
       const propertyValues = this.composePropertyValueMap(instance, delta.properties, boxBytes);
       if (this.subscriptions.has(resolvedId)) {
         // The attachment is replaced, and its event subscriptions go with it: the peer
@@ -5493,7 +5598,9 @@ export class EpConnection extends NetworkConnection {
     const link = String(this.decode(tdu) ?? "");
     this.warehouse.query(link).then(
       (resource) => {
-        if (!resource?.instance) {
+        // A resource the peer may not attach is answered as one that is not there, so that the
+        // answer does not tell which paths exist (as the C# node).
+        if (!resource?.instance || !this.isActionAllowed(resource, ActionType.Attach)) {
           this.sendError(ErrorType.Management, callbackId, ExceptionCode.ResourceNotFound);
           return;
         }
@@ -5554,7 +5661,7 @@ export class EpConnection extends NetworkConnection {
           continue;
 
         const served = this.warehouse.getLocalTypeDefByName(name);
-        if (!(served instanceof LocalTypeDef) || !this.isTypeDefViewAllowed()) {
+        if (!(served instanceof LocalTypeDef) || !this.isTypeDefViewAllowed(served)) {
           removed.push(id);
           continue;
         }
@@ -5614,7 +5721,18 @@ export class EpConnection extends NetworkConnection {
   }
 
   // Same permission as TypeDefById, evaluated without replying so a batch can drop single entries.
-  private isTypeDefViewAllowed(): boolean {
+  /**
+   * The managers the class of a local type declares, for an operation that has no resource to
+   * take them from (a static call, a type definition): without them only the default managers
+   * would be asked, and a type its managers guard would be open. Throws when one is not
+   * registered, which every caller counts as a denial.
+   */
+  private typeManagers(typeDef: ITypeDef | null | undefined): IResourceManager[] | undefined {
+    const defined = typeDef instanceof LocalTypeDef ? typeDef.definedType : undefined;
+    return defined && this.warehouse ? this.warehouse.resolveResourceManagers(defined) : undefined;
+  }
+
+  private isTypeDefViewAllowed(typeDef: ITypeDef | null = null): boolean {
     if (!this.warehouse) return true;
     try {
       const evaluation = this.warehouse.evaluateManagers(
@@ -5630,6 +5748,7 @@ export class EpConnection extends NetworkConnection {
           null,
           false,
         ),
+        this.typeManagers(typeDef),
       );
       return evaluation.isAllowed && evaluation.delay <= 0;
     } catch {
@@ -5703,6 +5822,8 @@ export class EpConnection extends NetworkConnection {
         callbackId,
         ErrorType.Management,
         ExceptionCode.NotAllowed,
+        false,
+        local,
       ))
     )
       return;
@@ -5822,17 +5943,21 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
-    if (
-      !(await this.tryApplyManagers(
-        null,
-        null,
-        ActionType.ViewTypeDef,
-        callbackId,
-        ErrorType.Management,
-        ExceptionCode.NotAllowed,
-      ))
-    )
-      return;
+    // Each type is asked of its own managers; one refusal refuses the request.
+    for (const typeDef of resolved)
+      if (
+        !(await this.tryApplyManagers(
+          null,
+          null,
+          ActionType.ViewTypeDef,
+          callbackId,
+          ErrorType.Management,
+          ExceptionCode.NotAllowed,
+          false,
+          typeDef,
+        ))
+      )
+        return;
 
     this.sendReply(
       EpPacketReply.Completed,
@@ -5861,6 +5986,12 @@ export class EpConnection extends NetworkConnection {
     }
     if (!resource?.instance) {
       this.sendError(ErrorType.Management, callbackId, ExceptionCode.ResourceNotFound);
+      return;
+    }
+
+    // The children of a resource are told to a peer that may attach it (as the C# node).
+    if (!this.isActionAllowed(resource, ActionType.Attach)) {
+      this.sendError(ErrorType.Management, callbackId, ExceptionCode.NotAllowed);
       return;
     }
 
@@ -6154,8 +6285,12 @@ export class EpConnection extends NetworkConnection {
     const instance = resource.instance;
     // Whole value or region, composed once for all connections when it is a tensor, and never
     // left to pile up when the peer is slow.
-    const onProp = (info: PropertyModificationInfo): void =>
+    const onProp = (info: PropertyModificationInfo): void => {
+      // Asked for every modification, as for every event below: an attached peer is not
+      // thereby one that may read this property.
+      if (!this.isActionAllowed(resource, ActionType.GetProperty, info.property)) return;
       this.sendPropertyModification(instanceId, info);
+    };
     const onEvent = (info: {
       event: { index: number; subscribable?: boolean; argType?: Tru };
       value: unknown;
@@ -6163,6 +6298,8 @@ export class EpConnection extends NetworkConnection {
       recordedAt: Date;
     }): void => {
       if (info.event.subscribable && !this.eventSubscriptions.get(instanceId)?.has(info.event.index)) return;
+      const event = instance.definition.getEventByIndex(info.event.index);
+      if (!event || !this.isActionAllowed(resource, ActionType.ReceiveEvent, event)) return;
       try {
         this.sendNotification(
           EpPacketNotification.EventOccurred,
@@ -7613,6 +7750,7 @@ export class EpConnection extends NetworkConnection {
         ErrorType.Management,
         ExceptionCode.InvokeDenied,
         /* supportsDelay */ true,
+        local,
       ))
     )
       return false;
