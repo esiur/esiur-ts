@@ -10,6 +10,8 @@ export enum EpAuthPacketMethod {
   // Actions
   Handshake = 0x80,
   FinalHandshake = 0x81,
+  /** One message of a key rotation; only on an encrypted session. */
+  KeyRotation = 0x82,
 
   // Acknowledgements
   Denied = 0x40,
@@ -27,6 +29,8 @@ export enum EpAuthPacketMethod {
   ErrorMustEncrypt = 0xc2,
   ErrorRetry = 0xc3,
   IndicationEstablished = 0xc8,
+  /** The responder finished the key rotation: the session is open. */
+  KeyRotationEstablished = 0xc9,
   IAuthPlain = 0xd0,
   IAuthHashed = 0xd1,
   IAuthEncrypted = 0xd2,

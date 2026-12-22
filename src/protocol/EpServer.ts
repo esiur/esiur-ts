@@ -23,8 +23,17 @@ export interface EpServerOptions {
   host?: string;
   /** Warehouse whose resources are served to connecting peers. */
   warehouse: Warehouse;
-  /** Accept anonymous (None-mode) peers. Default true. */
+  /** Accept anonymous (None-mode) peers. Default false. */
   allowUnauthorized?: boolean;
+  /** Refuse a peer that does not ask for an encrypted session. Default false. */
+  requireEncryption?: boolean;
+  /**
+   * The authentication protocols a peer may choose. Default: every registered one but
+   * `password-sha3-v1`, which is accepted only when it is listed here.
+   */
+  allowedAuthenticationProviders?: readonly string[];
+  /** The encryption providers a peer may choose. Default: every registered one. */
+  allowedEncryptionProviders?: readonly string[];
   /** Optional authentication provider to register on the served warehouse. */
   authenticationProvider?: IAuthenticationProvider;
   /** Maximum WebSocket upgrade header bytes. `0` disables. Default 64 KiB. */
@@ -79,6 +88,9 @@ export class EpServer {
     const host = new EpHost({
       warehouse: options.warehouse,
       allowUnauthorized: options.allowUnauthorized,
+      requireEncryption: options.requireEncryption,
+      allowedAuthenticationProviders: options.allowedAuthenticationProviders,
+      allowedEncryptionProviders: options.allowedEncryptionProviders,
       authenticationProvider: options.authenticationProvider,
       authenticationTimeoutMs: options.authenticationTimeoutMs,
       inlineTensorLimit: options.inlineTensorLimit,

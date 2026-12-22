@@ -30,7 +30,7 @@ describe("EP connection and resource attachment admission", () => {
     const serverWarehouse = await createWarehouse();
     const clientWarehouse = new Warehouse();
     clientWarehouse.configuration.resourceAttachments.maximumAttachedResourcesPerConnection = 1;
-    const server = await EpServer.listen({ port: 0, warehouse: serverWarehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: serverWarehouse });
     const client = await EpConnection.connect(
       `ws://127.0.0.1:${server.port}`,
       clientWarehouse,
@@ -53,7 +53,7 @@ describe("EP connection and resource attachment admission", () => {
     serverWarehouse.configuration.resourceAttachments.maximumAttachedResourcesPerConnection = 1;
     const clientWarehouse = new Warehouse();
     clientWarehouse.configuration.resourceAttachments.maximumAttachedResourcesPerConnection = 0;
-    const server = await EpServer.listen({ port: 0, warehouse: serverWarehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: serverWarehouse });
     const client = await EpConnection.connect(
       `ws://127.0.0.1:${server.port}`,
       clientWarehouse,
@@ -81,7 +81,7 @@ describe("EP connection and resource attachment admission", () => {
   it("bounds concurrent server connections and releases capacity on close", async () => {
     const warehouse = await createWarehouse();
     warehouse.configuration.connections.maximumConnections = 1;
-    const server = await EpServer.listen({ port: 0, warehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
     const endpoint = `ws://127.0.0.1:${server.port}`;
     const first = await EpConnection.connect(endpoint);
 

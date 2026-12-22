@@ -18,7 +18,7 @@ describe("EpConnection reattach + auto reconnect", () => {
     const counter = await wh.put("sys/counter", new CounterResource());
     await wh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const typeDef = wh.getTypeDef(CounterResource);
     const counterId = counter.instance!.id;
 

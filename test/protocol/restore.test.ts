@@ -59,7 +59,7 @@ async function setup(count: number) {
   }
   await wh.open();
 
-  const server = await EpServer.listen({ port: 0, warehouse: wh });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
   const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, {
     autoReconnect: true,
     reconnectInterval: 20,

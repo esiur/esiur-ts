@@ -49,7 +49,7 @@ describe("Resource lifecycle: Create / Delete / Move / Detach", () => {
     wh.registerManager(new AllowManager(), true);
     await wh.put("sys", new MemoryStore());
     await wh.open();
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     const local = wh.getLocalTypeDefByType(Counter);
@@ -73,7 +73,7 @@ describe("Resource lifecycle: Create / Delete / Move / Detach", () => {
     const id = counter.instance!.id;
     const typeDef = wh.getTypeDef(Counter);
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     await client.deleteResource(id);
@@ -96,7 +96,7 @@ describe("Resource lifecycle: Create / Delete / Move / Detach", () => {
     await wh.open();
     const id = counter.instance!.id;
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     await client.moveResource(id, "renamed");
@@ -115,7 +115,7 @@ describe("Resource lifecycle: Create / Delete / Move / Detach", () => {
     const id = counter.instance!.id;
     const typeDef = wh.getTypeDef(Counter);
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const clientA = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
     const clientB = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
@@ -147,7 +147,7 @@ describe("Resource lifecycle: Create / Delete / Move / Detach", () => {
     const id = counter.instance!.id;
     const typeDef = wh.getTypeDef(Counter);
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
     await client.attach(id, typeDef);
     expect(client.getAttachedResource(id)).toBeDefined();
@@ -166,7 +166,7 @@ describe("Resource lifecycle: Create / Delete / Move / Detach", () => {
     await wh.put("sys", new MemoryStore());
     const hanging = await wh.put("sys/hanging", new HangingResource());
     await wh.open();
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
     const index = wh.getTypeDef(HangingResource).getFunctionByName("waitForever")!.index;
 
@@ -186,7 +186,7 @@ describe("Resource lifecycle: Create / Delete / Move / Detach", () => {
     await wh.put("sys", new MemoryStore());
     const counter = await wh.put("sys/counter", new Counter());
     await wh.open();
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     client.close();

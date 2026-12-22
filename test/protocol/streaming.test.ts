@@ -59,7 +59,7 @@ async function setup(): Promise<{
   await wh.put("sys", new MemoryStore());
   const counter = await wh.put("sys/counter", new Counter());
   await wh.open();
-  const server = await EpServer.listen({ port: 0, warehouse: wh });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
   const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
   const index = wh.getTypeDef(Counter).getFunctionByName("countTo")!.index;
   return { wh, counter, server, client, instanceId: counter.instance!.id, index };
@@ -141,7 +141,7 @@ describe("Streaming (PullStream / TerminateExecution / HaltExecution / ResumeExe
     const source = await wh.put("sys/resource-stream", new ResourceStream());
     source.resources = [first, second];
     await wh.open();
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
     const index = wh.getTypeDef(ResourceStream).getFunctionByName("readResources")!.index;
 

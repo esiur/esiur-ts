@@ -102,7 +102,7 @@ describe("static functions of a C# node", () => {
     upstream.warehouse = warehouse;
     const held = (await upstream.get("sys/static")) as EpResource;
     await warehouse.put("sys/relay", upstream.getAttachedResource(held.instanceId)!);
-    const server = await EpServer.listen({ port: 0, warehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
     cleanup.push(() => server.close());
 
     return { address: `ws://127.0.0.1:${server.port}`, warehouse, typeId: held.typeDefId! };

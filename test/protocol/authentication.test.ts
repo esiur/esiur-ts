@@ -111,7 +111,7 @@ async function makeServer(account: TestAccount): Promise<{
   const greeter = await warehouse.put("sys/greeter", new SecureGreeter());
   warehouse.registerAuthenticationProvider(new StubProvider("server", [account]));
   await warehouse.open();
-  const server = await EpServer.listen({ port: 0, warehouse, allowUnauthorized: false });
+  const server = await EpServer.listen({ allowedAuthenticationProviders: ["password-sha3-v1"], port: 0, warehouse, allowUnauthorized: false });
   return { server, warehouse, greeterId: greeter.instance!.id };
 }
 
@@ -161,7 +161,7 @@ describe("EpConnection password authentication", () => {
     await warehouse.put("sys/greeter", new SecureGreeter());
     warehouse.registerAuthenticationProvider(new FunctionalServerAuthenticationProvider());
     await warehouse.open();
-    const server = await EpServer.listen({ port: 0, warehouse, allowUnauthorized: false });
+    const server = await EpServer.listen({ allowedAuthenticationProviders: ["password-sha3-v1"], port: 0, warehouse, allowUnauthorized: false });
 
     const clientWarehouse = new Warehouse();
     clientWarehouse.RegisterAuthenticationProvider(new FunctionalClientAuthenticationProvider());

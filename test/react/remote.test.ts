@@ -44,7 +44,7 @@ async function startNode(port = 0, warehouse?: Warehouse) {
     await wh.put("mail/sent", new Mailbox());
     await wh.open();
   }
-  const server = await EpServer.listen({ port, warehouse: wh });
+  const server = await EpServer.listen({ allowUnauthorized: true, port, warehouse: wh });
   const stop = async () => {
     const closing = server.close();
     for (const connection of [...server.connections]) connection.close();

@@ -255,7 +255,7 @@ describe("cross-language: C# Esiur client ↔ TS server", () => {
     await warehouse.put("sys/lease", new LeaseResource());
     await warehouse.put("sys/quantized", new QuantizedResource());
     await warehouse.open();
-    const server = await EpServer.listen({ port: 0, warehouse, inlineTensorLimit: 1024 });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse, inlineTensorLimit: 1024 });
 
     try {
       const assembly = fileURLToPath(
@@ -296,7 +296,7 @@ describe("cross-language: C# Esiur client ↔ TS server", () => {
     await warehouse.put("sys", new MemoryStore());
     await warehouse.put("sys/ragged", new RaggedResource());
     await warehouse.open();
-    const server = await EpServer.listen({ port: 0, warehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
 
     try {
       const assembly = fileURLToPath(new URL("./bin/Release/net10.0/InteropServer.dll", import.meta.url));
@@ -333,7 +333,7 @@ describe("cross-language: C# Esiur client ↔ TS server", () => {
     await warehouse.put("sys", new MemoryStore());
     await warehouse.put("sys/deadline", new Probe());
     await warehouse.open();
-    const server = await EpServer.listen({ port: 0, warehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
 
     try {
       const assembly = fileURLToPath(new URL("./bin/Release/net10.0/InteropServer.dll", import.meta.url));

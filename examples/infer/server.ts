@@ -52,5 +52,5 @@ await warehouse.put("sys", new MemoryStore());
 await warehouse.put("sys/model", new Model());
 await warehouse.open();
 
-await EpServer.listen({ warehouse, host: "127.0.0.1" });
+await EpServer.listen({ warehouse, host: "127.0.0.1", allowUnauthorized: true }); // loopback demo: no sign-in
 console.log("serving sys/model on ws://127.0.0.1:51018; press Ctrl+C to stop");

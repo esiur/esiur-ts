@@ -6,8 +6,21 @@ import { EpConnection } from "./EpConnection.js";
 export interface EpHostOptions {
   /** Warehouse whose resources are served to connecting peers. */
   warehouse: Warehouse;
-  /** Accept anonymous (None-mode) peers. Default true. */
+  /**
+   * Accept anonymous (None-mode) peers. Default false: a server that means to be open to anyone
+   * says so.
+   */
   allowUnauthorized?: boolean;
+  /** Refuse a peer that does not ask for an encrypted session. Default false. */
+  requireEncryption?: boolean;
+  /**
+   * The authentication protocols a peer may choose, of those registered in the warehouse.
+   * Default: every registered one but `password-sha3-v1`, which is accepted only when it is
+   * listed here. An empty list allows none.
+   */
+  allowedAuthenticationProviders?: readonly string[];
+  /** The same for encryption providers. */
+  allowedEncryptionProviders?: readonly string[];
   /** Optional authentication provider to register on the served warehouse. */
   authenticationProvider?: IAuthenticationProvider;
   /** Maximum authentication-handshake duration in milliseconds. Default 30 seconds. */
@@ -32,6 +45,9 @@ export class EpHost {
   readonly connections = new Set<EpConnection>();
 
   private readonly allowUnauthorized: boolean;
+  private readonly requireEncryption: boolean;
+  private readonly allowedAuthenticationProviders: readonly string[] | undefined;
+  private readonly allowedEncryptionProviders: readonly string[] | undefined;
   private readonly authenticationTimeoutMs: number;
   /** See {@link EpHostOptions.inlineTensorLimit}. Applies to the connections accepted from now on. */
   inlineTensorLimit: number;
@@ -43,7 +59,12 @@ export class EpHost {
 
   constructor(options: EpHostOptions) {
     this.warehouse = options.warehouse;
-    this.allowUnauthorized = options.allowUnauthorized ?? true;
+    this.allowUnauthorized = options.allowUnauthorized ?? false;
+    this.requireEncryption = options.requireEncryption ?? false;
+    this.allowedAuthenticationProviders = options.allowedAuthenticationProviders
+      && [...options.allowedAuthenticationProviders];
+    this.allowedEncryptionProviders = options.allowedEncryptionProviders
+      && [...options.allowedEncryptionProviders];
     this.authenticationTimeoutMs = options.authenticationTimeoutMs ?? 30_000;
     if (!Number.isFinite(this.authenticationTimeoutMs) || this.authenticationTimeoutMs < 0)
       throw new RangeError("authenticationTimeoutMs must be a non-negative finite number.");
@@ -113,6 +134,9 @@ export class EpHost {
     if (!this.registerConnection(connection, address)) return null;
     connection.warehouse = this.warehouse;
     connection.allowUnauthorized = this.allowUnauthorized;
+    connection.requireEncryption = this.requireEncryption;
+    connection.allowedAuthenticationProviders = this.allowedAuthenticationProviders;
+    connection.allowedEncryptionProviders = this.allowedEncryptionProviders;
     connection.authenticationTimeoutMs = this.authenticationTimeoutMs;
     connection.inlineTensorLimit = this.inlineTensorLimit;
     connection.peerAddress = address;

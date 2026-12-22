@@ -48,7 +48,7 @@ describe("EpServer + EpConnection.connect (end-to-end API)", () => {
     const greeter = await wh.put("sys/greeter", new Greeter());
     await wh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const typeDef = wh.getTypeDef(Greeter);
     const greeterId = greeter.instance!.id;
 
@@ -84,7 +84,7 @@ describe("EpServer WebSocket subprotocol enforcement", () => {
     const wh = new Warehouse();
     await wh.put("sys", new MemoryStore());
     await wh.open();
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
 
     const ws = new WsWebSocket(`ws://127.0.0.1:${server.port}`, "EP");
     await new Promise<void>((resolve, reject) => {
@@ -103,7 +103,7 @@ describe("EpServer WebSocket subprotocol enforcement", () => {
     const wh = new Warehouse();
     await wh.put("sys", new MemoryStore());
     await wh.open();
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
 
     // No subprotocol offered at all.
     const bare = new WsWebSocket(`ws://127.0.0.1:${server.port}`);

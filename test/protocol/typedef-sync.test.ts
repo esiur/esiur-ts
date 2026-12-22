@@ -129,7 +129,7 @@ async function node(
   await warehouse.put("sys", new MemoryStore());
   await register(warehouse);
   await warehouse.open();
-  const server = await EpServer.listen({ port, warehouse });
+  const server = await EpServer.listen({ allowUnauthorized: true, port, warehouse });
   return { warehouse, server };
 }
 

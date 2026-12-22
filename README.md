@@ -90,7 +90,9 @@ await warehouse.put("sys", new MemoryStore());
 await warehouse.put("sys/greeter", new Greeter());
 await warehouse.open();
 
-const server = await EpServer.listen({ warehouse }); // Listens on 51018.
+// Listens on 51018. A server refuses peers that do not authenticate unless it says otherwise;
+// `allowUnauthorized` opens this one to anyone, which suits a first run and little else.
+const server = await EpServer.listen({ warehouse, allowUnauthorized: true });
 ```
 
 Any client — TypeScript, JavaScript, or a .NET Esiur client — can then attach
@@ -240,26 +242,48 @@ where the node declares a `UInt8` tensor (it is read a region at a time, with
 
 ## Authentication
 
+Passwords are proved with PPAP (`ppap-mlkem768-v1`), as in Esiur for .NET. A password never
+leaves the node that knows it: it stands for an ML-KEM-768 key, the server keeps the public
+half, and every session replaces both. A recorded handshake gives nothing to guess the password
+against. The session must be encrypted.
+
+PPAP is its own entry point, `esiur/ppap`, because it needs three packages the core does not:
+`npm install @noble/post-quantum @noble/hashes @noble/ciphers`.
+
 ```ts
+import { AesEncryptionProvider, AuthenticationMode, EncryptionMode, EpConnection, EpServer, Warehouse } from "esiur";
 import {
-  AuthenticationMode,
-  EpConnectionContext,
-  Warehouse,
-} from "esiur";
+  InMemoryPpapRegistrationStore, PpapAuthenticationProvider, PpapLocalIdentity, PpapRegistrationRecord,
+} from "esiur/ppap";
 
-const warehouse = new Warehouse();
-warehouse.registerAuthenticationProvider(new MyPasswordProvider());
+// Server: one registration for each account, made once from its password.
+const registrations = new InMemoryPpapRegistrationStore();
+registrations.addOrUpdate("test", PpapRegistrationRecord.fromPassword("test", "alice", password));
+warehouse.registerAuthenticationProvider(new PpapAuthenticationProvider({ registrations }));
+warehouse.registerEncryptionProvider(new AesEncryptionProvider());
+await EpServer.listen({ warehouse });
 
-const connection = await warehouse.get(
-  "ep://localhost",
-  new EpConnectionContext({
-    authenticationMode: AuthenticationMode.InitializerIdentity,
-    identity: "alice",
-    authenticationProtocol: "password-sha3-v1",
-    domain: "test",
+// Client.
+const clientWarehouse = new Warehouse();
+clientWarehouse.registerEncryptionProvider(new AesEncryptionProvider());
+const connection = await EpConnection.connect("ws://localhost", clientWarehouse, {
+  authenticationMode: AuthenticationMode.InitializerIdentity,
+  authenticationProvider: new PpapAuthenticationProvider({
+    localIdentity: PpapLocalIdentity.fromPassword("alice", password),
   }),
-);
+  encryptionMode: EncryptionMode.EncryptWithSessionKey,
+  domain: "test",
+});
 ```
+
+A registration changes with every session, so a store that outlives the process implements
+`IPpapRegistrationStore` with an atomic `tryRotate`. `PpapLocalIdentity.createStatic` makes an
+identity from a key instead of a password, for a device.
+
+The older `password-sha3-v1` (`PasswordAuthenticationProvider`) is still there for peers that
+have nothing else. Whoever records one of its handshakes, or starts one, can guess the password
+offline, so a server accepts it only when it is named:
+`EpServer.listen({ warehouse, allowedAuthenticationProviders: ["password-sha3-v1"] })`.
 
 A client can trade the password for a **session token** once, keep the token,
 and sign in with it on every reconnect and page load (`requestToken`,
@@ -267,12 +291,6 @@ and sign in with it on every reconnect and page load (`requestToken`,
 `SessionTokenSignIn`); see [docs/session-token.md](docs/session-token.md) and
 "Signing in with a session token" in [docs/react.md](docs/react.md). The node
 side is esiur-dotnet's; a TypeScript node answers `Token` with `NotSupported`.
-
-Servers register password providers on the served warehouse the same way:
-
-```ts
-warehouse.registerAuthenticationProvider(new MyPasswordProvider());
-```
 
 `EpConnectionContext` and `Warehouse`'s auth methods also accept the
 PascalCase field/method names used by Esiur for .NET

@@ -90,7 +90,13 @@ describe("EncryptWithSessionKeyAndAddress", () => {
     warehouse.registerAuthenticationProvider(new Account());
     warehouse.registerEncryptionProvider(aes);
     await warehouse.open();
-    const options = { port: 0, warehouse, host, allowUnauthorized: false };
+    const options = {
+      port: 0,
+      warehouse,
+      host,
+      allowUnauthorized: false,
+      allowedAuthenticationProviders: ["password-sha3-v1"],
+    };
     const server = listen === "ws" ? await EpServer.listen(options) : await EpHttpServer.listen(options);
     cleanup.push(() => server.close());
     return { server, aes };

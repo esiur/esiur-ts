@@ -41,7 +41,7 @@ afterEach(async () => {
 describe("EP over HTTP long polling", () => {
   it("serves a client that connects with an http:// endpoint", async () => {
     const { wh, greeter, typeDef, id } = await makeWarehouse();
-    const server = await EpHttpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpHttpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     cleanup.push(() => server.close());
 
     const client = await EpConnection.connect(`http://127.0.0.1:${server.port}/esiur`);
@@ -57,7 +57,7 @@ describe("EP over HTTP long polling", () => {
 
   it("pushes server-side property changes to the poller", async () => {
     const { wh, greeter, typeDef, id } = await makeWarehouse();
-    const server = await EpHttpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpHttpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     cleanup.push(() => server.close());
 
     const client = await EpConnection.connect(`http://127.0.0.1:${server.port}/esiur`);
@@ -71,7 +71,7 @@ describe("EP over HTTP long polling", () => {
 
   it("ends the session on both sides when the client closes", async () => {
     const { wh, typeDef, id } = await makeWarehouse();
-    const server = await EpHttpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpHttpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     cleanup.push(() => server.close());
 
     const client = await EpConnection.connect(`http://127.0.0.1:${server.port}/esiur`);
@@ -88,7 +88,7 @@ describe("EP over HTTP long polling", () => {
     expect(normalizeEsiurEndpoint("http://example.com/x")).toBe("http://example.com/x");
 
     const { wh, typeDef, id } = await makeWarehouse();
-    const server = await EpHttpServer.listen({ port: 0, warehouse: wh, basePath: "/apps/ep" });
+    const server = await EpHttpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh, basePath: "/apps/ep" });
     cleanup.push(() => server.close());
 
     const client = await EpConnection.connect(`http://127.0.0.1:${server.port}/apps/ep`);
@@ -100,7 +100,7 @@ describe("EP over HTTP long polling", () => {
   it("rejects new sessions past the connection limit", async () => {
     const { wh } = await makeWarehouse();
     wh.configuration.connections.maximumConnections = 1;
-    const handler = new EpHttpHandler({ warehouse: wh });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh });
     cleanup.push(() => handler.close());
 
     expect((await post(handler, "/esiur/open")).status).toBe(200);
@@ -109,7 +109,7 @@ describe("EP over HTTP long polling", () => {
 
   it("drops sessions that stop polling", async () => {
     const { wh } = await makeWarehouse();
-    const handler = new EpHttpHandler({ warehouse: wh, sessionIdleTimeoutMs: 40 });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh, sessionIdleTimeoutMs: 40 });
     cleanup.push(() => handler.close());
 
     const { session } = await (await post(handler, "/esiur/open")).json();
@@ -122,7 +122,7 @@ describe("EP over HTTP long polling", () => {
 describe("EpHttpHandler request protocol", () => {
   it("ignores paths outside its base", async () => {
     const { wh } = await makeWarehouse();
-    const handler = new EpHttpHandler({ warehouse: wh });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh });
     expect(handler.matches("/esiur")).toBe(true);
     expect(handler.matches("/esiur/open")).toBe(true);
     expect(handler.matches("/esiurx")).toBe(false);
@@ -136,7 +136,7 @@ describe("EpHttpHandler request protocol", () => {
 
   it("treats a repeated sequence number as a retry and refuses a gap", async () => {
     const { wh } = await makeWarehouse();
-    const handler = new EpHttpHandler({ warehouse: wh });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh });
     cleanup.push(() => handler.close());
     const { session } = await (await post(handler, "/esiur/open")).json();
     const send = (seq: string) =>
@@ -151,7 +151,7 @@ describe("EpHttpHandler request protocol", () => {
 
   it("rejects oversized bodies and unknown sessions", async () => {
     const { wh } = await makeWarehouse();
-    const handler = new EpHttpHandler({ warehouse: wh, maximumRequestBytes: 8 });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh, maximumRequestBytes: 8 });
     cleanup.push(() => handler.close());
     const { session } = await (await post(handler, "/esiur/open")).json();
 
@@ -164,7 +164,7 @@ describe("EpHttpHandler request protocol", () => {
 
   it("answers an empty poll with 204 after the poll timeout", async () => {
     const { wh } = await makeWarehouse();
-    const handler = new EpHttpHandler({ warehouse: wh, pollTimeoutMs: 30 });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh, pollTimeoutMs: 30 });
     cleanup.push(() => handler.close());
     const { session } = await (await post(handler, "/esiur/open")).json();
 
@@ -174,7 +174,7 @@ describe("EpHttpHandler request protocol", () => {
 
   it("redelivers output until the poller acknowledges it", async () => {
     const { wh } = await makeWarehouse();
-    const handler = new EpHttpHandler({ warehouse: wh, pollTimeoutMs: 30 });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh, pollTimeoutMs: 30 });
     cleanup.push(() => handler.close());
     const { session } = await (await post(handler, "/esiur/open")).json();
 
@@ -198,7 +198,7 @@ describe("EpHttpHandler request protocol", () => {
 
   it("answers CORS preflights only for allowed origins", async () => {
     const { wh } = await makeWarehouse();
-    const handler = new EpHttpHandler({ warehouse: wh, corsOrigins: ["https://app.example"] });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh, corsOrigins: ["https://app.example"] });
     const preflight = (origin: string) =>
       handler.fetch(
         new Request("http://h/esiur/open", {
@@ -217,7 +217,7 @@ describe("EpHttpHandler request protocol", () => {
   it("takes the client address from proxy headers only when trusted", async () => {
     const { wh } = await makeWarehouse();
     wh.configuration.connections.maximumConnectionsPerIpAddress = 1;
-    const trusting = new EpHttpHandler({ warehouse: wh, trustProxy: true });
+    const trusting = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh, trustProxy: true });
     cleanup.push(() => trusting.close());
     const open = (ip: string) => post(trusting, "/esiur/open", undefined, { "x-forwarded-for": ip });
 
@@ -230,7 +230,7 @@ describe("EpHttpHandler request protocol", () => {
 describe("EP over WebSocket through the same endpoint", () => {
   it("accepts upgrades on the HTTP server's port", async () => {
     const { wh, typeDef, id } = await makeWarehouse();
-    const server = await EpHttpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpHttpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     cleanup.push(() => server.close());
 
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}/esiur`);
@@ -243,7 +243,7 @@ describe("EP over WebSocket through the same endpoint", () => {
 
   it("refuses an upgrade that does not request the EP subprotocol", async () => {
     const { wh } = await makeWarehouse();
-    const server = await EpHttpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpHttpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     cleanup.push(() => server.close());
 
     const status = await new Promise<number>((resolve) => {
@@ -256,7 +256,7 @@ describe("EP over WebSocket through the same endpoint", () => {
 
   it("refuses upgrades for other paths", async () => {
     const { wh } = await makeWarehouse();
-    const server = await EpHttpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpHttpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     cleanup.push(() => server.close());
 
     const status = await new Promise<number>((resolve) => {
@@ -271,7 +271,7 @@ describe("EP over WebSocket through the same endpoint", () => {
 describe("Cloudflare Workers WebSocketPair", () => {
   it("accepts an upgrade and hosts the connection", async () => {
     const { wh } = await makeWarehouse();
-    const handler = new EpHttpHandler({ warehouse: wh });
+    const handler = new EpHttpHandler({ allowUnauthorized: true, warehouse: wh });
     cleanup.push(() => handler.close());
 
     const accepted: string[] = [];

@@ -73,7 +73,7 @@ async function start() {
   await warehouse.put("sys", new MemoryStore());
   const model = await warehouse.put("sys/model", new Streams());
   await warehouse.open();
-  const server = await EpServer.listen({ port: 0, warehouse });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
   cleanup.push(() => server.close());
   const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, new Warehouse());
   cleanup.push(() => client.close());

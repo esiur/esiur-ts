@@ -105,7 +105,7 @@ async function connectPair(
   warehouse.registerAuthenticationProvider(new StubProvider("server", [client, host]));
   warehouse.registerEncryptionProvider(serverProvider);
   await warehouse.open();
-  const server = await EpServer.listen({ port: 0, warehouse, allowUnauthorized: false });
+  const server = await EpServer.listen({ allowedAuthenticationProviders: ["password-sha3-v1"], port: 0, warehouse, allowUnauthorized: false });
   cleanup.push(() => server.close());
 
   const clientWarehouse = new Warehouse();

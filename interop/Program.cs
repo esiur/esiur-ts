@@ -24,6 +24,12 @@ if (!string.IsNullOrWhiteSpace(clientEndpoint))
         await EncryptedClient.RunAsync(uri);
         return;
     }
+    // interop/ppap.test.ts: a PPAP password session.
+    if (Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "ppap")
+    {
+        await PpapClient.RunAsync(uri);
+        return;
+    }
     var clientWarehouse = new Warehouse();
     // interop/tensor-large.test.ts: a client that cannot take the node's tensor in one value.
     var largeTensors = Environment.GetEnvironmentVariable("ESIUR_INTEROP_CLIENT_MODE") == "large";
@@ -202,7 +208,13 @@ var server = new EpServer
     AllowUnauthorizedAccess = true,
     // interop/client-gaps.test.ts signs in with a password (LoginProbeProvider);
     // interop/session-token.test.ts with a password and then a session token.
-    AllowedAuthenticationProviders = new[] { LoginProbeProvider.ProtocolName, SessionTokenAuthenticationProvider.ProtocolName },
+    // interop/ppap.test.ts with PPAP.
+    AllowedAuthenticationProviders = new[]
+    {
+        LoginProbeProvider.ProtocolName,
+        SessionTokenAuthenticationProvider.ProtocolName,
+        Esiur.Security.Authority.Providers.Ppap.PpapProtocol.Name,
+    },
     // interop/encryption.test.ts and file-transfer.test.ts open encrypted sessions. Allowed,
     // not required: every other client connects in the clear.
     AllowedEncryptionProviders = new[] { AesEncryptionProvider.Name },
@@ -219,6 +231,8 @@ var wh = new Warehouse();
 // still connect, as AllowUnauthorizedAccess allows.
 wh.RegisterAuthenticationProvider(new LoginProbeProvider());
 wh.RegisterEncryptionProvider(new AesEncryptionProvider());
+// interop/ppap.test.ts: a PPAP password account and a static key.
+wh.RegisterAuthenticationProvider(PpapClient.Provider());
 // interop/session-token.test.ts: session tokens kept in memory, with the default options. The
 // main server lists SessionToken; the plain one below does not.
 wh.RegisterAuthenticationProvider(new SessionTokenAuthenticationProvider(new InMemorySessionTokenStore()));

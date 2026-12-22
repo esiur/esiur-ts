@@ -104,7 +104,7 @@ async function host(): Promise<Warehouse> {
 }
 
 async function connect(warehouse: Warehouse): Promise<EpConnection> {
-  const server = await EpServer.listen({ port: 0, warehouse });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
   cleanup.push(() => server.close());
   const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, new Warehouse());
   cleanup.push(() => client.close());

@@ -41,7 +41,7 @@ async function listen() {
   const wh = new Warehouse();
   await wh.put("sys", new MemoryStore());
   await wh.open();
-  const server = await EpHttpServer.listen({ port: 0, warehouse: wh });
+  const server = await EpHttpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
   cleanup.push(() => server.close());
   return server;
 }

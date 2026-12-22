@@ -123,7 +123,7 @@ async function startPhone(file: string, maximumEntries = 100_000) {
 }
 
 function connect(warehouse: Warehouse) {
-  return EpConnection.connect(`ws://127.0.0.1:${port}`, warehouse, { autoReconnect: false });
+  return EpConnection.connect(`ws://127.0.0.1:${port}`, warehouse, { autoReconnect: false, serveRequests: true });
 }
 
 function of(connection: number, type?: string) {

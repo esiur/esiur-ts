@@ -39,6 +39,10 @@ await EpHttpServer.listen({
 });
 ```
 
+These servers refuse a peer that does not authenticate. Register an authentication provider in
+the warehouse, or pass `allowUnauthorized: true` to serve anyone; `requireEncryption: true` also
+refuses a session that is not encrypted.
+
 Install `ws` (`npm install esiur ws`) to also accept WebSocket. If the panel's proxy does not
 forward upgrades, clients using `ws://` fail and `https://` keeps working, which is why the
 HTTP transport exists. Keep `pollTimeoutMs` (default 25 s) below the proxy's read timeout.

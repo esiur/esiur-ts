@@ -115,6 +115,7 @@ describe("complete authenticated server/client flow", () => {
     await serverWarehouse.open();
 
     const server = await EpServer.listen({
+      allowedAuthenticationProviders: ["password-sha3-v1"],
       port: 0,
       warehouse: serverWarehouse,
       allowUnauthorized: false,

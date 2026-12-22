@@ -87,6 +87,7 @@ describe("anonymous handshake", () => {
     await wh.put("sys", new MemoryStore());
     await wh.open();
     const server = await EpServer.listen({
+      allowUnauthorized: true,
       port: 0,
       warehouse: wh,
       authenticationTimeoutMs: 40,
@@ -118,6 +119,7 @@ describe("anonymous handshake", () => {
     wh.configuration.parser.maximumPacketSize = 128;
     wh.configuration.encryption.maximumRecordSize = 128;
     const server = await EpServer.listen({
+      allowUnauthorized: true,
       port: 0,
       warehouse: wh,
       authenticationTimeoutMs: 1_000,

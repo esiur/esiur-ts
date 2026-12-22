@@ -126,7 +126,7 @@ describe.each([
     warehouse.registerAuthenticationProvider(new Account());
     warehouse.registerEncryptionProvider(new AesEncryptionProvider());
     await warehouse.open();
-    const server = await EpServer.listen({ port: 0, warehouse, allowUnauthorized: false });
+    const server = await EpServer.listen({ allowedAuthenticationProviders: ["password-sha3-v1"], port: 0, warehouse, allowUnauthorized: false });
     cleanup.push(() => server.close());
 
     const assembly = fileURLToPath(new URL("./bin/Release/net10.0/InteropServer.dll", import.meta.url));

@@ -47,7 +47,7 @@ async function serve(): Promise<{ server: EpServer; id: number; warehouse: Wareh
   await wh.put("sys", new MemoryStore());
   const resource = await wh.put("sys/quantizer", new Quantizer());
   await wh.open();
-  const server = await EpServer.listen({ port: 0, warehouse: wh });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
   return { server, id: resource.instance!.id, warehouse: wh };
 }
 

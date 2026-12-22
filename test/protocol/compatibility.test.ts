@@ -121,7 +121,7 @@ async function start(options: { deny?: boolean; reconnect?: boolean } = {}) {
   const counter = await wh.put("sys/counter", new CounterResource());
   await wh.open();
 
-  const server = await EpServer.listen({ port: 0, warehouse: wh });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
   const client = await EpConnection.connect(
     `ws://127.0.0.1:${server.port}`,
     options.reconnect ? { autoReconnect: true, reconnectInterval: 20 } : undefined,

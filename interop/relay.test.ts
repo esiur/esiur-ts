@@ -46,7 +46,7 @@ describe("a TypeScript relay of a C# node", () => {
     const held = (await upstream.get("sys/relayed-deadline")) as EpResource;
     const raw = upstream.getAttachedResource(held.instanceId)!;
     await warehouse.put("sys/relay", raw);
-    const server = await EpServer.listen({ port: 0, warehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
     cleanup.push(() => server.close());
 
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, new Warehouse());

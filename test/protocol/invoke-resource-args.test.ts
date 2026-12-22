@@ -66,7 +66,7 @@ async function setup() {
   await wh.put("sys", new MemoryStore());
   const echo = await wh.put("sys/echo", new EchoResource());
   await wh.open();
-  const server = await EpServer.listen({ port: 0, warehouse: wh });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
   cleanup.push(() => server.close());
   const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
   cleanup.push(() => client.close());

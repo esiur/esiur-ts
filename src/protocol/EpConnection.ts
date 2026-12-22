@@ -57,7 +57,12 @@ import { AuthenticationMaterialType } from "../security/AuthenticationMaterialTy
 import { AuthenticationResult } from "../security/AuthenticationResult.js";
 import { AuthenticationRuling } from "../security/AuthenticationRuling.js";
 import type { AuthenticationSession } from "../security/AuthenticationSession.js";
-import type { IAuthenticationHandler } from "../security/IAuthenticationHandler.js";
+import {
+  AuthenticationKeyRotationRuling,
+  isKeyRotationHandler,
+  type AuthenticationKeyRotationResult,
+  type IAuthenticationHandler,
+} from "../security/IAuthenticationHandler.js";
 import type { IAuthenticationProvider } from "../security/IAuthenticationProvider.js";
 import type { IEncryptionProvider } from "../security/cryptography/IEncryptionProvider.js";
 import type { ISymetricCipher } from "../security/cryptography/ISymetricCipher.js";
@@ -255,6 +260,12 @@ export interface EpConnectionOptions {
   AuthenticationProtocol?: string;
   /** Transport encryption mode requested by the initiator. Default `None`. */
   encryptionMode?: EncryptionMode;
+  /**
+   * Whether the node this connection is opened to may use this node's resources through it:
+   * attach to them, query them, call them. Default false, so that connecting to a node hands it
+   * nothing. See {@link EpConnection.serveRequests}.
+   */
+  serveRequests?: boolean;
   /** .NET-compatible alias for {@link encryptionMode}. */
   EncryptionMode?: EncryptionMode;
   /** Provider used to create the initiator authentication handler. */
@@ -423,6 +434,26 @@ const NO_SERVED_CALL: ServedCall = { relay: false, session: null, end: () => und
 
 /** Elements a tensor of this library holds at most (docs/tensor-arguments.md, "Caller", step 4). */
 const MAXIMUM_TENSOR_ELEMENTS = 0x7fff_ffff;
+
+/**
+ * The SHA3 password protocol. A server accepts it only when its allowed list names it: use
+ * `ppap-mlkem768-v1` for passwords instead.
+ */
+export const PASSWORD_SHA3_PROTOCOL = "password-sha3-v1";
+
+/** The requests a node answers for the calls it makes itself, whatever it serves. */
+function concernsOwnCalls(action: EpPacketRequest): boolean {
+  return (
+    action === EpPacketRequest.TypeDefIdsByNames ||
+    action === EpPacketRequest.TypeDefById ||
+    action === EpPacketRequest.LinkTypeDefs ||
+    action === EpPacketRequest.SyncTypeDefs ||
+    action === EpPacketRequest.PullStream ||
+    action === EpPacketRequest.TerminateExecution ||
+    action === EpPacketRequest.HaltExecution ||
+    action === EpPacketRequest.ResumeExecution
+  );
+}
 
 /** .NET-compatible connection context accepted by `Warehouse.get` and `EpConnection.connect`. */
 export class EpConnectionContext implements EpConnectionOptions {
@@ -842,6 +873,8 @@ export class EpConnection extends NetworkConnection {
    */
   private authenticated = true;
   private authSessionEstablished = true;
+  private keyRotationStarted = false;
+  private keyRotationSucceeded = false;
   /** Maximum authentication-handshake duration. `0` disables the deadline. */
   authenticationTimeoutMs = 30_000;
   private authenticationDeadline?: ReturnType<typeof setTimeout>;
@@ -902,8 +935,28 @@ export class EpConnection extends NetworkConnection {
   /** Why the transport is being closed here, for what fails with it. */
   private closeReason?: AsyncException;
   private readonly variables = new Map<string, unknown>();
-  /** Responder: accept unauthenticated (anonymous, None-mode) peers. */
-  allowUnauthorized = true;
+  /** Responder: accept unauthenticated (anonymous, None-mode) peers. Off unless asked for. */
+  allowUnauthorized = false;
+  /** Responder: refuse a peer that does not ask for an encrypted session. */
+  requireEncryption = false;
+  /**
+   * On a connection this node opened: whether the node it is opened to may use this node's
+   * resources through it. Off unless asked for. A node that connects out is a client of the
+   * other, and without this the other could attach to whatever this warehouse holds, the
+   * resources of its other connections included, by trying ids in turn. With it off the requests
+   * that concern resources are answered `NotAllowed`; type definitions, the leases of this
+   * node's own calls, stream control and keep-alives are still served, as a call needs them. A
+   * connection a server accepted always serves, under the managers of what it serves.
+   */
+  serveRequests = false;
+  /**
+   * Responder: the authentication protocols a peer may choose, of those registered. `undefined`,
+   * the default, allows every registered one but `password-sha3-v1`, which a server accepts only
+   * when it is listed here; an empty list allows none.
+   */
+  allowedAuthenticationProviders: readonly string[] | undefined;
+  /** Responder: the same for encryption providers. */
+  allowedEncryptionProviders: readonly string[] | undefined;
   /** Reconnect automatically after an unexpected client-side disconnect. */
   autoReconnect = false;
   /** The fixed delay between reconnect attempts, in milliseconds, when {@link reconnectBackoff} is `false`. */
@@ -1209,6 +1262,7 @@ export class EpConnection extends NetworkConnection {
     }
     if (authenticationMode != null) this.authenticationMode = authenticationMode;
     if (encryptionMode != null) this.encryptionMode = encryptionMode;
+    if (options.serveRequests != null) this.serveRequests = options.serveRequests;
     if (authenticationProtocol != null) this.authenticationProtocol = authenticationProtocol;
     if (authenticationProvider != null) this.authenticationProvider = authenticationProvider;
     // A token provider names its protocol and takes the identity from its token; it runs in the
@@ -1380,7 +1434,9 @@ export class EpConnection extends NetworkConnection {
    */
   private negotiateEncryptionAsResponder(localHeaders: Map<EpAuthPacketHeader, unknown>): boolean {
     this.encryptionMode = this.authPacket.encryptionMode;
-    if (this.encryptionMode === EncryptionMode.None) return true;
+    if (this.encryptionMode === EncryptionMode.None)
+      return !this.requireEncryption
+        || this.rejectEncryption("This server requires an encrypted authenticated session.");
 
     if (
       this.encryptionMode !== EncryptionMode.EncryptWithSessionKey &&
@@ -1391,7 +1447,12 @@ export class EpConnection extends NetworkConnection {
       return this.rejectEncryption("Session-key encryption requires authentication.");
 
     const offered = asStringArray(this.remoteHeaders.get(EpAuthPacketHeader.SupportedCiphers));
-    const selected = offered.find((name) => name && this.warehouse?.tryGetEncryptionProvider(name));
+    const allowedCiphers = this.allowedEncryptionProviders;
+    const usable = (name: string): boolean =>
+      !!name
+      && (allowedCiphers === undefined || allowedCiphers.includes(name))
+      && !!this.warehouse?.tryGetEncryptionProvider(name);
+    const selected = offered.find(usable);
     if (!selected) return this.rejectEncryption("No mutually supported encryption provider is available.");
 
     const remoteNonce = this.remoteHeaders.get(EpAuthPacketHeader.CipherNonce);
@@ -1406,9 +1467,7 @@ export class EpConnection extends NetworkConnection {
       return this.rejectEncryption("Address-bound encryption: the initiator did not state this node's IP address.");
 
     this.encryptionProvider = this.warehouse!.getEncryptionProvider(selected);
-    const localOffered = (this.warehouse?.getEncryptionProviderNames() ?? []).filter(
-      (n) => this.warehouse?.tryGetEncryptionProvider(n),
-    );
+    const localOffered = (this.warehouse?.getEncryptionProviderNames() ?? []).filter(usable);
     this.localHeaders.set(EpAuthPacketHeader.SupportedCiphers, localOffered);
     this.localHeaders.set(EpAuthPacketHeader.CipherType, selected);
     const nonce = randomBytes(32);
@@ -1589,9 +1648,16 @@ export class EpConnection extends NetworkConnection {
       return;
     }
 
+    // Unless a list says otherwise, every registered protocol but the SHA3 password one: what a
+    // peer learns from one handshake of it is enough to guess the password offline.
+    const allowedProtocols = this.allowedAuthenticationProviders;
+    const allowed =
+      allowedProtocols !== undefined ? allowedProtocols.includes(protocol) : protocol !== PASSWORD_SHA3_PROTOCOL;
     const provider =
-      this.warehouse?.tryGetAuthenticationProvider(protocol) ??
-      (this.authenticationProvider?.defaultName === protocol ? this.authenticationProvider : undefined);
+      !allowed
+        ? undefined
+        : this.warehouse?.tryGetAuthenticationProvider(protocol) ??
+          (this.authenticationProvider?.defaultName === protocol ? this.authenticationProvider : undefined);
     if (!provider) {
       this.sendAuthHeaders(EpAuthPacketMethod.NotSupported, localHeaders);
       this.failAuthentication("Authentication provider not found.", true);
@@ -1615,6 +1681,10 @@ export class EpConnection extends NetworkConnection {
     }
 
     this.authenticationHandler = handler;
+    if (this.requiresKeyRotation() && this.encryptionMode === EncryptionMode.None) {
+      this.rejectEncryption("Authentication key rotation requires encrypted transport protection.");
+      return;
+    }
     const authResult = handler.process(remoteAuthData);
     localHeaders.set(EpAuthPacketHeader.AuthenticationData, authResult.authenticationData);
 
@@ -1698,6 +1768,10 @@ export class EpConnection extends NetworkConnection {
   }
 
   private handleAuthAction(packet: EpAuthPacket): void {
+    if (packet.method === EpAuthPacketMethod.KeyRotation) {
+      this.processKeyRotation(this.decodeAuthValue(packet));
+      return;
+    }
     if (
       packet.method !== EpAuthPacketMethod.Handshake &&
       packet.method !== EpAuthPacketMethod.FinalHandshake
@@ -1745,6 +1819,18 @@ export class EpConnection extends NetworkConnection {
     if (packet.method === EpAuthPacketMethod.Established) {
       if (this.authSessionEstablished) this.completeAuthentication();
       else this.failAuthentication("Authentication error.");
+    } else if (packet.method === EpAuthPacketMethod.KeyRotationEstablished) {
+      if (
+        this.direction !== "initiator" ||
+        !this.encryptionActive ||
+        !this.keyRotationStarted ||
+        !this.keyRotationSucceeded
+      ) {
+        this.failKeyRotation("Unexpected authentication key-rotation completion event.");
+        return;
+      }
+      this.authenticationHandler?.dispose?.();
+      this.finishAuthenticationReady();
     } else if (
       packet.method === EpAuthPacketMethod.ErrorTerminate ||
       packet.method === EpAuthPacketMethod.ErrorMustEncrypt ||
@@ -1895,7 +1981,8 @@ export class EpConnection extends NetworkConnection {
   private storeAuthenticationResult(result: AuthenticationResult): void {
     this.openedWithToken =
       this.direction === "initiator" && this.authenticationHandler?.protocol === SESSION_TOKEN_PROTOCOL;
-    this.authenticationHandler?.dispose?.();
+    // A handler that goes on to rotate its keys is still needed; it is disposed when that ends.
+    if (!this.requiresKeyRotation()) this.authenticationHandler?.dispose?.();
     this.authSessionEstablished = true;
     this.localIdentity = result.localIdentity;
     this.remoteIdentity = result.remoteIdentity;
@@ -1921,8 +2008,12 @@ export class EpConnection extends NetworkConnection {
     if (result) this.storeAuthenticationResult(result);
     this.authSessionEstablished = true;
 
+    // A handler that rotates its keys does so on the encrypted session, before it is published.
+    const rotate = this.requiresKeyRotation();
+
     if (this.encryptionMode === EncryptionMode.None) {
-      this.finishAuthenticationReady(announce);
+      if (rotate) this.failKeyRotation("Authentication key rotation requires encrypted transport protection.");
+      else this.finishAuthenticationReady(announce);
       return;
     }
 
@@ -1930,7 +2021,8 @@ export class EpConnection extends NetworkConnection {
     // responder's protected Established: the rest switches here, within that record.
     if (this.decryptInbound && this.symetricCipher) {
       this.enableEncryption();
-      this.finishAuthenticationReady();
+      if (rotate) this.beginKeyRotation();
+      else this.finishAuthenticationReady();
       return;
     }
 
@@ -1938,8 +2030,86 @@ export class EpConnection extends NetworkConnection {
     // this point, so it's safe to derive the cipher and flip to encrypted transport here.
     this.whenCipherReady(() => {
       this.enableEncryption();
-      this.finishAuthenticationReady(confirm);
+      // The responder confirms the key and waits for the initiator to start the rotation.
+      if (rotate) confirm?.();
+      else this.finishAuthenticationReady(confirm);
     });
+  }
+
+  private requiresKeyRotation(): boolean {
+    const handler = this.authenticationHandler;
+    return isKeyRotationHandler(handler) && handler.requiresKeyRotation;
+  }
+
+  /** Initiator, on the responder's protected Established: start replacing the keys. */
+  private beginKeyRotation(): void {
+    const handler = this.authenticationHandler;
+    if (this.direction !== "initiator")
+      return this.failKeyRotation("Only the connection initiator can begin authentication key rotation.");
+    if (!isKeyRotationHandler(handler) || !handler.requiresKeyRotation)
+      return this.failKeyRotation("The authentication handler does not support required key rotation.");
+    if (!this.encryptionActive)
+      return this.failKeyRotation("Authentication key rotation requires active encrypted transport protection.");
+    if (this.keyRotationStarted)
+      return this.failKeyRotation("Authentication key rotation was started more than once.");
+
+    this.keyRotationStarted = true;
+    let result: AuthenticationKeyRotationResult;
+    try {
+      result = handler.beginKeyRotation();
+    } catch {
+      return this.failKeyRotation();
+    }
+    this.handleKeyRotationResult(result);
+  }
+
+  /** One protected rotation message of the peer. */
+  private processKeyRotation(data: unknown): void {
+    const handler = this.authenticationHandler;
+    if (!isKeyRotationHandler(handler) || !handler.requiresKeyRotation || !this.authSessionEstablished || this.authenticated)
+      return this.failKeyRotation("Unexpected authentication key-rotation message.");
+    if (!this.encryptionActive)
+      return this.failKeyRotation("Authentication key rotation was received outside encrypted transport protection.");
+    if (this.direction === "initiator" && !this.keyRotationStarted)
+      return this.failKeyRotation("Authentication key rotation was not initiated locally.");
+
+    this.keyRotationStarted = true;
+    let result: AuthenticationKeyRotationResult;
+    try {
+      result = handler.processKeyRotation(data);
+    } catch {
+      return this.failKeyRotation();
+    }
+    this.handleKeyRotationResult(result);
+  }
+
+  private handleKeyRotationResult(result: AuthenticationKeyRotationResult): void {
+    if (!result || result.ruling === AuthenticationKeyRotationRuling.Failed) return this.failKeyRotation();
+    if (result.ruling === AuthenticationKeyRotationRuling.InProgress) {
+      this.keyRotationSucceeded = false;
+      this.sendAuthData(EpAuthPacketMethod.KeyRotation, result.data);
+      return;
+    }
+    if (result.ruling !== AuthenticationKeyRotationRuling.Succeeded) return this.failKeyRotation();
+
+    this.keyRotationSucceeded = true;
+    if (this.direction === "initiator") {
+      // Sent even without data: it tells the responder to finish its side and say so.
+      this.sendAuthData(EpAuthPacketMethod.KeyRotation, result.data);
+      return;
+    }
+    this.authenticationHandler?.dispose?.();
+    this.finishAuthenticationReady(() => this.sendAuthData(EpAuthPacketMethod.KeyRotationEstablished, result.data));
+  }
+
+  /**
+   * A rotation that fails ends the session. What the handler knows of why stays here: the peer
+   * is told one thing whatever it was, so that the failure says nothing of accounts or stores.
+   */
+  private failKeyRotation(_reason?: string): void {
+    this.keyRotationSucceeded = false;
+    this.authSessionEstablished = false;
+    this.failAuthentication("Authentication key rotation failed.");
   }
 
   /**
@@ -1982,6 +2152,8 @@ export class EpConnection extends NetworkConnection {
   private resetEncryption(): void {
     this.encryptionAttempt++;
     this.initializeReceived = false;
+    this.keyRotationStarted = false;
+    this.keyRotationSucceeded = false;
     this.clearPendingInbound();
     this.symetricCipher = null;
     this.encryptionProvider = null;
@@ -5050,6 +5222,15 @@ export class EpConnection extends NetworkConnection {
         callbackId,
         ExceptionCode.NotSupported,
         "Session tokens are not supported.",
+      );
+      return;
+    }
+    if (this.direction === "initiator" && !this.serveRequests && !concernsOwnCalls(action)) {
+      this.sendError(
+        ErrorType.Management,
+        callbackId,
+        ExceptionCode.NotAllowed,
+        "This connection does not serve requests.",
       );
       return;
     }

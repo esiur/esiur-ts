@@ -116,6 +116,7 @@ const service = await warehouse.put("sys/service", new BrowserService());
 await warehouse.open();
 
 const epServer = await EpServer.listen({
+  allowedAuthenticationProviders: ["password-sha3-v1"],
   port: 0,
   warehouse,
   allowUnauthorized: false,

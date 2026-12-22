@@ -44,7 +44,7 @@ describe("StaticCall", () => {
     const local = wh.getLocalTypeDefByType(MathUtil);
     const addIndex = wh.getTypeDef(MathUtil).getFunctionByName("add")!.index;
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     const result = await client.staticCall(local.id, addIndex, 3, 4);
@@ -61,7 +61,7 @@ describe("StaticCall", () => {
     await wh.open();
     const local = wh.getLocalTypeDefByType(MathUtil);
     const addIndex = wh.getTypeDef(MathUtil).getFunctionByName("add")!.index;
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
     try {
       // Without the definition the value is sent as it is, and the TypeScript node binds 2.5.
@@ -85,7 +85,7 @@ describe("StaticCall", () => {
     const local = wh.getLocalTypeDefByType(MathUtil);
     const instanceOnlyIndex = wh.getTypeDef(MathUtil).getFunctionByName("instanceOnly")!.index;
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     await expect(client.staticCall(local.id, instanceOnlyIndex, 1)).rejects.toMatchObject({

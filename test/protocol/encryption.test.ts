@@ -77,7 +77,7 @@ async function makeServer(
   warehouse.registerAuthenticationProvider(new StubProvider("server", [account]));
   if (withEncryption) warehouse.registerEncryptionProvider(new AesEncryptionProvider());
   await warehouse.open();
-  const server = await EpServer.listen({ port: 0, warehouse, allowUnauthorized: false });
+  const server = await EpServer.listen({ allowedAuthenticationProviders: ["password-sha3-v1"], port: 0, warehouse, allowUnauthorized: false });
   return { server, warehouse, greeterId: greeter.instance!.id };
 }
 

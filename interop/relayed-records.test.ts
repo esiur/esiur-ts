@@ -73,7 +73,7 @@ describe("records of a C# node through a TypeScript relay", () => {
       warehouse.getLocalTypeDefByType(Filler);
     }
     await warehouse.put("sys/relay", upstream.getAttachedResource(held.instanceId)!);
-    const server = await EpServer.listen({ port: 0, warehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
     cleanup.push(() => server.close());
     return `ws://127.0.0.1:${server.port}`;
   }

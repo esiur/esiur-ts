@@ -134,7 +134,7 @@ async function host(port = 0): Promise<{ warehouse: Warehouse; listen: () => Pro
   return {
     warehouse,
     listen: async () => {
-      const server = await EpServer.listen({ port, warehouse });
+      const server = await EpServer.listen({ allowUnauthorized: true, port, warehouse });
       cleanup.push(() => server.close());
       return server;
     },

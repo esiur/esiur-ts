@@ -252,7 +252,7 @@ describe("EpResource.on/.off — event subscription", () => {
     const beaconId = beacon.instance!.id;
     const typeDef = warehouse.getTypeDef(Beacon);
 
-    const server = await EpServer.listen({ port: 0, warehouse });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, {
       autoReconnect: true,
       reconnectInterval: 200,

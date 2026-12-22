@@ -33,7 +33,7 @@ async function startNode(port = 0, warehouse?: Warehouse) {
     await wh.put("sys/counter", new Counter());
     await wh.open();
   }
-  const server = await EpServer.listen({ port, warehouse: wh });
+  const server = await EpServer.listen({ allowedAuthenticationProviders: ["password-sha3-v1"], allowUnauthorized: true, port, warehouse: wh });
   return { warehouse: wh, server };
 }
 
@@ -224,7 +224,7 @@ describe("authentication failure", () => {
     await warehouse.put("sys", new MemoryStore());
     warehouse.registerAuthenticationProvider(new Server());
     await warehouse.open();
-    return EpServer.listen({ port: 0, warehouse, allowUnauthorized: false });
+    return EpServer.listen({ allowedAuthenticationProviders: ["password-sha3-v1"], port: 0, warehouse, allowUnauthorized: false });
   }
 
   it("ends in authFailed and does not retry", async () => {

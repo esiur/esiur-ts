@@ -4,6 +4,33 @@
 
 Fixes from a security review. The wire encoding is unchanged.
 
+- **PPAP (`ppap-mlkem768-v1`), as in esiur-dotnet.** `esiur/ppap` has `PpapAuthenticationProvider`,
+  `PpapLocalIdentity`, `PpapRegistrationRecord` and `InMemoryPpapRegistrationStore`: password and
+  static-key identities, in initiator, responder and dual mode, with the protected phase that
+  replaces a password registration in every session. Both libraries sign in to each other. It is
+  its own entry point because it needs `@noble/post-quantum`, `@noble/hashes` and
+  `@noble/ciphers`, optional peer dependencies the core never loads. A connection now runs a
+  handler's key rotation (`IAuthenticationKeyRotationHandler`, the auth methods `KeyRotation`
+  and `KeyRotationEstablished`) before it publishes the session.
+- **Security, breaking: a server accepts `password-sha3-v1` only when it is named.** Whoever
+  records one of its handshakes, or starts one, can guess the password offline. Pass
+  `allowedAuthenticationProviders: ["password-sha3-v1"]` to keep accepting it, and move
+  passwords to PPAP. A client that chooses it is unchanged.
+
+- **Security, breaking: a server refuses peers that do not authenticate.** `allowUnauthorized` is
+  false unless set, on `EpServer`, `EpHttpServer`, `EpHttpHandler` and `EpHost`; it was true. A
+  server meant to be open to anyone passes `allowUnauthorized: true`.
+- **Security: a server can require encryption and name the protocols it accepts.**
+  `requireEncryption` refuses a session that is not encrypted. `allowedAuthenticationProviders`
+  and `allowedEncryptionProviders` limit a peer to the listed ones of those registered; left
+  out, every registered one is allowed, as before.
+- **Security, breaking: a connection a node opens serves nothing unless asked to.** The node it
+  is opened to could attach to whatever the connecting warehouse holds, the resources of its
+  other connections included, by trying ids in turn. Requests that concern resources are now
+  answered `NotAllowed` on such a connection; type definitions, the leases of the node's own
+  calls, stream control and keep-alives are served as before. The connection option
+  `serveRequests: true` turns serving on for a peer that is meant to call back. Connections a
+  server accepts are unchanged.
 - **Security: a request target that is not a URL no longer ends the process.** `EpHttpHandler`
   answers it with 400, as a request and as a WebSocket upgrade.
 - **Security: an error raised while reading what a peer sent closes that connection only.** It was

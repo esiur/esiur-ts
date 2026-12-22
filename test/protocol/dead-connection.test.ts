@@ -139,7 +139,7 @@ async function network() {
   warehouse.registerAuthenticationProvider(new Account());
   warehouse.registerEncryptionProvider(new AesEncryptionProvider());
   await warehouse.open();
-  const host = new EpHost({ warehouse });
+  const host = new EpHost({ allowedAuthenticationProviders: ["password-sha3-v1"], allowUnauthorized: true, warehouse });
   const wires: WireSocket[] = [];
   const plan = {
     /** Connects nowhere: the transport never opens. */

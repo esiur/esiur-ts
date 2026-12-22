@@ -29,7 +29,7 @@ describe("TypeDef server-answering (TypeDefIdsByNames / Query / LinkTypeDefs)", 
     const parentLocal = wh.getLocalTypeDefByType(Parent);
     const childLocal = wh.getLocalTypeDefByType(Child);
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     const ids = await client.getTypeDefIds(["Parent", "Child", "DoesNotExist"]);
@@ -46,7 +46,7 @@ describe("TypeDef server-answering (TypeDefIdsByNames / Query / LinkTypeDefs)", 
     await wh.put("sys/parent/kid", new Child());
     await wh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     const children = await client.queryResources("sys/parent");
@@ -65,7 +65,7 @@ describe("TypeDef server-answering (TypeDefIdsByNames / Query / LinkTypeDefs)", 
     await wh.put("sys/parent", new Parent());
     await wh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: wh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
     const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
 
     const defs = await client.fetchLinkedTypeDefs("sys/parent");

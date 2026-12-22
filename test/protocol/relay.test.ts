@@ -65,7 +65,7 @@ describe("EpResource as IResource — relay through a third node", () => {
     await whA.put("sys", new MemoryStore());
     const counter = await whA.put("sys/counter", new RelayCounter());
     await whA.open();
-    const serverA = await EpServer.listen({ port: 0, warehouse: whA });
+    const serverA = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: whA });
 
     // Node B: fetches the resource from A, then relays it under its own warehouse.
     const whB = new Warehouse();
@@ -84,7 +84,7 @@ describe("EpResource as IResource — relay through a third node", () => {
     await whB.put("sys/relay", rawFromA);
     expect(rawFromA.instance).toBeDefined(); // now a first-class warehouse member
 
-    const serverB = await EpServer.listen({ port: 0, warehouse: whB });
+    const serverB = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: whB });
 
     // Node C: connects only to B, never to A directly. Also no TypeDef
     // supplied here — this is the harder case: the resource behind

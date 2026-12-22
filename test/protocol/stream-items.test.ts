@@ -88,7 +88,7 @@ async function host(): Promise<{ warehouse: Warehouse; server: EpServer }> {
   warehouse.registerManager(new AllowAll(), true);
   await warehouse.put("sys", new MemoryStore());
   await warehouse.open();
-  const server = await EpServer.listen({ port: 0, warehouse });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
   cleanup.push(() => server.close());
   return { warehouse, server };
 }

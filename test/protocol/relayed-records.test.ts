@@ -45,7 +45,7 @@ async function host(): Promise<Warehouse & { permissions: AllowAll }> {
 }
 
 async function serve(warehouse: Warehouse, port = 0): Promise<EpServer> {
-  const server = await EpServer.listen({ port, warehouse });
+  const server = await EpServer.listen({ allowUnauthorized: true, port, warehouse });
   cleanup.push(() => server.close());
   return server;
 }

@@ -60,7 +60,7 @@ async function node() {
   warehouse.registerAuthenticationProvider(tokens);
   await warehouse.put("sys", new MemoryStore());
   await warehouse.open();
-  const server = await EpServer.listen({ port: 0, warehouse, allowUnauthorized: false });
+  const server = await EpServer.listen({ allowedAuthenticationProviders: ["password-sha3-v1", "token-sha3-v1"], port: 0, warehouse, allowUnauthorized: false });
   cleanup.push(() => server.close());
   return { tokens, url: `ws://127.0.0.1:${server.port}` };
 }

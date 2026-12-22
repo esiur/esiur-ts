@@ -170,7 +170,7 @@ async function startTaker() {
   await warehouse.put("sys", new MemoryStore());
   const taker = await warehouse.put("sys/taker", new Taker());
   await warehouse.open();
-  const server = await EpServer.listen({ port: 0, warehouse });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
   const client = await EpConnection.connect(`ws://127.0.0.1:${server.port}`, new Warehouse());
   const proxy = (await client.get("sys/taker")) as unknown as {
     take(...args: unknown[]): PromiseLike<string>;

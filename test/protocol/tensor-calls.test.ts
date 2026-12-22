@@ -290,6 +290,7 @@ async function startNode(
   }
   const client = await EpConnection.connect(`ws://127.0.0.1:${listener.port}`, clientWarehouse, {
     inlineTensorLimit: settings.clientInline,
+    serveRequests: settings.modelOnClient,
     ...settings.options,
   });
   open.unshift(async () => {

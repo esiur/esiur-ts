@@ -71,7 +71,7 @@ async function start(options: { block?: number; queueLimit?: number; period?: nu
   await warehouse.put("sys", new MemoryStore());
   const resource = await warehouse.put("sys/limited", new Limited());
   await warehouse.open();
-  const server = await EpServer.listen({ port: 0, warehouse });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
   cleanup.push(() => server.close());
   const connection = await EpConnection.connect(`ws://127.0.0.1:${server.port}`);
   cleanup.push(() => connection.close());

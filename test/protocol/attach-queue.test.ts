@@ -53,7 +53,7 @@ async function setup(count: number, pendingLimit: number) {
   // Every even node refers to the next one, so some attaches happen inside a chain.
   for (let i = 0; i + 1 < count; i += 2) parent.nodes[i]!.next = parent.nodes[i + 1];
   await wh.open();
-  const server = await EpServer.listen({ port: 0, warehouse: wh });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: wh });
   const clientWarehouse = new Warehouse();
   clientWarehouse.configuration.resourceAttachments.maximumPendingAttachmentsPerConnection =
     pendingLimit;

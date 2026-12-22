@@ -24,7 +24,7 @@ describe("Warehouse remote EP get", () => {
     await serverWh.put("sys", new MemoryStore());
     await serverWh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: serverWh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: serverWh });
     const clientWh = new Warehouse();
 
     const result = await clientWh.get(`ep://127.0.0.1:${server.port}`);
@@ -41,7 +41,7 @@ describe("Warehouse remote EP get", () => {
     const greeter = await serverWh.put("sys/greeter", new RemoteGreeter());
     await serverWh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: serverWh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: serverWh });
     const clientWh = new Warehouse();
     const typeDef = serverWh.getTypeDef(RemoteGreeter);
 
@@ -67,7 +67,7 @@ describe("Warehouse remote EP get", () => {
     const greeter = await serverWh.put("sys/greeter", new RemoteGreeter());
     await serverWh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: serverWh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: serverWh });
     const clientWh = new Warehouse();
 
     // No TypeDef supplied here — EpConnection.get attaches first, then fetches the definition
@@ -95,7 +95,7 @@ describe("Warehouse remote EP get", () => {
     const greeter = await serverWh.put("sys/greeter", new RemoteGreeter());
     await serverWh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: serverWh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: serverWh });
     const clientWh = new Warehouse();
     const typeDef = serverWh.getTypeDef(RemoteGreeter);
 
@@ -124,7 +124,7 @@ describe("Warehouse remote EP get", () => {
     const greeter = await serverWh.put("sys/greeter", new RemoteGreeter());
     await serverWh.open();
 
-    const server = await EpServer.listen({ port: 0, warehouse: serverWh });
+    const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse: serverWh });
     const clientWh = new Warehouse();
     const typeDef = serverWh.getTypeDef(RemoteGreeter);
 

@@ -92,7 +92,7 @@ async function host(relay: boolean): Promise<string> {
     const held = (await upstream.get("sys/stream")) as EpResource;
     await warehouse.put("sys/stream", upstream.getAttachedResource(held.instanceId)!);
   } else await warehouse.put("sys/stream", new StreamProbe());
-  const server = await EpServer.listen({ port: 0, warehouse });
+  const server = await EpServer.listen({ allowUnauthorized: true, port: 0, warehouse });
   cleanup.push(() => server.close());
   return `ws://127.0.0.1:${server.port}`;
 }
