@@ -414,7 +414,9 @@ export class RemoteTypeDef implements ITypeDef {
   }
 
   setProperty(instance: object, name: string, value: unknown): void {
-    (instance as Record<string, unknown>)[name] = value;
+    // Defined, not assigned: the name is the peer's, and assigning to "__proto__" would give
+    // the record the value as its prototype.
+    Object.defineProperty(instance, name, { value, writable: true, enumerable: true, configurable: true });
   }
 
   toJSON(): RemoteTypeDefSnapshot {

@@ -4753,8 +4753,9 @@ export class EpConnection extends NetworkConnection {
   override networkReceive(sender: ISocket, buffer: NetworkBuffer): void {
     try {
       super.networkReceive(sender, buffer);
-    } catch (error) {
-      if (!(error instanceof ParserLimitException)) throw error;
+    } catch {
+      // Whatever the peer's bytes made the receive path throw ends this connection only. Thrown
+      // on into the socket's data event it would be an uncaught exception, and end a Node host.
       this.close();
     }
   }
@@ -5978,6 +5979,9 @@ export class EpConnection extends NetworkConnection {
 
     this.subscriptions.get(resourceId)?.();
     this.subscriptions.delete(resourceId);
+    // The event subscriptions end with the attachment: a later one asks for them again, and
+    // is checked again.
+    this.dropEventSubscriptions(resourceId, resource);
     this.sendReply(EpPacketReply.Completed, callbackId);
   }
 

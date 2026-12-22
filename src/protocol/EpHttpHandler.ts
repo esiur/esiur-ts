@@ -419,7 +419,14 @@ export class EpHttpHandler {
    */
   nodeListener(): (req: NodeRequest, res: NodeResponse, next?: (error?: unknown) => void) => void {
     return (req, res, next) => {
-      const url = new URL(req.originalUrl ?? req.url ?? "/", "http://localhost");
+      // A request target Node accepts is not always one URL does ("//x:y"); thrown from this
+      // listener it would end the process.
+      const url = parseRequestTarget(req.originalUrl ?? req.url);
+      if (!url) {
+        res.writeHead(400, { "content-type": "text/plain; charset=utf-8" });
+        res.end("Bad request.");
+        return;
+      }
       if (!this.matches(url.pathname)) {
         if (next) next();
         else {
@@ -468,7 +475,8 @@ export class EpHttpHandler {
     this.websocketServers.push({ close: () => wss.close() });
 
     server.on("upgrade", (req, socket, head) => {
-      const url = new URL(req.originalUrl ?? req.url ?? "/", "http://localhost");
+      const url = parseRequestTarget(req.originalUrl ?? req.url);
+      if (!url) return refuseUpgrade(socket, 400, "Bad Request");
       if (!this.isEndpointRoot(url.pathname) || !this.matches(url.pathname)) {
         if (server.listenerCount("upgrade") <= 1) refuseUpgrade(socket, 404, "Not Found");
         return;
@@ -496,6 +504,15 @@ export class EpHttpHandler {
           raw.close(1013, "EP connection admission limit reached.");
       });
     });
+  }
+}
+
+/** The URL of a Node request target, or null when it is not one. */
+function parseRequestTarget(target: string | undefined): URL | null {
+  try {
+    return new URL(target ?? "/", "http://localhost");
+  } catch {
+    return null;
   }
 }
 
