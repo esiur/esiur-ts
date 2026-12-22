@@ -178,6 +178,7 @@ function parseDynamicArray(tdu: ParsedTdu, warehouse: unknown): unknown[] {
 
   while (length > 0) {
     const current = ParsedTdu.parseSync(tdu.data, offset, ends, warehouse);
+    current.depth = tdu.depth + 1;
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
     if (current.identifier === TduIdentifier.TypeContinuation && previous) {
@@ -342,6 +343,7 @@ function recordParser(tdu: ParsedTdu, typeDef: ITypeDef, warehouse: unknown): ob
 
   for (let i = 0; i < typeDef.properties.length; i++) {
     const current = ParsedTdu.parseSync(tdu.data, offset, ends, warehouse);
+    current.depth = tdu.depth + 1;
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
     const short = current.tduClass === TduClass.Extension;
 
@@ -437,6 +439,7 @@ function typedArrayParser(tdu: ParsedTdu, element: Tru, warehouse: unknown): unk
 
       while (length > 0) {
         const current = ParsedTdu.parseSync(tdu.data, offset, end, warehouse);
+        current.depth = tdu.depth + 1;
         if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
         if (current.identifier === TduIdentifier.TypeContinuation && previous) {
@@ -483,6 +486,7 @@ function typedMapParser(
     tdu.ends,
     warehouse,
   );
+  keysTdu.depth = valuesTdu.depth = tdu.depth;
 
   const keys = typedArrayParser(keysTdu, keyTru, warehouse);
   const values = typedArrayParser(valuesTdu, valueTru, warehouse);
@@ -524,6 +528,7 @@ function tupleParser(tdu: ParsedTdu, subTrus: Tru[], warehouse: unknown): unknow
 
   for (let i = 0; i < subTrus.length; i++) {
     const current = ParsedTdu.parseSync(tdu.data, offset, ends, warehouse);
+    current.depth = tdu.depth + 1;
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
     tupleElementType(current, subTrus[i], previous);
@@ -541,7 +546,7 @@ function tupleParser(tdu: ParsedTdu, subTrus: Tru[], warehouse: unknown): unknow
 
 /** Decode a `TduIdentifier.TypeDef` (0x81) payload into a {@link TypeDefInfo}. */
 export const typeDefInfoParser: Parser = (tdu, warehouse) => {
-  const parsed = parseSync(tdu.data, tdu.payloadOffset, warehouse);
+  const parsed = parseSync(tdu.data, tdu.payloadOffset, warehouse, tdu.depth + 1);
   if (parsed.length !== tdu.payloadLength)
     throw new Error("The TypeDef payload contains trailing or incomplete data.");
   return hydrateTypeDefInfo(fromIndexedMap(TypeDefInfo, parsed.value));
@@ -623,6 +628,7 @@ async function parseDynamicArrayAsync(
       remoteResolver,
       requestSequence,
     );
+    current.depth = tdu.depth + 1;
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
     if (current.identifier === TduIdentifier.TypeContinuation && previous) {
@@ -753,6 +759,7 @@ async function recordParserAsync(
       remoteResolver,
       requestSequence,
     );
+    current.depth = tdu.depth + 1;
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
     const short = current.tduClass === TduClass.Extension;
 
@@ -838,6 +845,7 @@ async function typedArrayParserAsync(
           remoteResolver,
           requestSequence,
         );
+        current.depth = tdu.depth + 1;
         if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
         if (current.identifier === TduIdentifier.TypeContinuation && previous) {
@@ -889,6 +897,7 @@ async function typedMapParserAsync(
     remoteResolver,
     requestSequence,
   );
+  keysTdu.depth = valuesTdu.depth = tdu.depth;
 
   const keys = await typedArrayParserAsync(keysTdu, keyTru, warehouse, remoteResolver, requestSequence);
   const values = await typedArrayParserAsync(
@@ -929,6 +938,7 @@ async function tupleParserAsync(
       remoteResolver,
       requestSequence,
     );
+    current.depth = tdu.depth + 1;
     if (current.tduClass === TduClass.Invalid) throw new Error("Unknown type.");
 
     // As for the fields of a record: a head in its complete typed form only, looked at
@@ -1027,7 +1037,14 @@ export const typeDefInfoParserAsync: AsyncParser = async (
   remoteResolver,
   requestSequence,
 ) => {
-  const parsed = await parseAsync(tdu.data, tdu.payloadOffset, warehouse, remoteResolver, requestSequence);
+  const parsed = await parseAsync(
+    tdu.data,
+    tdu.payloadOffset,
+    warehouse,
+    remoteResolver,
+    requestSequence,
+    tdu.depth + 1,
+  );
   if (parsed.length !== tdu.payloadLength)
     throw new Error("The TypeDef payload contains trailing or incomplete data.");
   return hydrateTypeDefInfo(fromIndexedMap(TypeDefInfo, parsed.value));

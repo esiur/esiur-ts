@@ -19,6 +19,8 @@ export class ParsedTdu {
   /** Type metadata (Tru) for {@link TduClass.Typed}; populated in Step B. */
   metadata: unknown = null;
   ends = 0;
+  /** How many values this one is inside: what {@link ensureValueDepth} limits. */
+  depth = 0;
 
   static invalid(totalLength: number): ParsedTdu {
     const t = new ParsedTdu();

@@ -4,6 +4,7 @@ export class ParserConfiguration {
   static readonly defaultMaximumAllocationSize = 4 * 1024 * 1024;
   static readonly defaultMaximumCollectionItems = 65_536;
   static readonly defaultMaximumTypeMetadataDepth = 64;
+  static readonly defaultMaximumValueDepth = 128;
 
   /** Maximum declared TDU payload in bytes. Set to `0` to disable the limit. */
   maximumPacketSize = ParserConfiguration.defaultMaximumPacketSize;
@@ -16,6 +17,9 @@ export class ParserConfiguration {
 
   /** Maximum recursive TRU metadata depth. Set to `0` to disable the limit. */
   maximumTypeMetadataDepth = ParserConfiguration.defaultMaximumTypeMetadataDepth;
+
+  /** Maximum nesting of one decoded value, as in esiur-dotnet. Set to `0` to disable the limit. */
+  maximumValueDepth = ParserConfiguration.defaultMaximumValueDepth;
 }
 
 /** Limits resources imported from, or attached by, one remote connection. */

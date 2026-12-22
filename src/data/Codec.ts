@@ -11,7 +11,7 @@ import { Tensor } from "./Tensor.js";
 import { RaggedTensor } from "./RaggedTensor.js";
 import { TensorHead } from "./TensorHead.js";
 import { TensorSource, misplacedSource } from "./TensorSource.js";
-import { RemoteParserLimitException } from "./ParserGuard.js";
+import { RemoteParserLimitException, ensureValueDepth } from "./ParserGuard.js";
 import { LeaseRef } from "./LeaseRef.js";
 import { castContained, isCastDeclaration } from "./TensorCast.js";
 import { TruIdentifier } from "./TruIdentifier.js";
@@ -618,6 +618,7 @@ const typedParsers: D.Parser[] = [D.typedParser, D.typeDefInfoParser, D.truParse
 
 /** Dispatch an already-parsed TDU header to the matching value parser. */
 export function parseSyncTdu(tdu: ParsedTdu, warehouse: unknown = null): unknown {
+  if (tdu.depth > 0) ensureValueDepth(warehouse, tdu.depth);
   switch (tdu.tduClass) {
     case TduClass.Fixed:
       return fixedParsers[tdu.exponent][tdu.index](tdu, warehouse);
@@ -637,10 +638,13 @@ export function parseSync(
   data: Uint8Array,
   offset = 0,
   warehouse: unknown = null,
+  /** How many values the one at `offset` is inside, when it is read out of another. */
+  depth = 0,
 ): { value: unknown; length: number } {
   const tdu = ParsedTdu.parseSync(data, offset, data.length, warehouse);
   if (tdu.tduClass === TduClass.Invalid)
     throw new Error("DataType can't be parsed.");
+  tdu.depth = depth;
   return { value: parseSyncTdu(tdu, warehouse), length: tdu.totalLength };
 }
 
@@ -682,6 +686,7 @@ export async function parseAsyncTdu(
   remoteResolver: RemoteTypeDefResolver | undefined,
   requestSequence: readonly bigint[] | null,
 ): Promise<unknown> {
+  if (tdu.depth > 0) ensureValueDepth(warehouse, tdu.depth);
   switch (tdu.tduClass) {
     case TduClass.Fixed:
       if (
@@ -712,6 +717,8 @@ export async function parseAsync(
   warehouse: unknown,
   remoteResolver: RemoteTypeDefResolver | undefined,
   requestSequence: readonly bigint[] | null,
+  /** How many values the one at `offset` is inside, when it is read out of another. */
+  depth = 0,
 ): Promise<{ value: unknown; length: number }> {
   const tdu = await ParsedTdu.parseAsync(
     data,
@@ -722,6 +729,7 @@ export async function parseAsync(
     requestSequence,
   );
   if (tdu.tduClass === TduClass.Invalid) throw new Error("DataType can't be parsed.");
+  tdu.depth = depth;
   return {
     value: await parseAsyncTdu(tdu, warehouse, remoteResolver, requestSequence),
     length: tdu.totalLength,

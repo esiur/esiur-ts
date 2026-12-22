@@ -22,6 +22,9 @@ Fixes from a security review. The wire encoding is unchanged.
   listed.
 - **Security: a record property named `__proto__` is an ordinary property.**
 - A detach ends the event subscriptions of the attachment.
+- **Security: a value nested too deeply is refused.** A list inside a list, and so on, cost a
+  frame for every level and ended the parser with a stack overflow. `parser.maximumValueDepth`
+  limits it, at 128 by default as in esiur-dotnet; `0` turns the limit off.
 
 ## 4.0.0-beta.1 (2026-12-21)
 

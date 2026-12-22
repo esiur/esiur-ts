@@ -1,5 +1,9 @@
 import { connect } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse, parseAsync } from "../../src/data/Codec.js";
+import { ParserLimitException } from "../../src/data/ParserGuard.js";
+import { Tdu } from "../../src/data/Tdu.js";
+import { TduIdentifier } from "../../src/data/TduIdentifier.js";
 import { NetworkBuffer } from "../../src/net/NetworkBuffer.js";
 import type { ISocket } from "../../src/net/sockets/ISocket.js";
 import { SocketState } from "../../src/net/sockets/SocketState.js";
@@ -87,5 +91,22 @@ describe("a record property the peer named __proto__", () => {
     expect(record instanceof Map).toBe(false);
     expect(Object.getPrototypeOf(record)).toBe(Object.prototype);
     expect(Object.keys(record)).toEqual(["__proto__", "name"]);
+  });
+});
+
+describe("a value nested without bound", () => {
+  /** `levels` lists, each holding the next, around a null. */
+  function nested(levels: number): Uint8Array {
+    let value: Uint8Array = Uint8Array.of(TduIdentifier.Null);
+    for (let i = 0; i < levels; i++) value = new Tdu(TduIdentifier.List, value, value.length).composed;
+    return value;
+  }
+
+  it("is refused past the limit, synchronously and asynchronously", async () => {
+    expect(() => parse(nested(100))).not.toThrow();
+    expect(() => parse(nested(200))).toThrow(ParserLimitException);
+    await expect(parseAsync(nested(200), 0, null, undefined, null)).rejects.toBeInstanceOf(ParserLimitException);
+    // Far more levels than a stack holds end the same way, and not in a RangeError.
+    expect(() => parse(nested(100_000))).toThrow(ParserLimitException);
   });
 });

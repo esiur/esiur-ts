@@ -28,12 +28,16 @@ export const DEFAULT_MAXIMUM_COLLECTION_ITEMS = 65_536;
 /** Matches esiur-dotnet's default recursive TRU metadata budget. */
 export const DEFAULT_MAXIMUM_TYPE_METADATA_DEPTH = 64;
 
+/** Matches esiur-dotnet's maximum nesting of one decoded value. */
+export const DEFAULT_MAXIMUM_VALUE_DEPTH = 128;
+
 interface ParserConfigurationLike {
   parser?: {
     maximumPacketSize?: number;
     maximumAllocationSize?: number;
     maximumCollectionItems?: number;
     maximumTypeMetadataDepth?: number;
+    maximumValueDepth?: number;
   };
   configuration?: {
     parser?: {
@@ -41,6 +45,7 @@ interface ParserConfigurationLike {
       maximumAllocationSize?: number;
       maximumCollectionItems?: number;
       maximumTypeMetadataDepth?: number;
+      maximumValueDepth?: number;
     };
   };
 }
@@ -118,6 +123,20 @@ export function saturatedMultiply(value: number, multiplier: number): number {
  * stack. A null/foreign Warehouse receives the built-in limit, matching
  * esiur-dotnet's compatibility entry points.
  */
+/**
+ * Refuses a value that is inside `depth` others when those are too many (port of C#
+ * `ParserGuard.EnsureValueDepth`). The default holds without a warehouse too: a value nested
+ * without bound costs a frame and a list for every level, and ends the synchronous parser with
+ * a stack overflow.
+ */
+export function ensureValueDepth(warehouse: unknown, depth: number): void {
+  const limit = parserConfiguration(warehouse)?.maximumValueDepth ?? DEFAULT_MAXIMUM_VALUE_DEPTH;
+  if (limit > 0 && depth >= limit)
+    throw new ParserLimitException(
+      `The value is nested ${depth + 1} levels deep, which exceeds the configured limit of ${limit}.`,
+    );
+}
+
 export function ensureTypeMetadataDepth(warehouse: unknown, depth: number): void {
   const configured =
     parserConfiguration(warehouse)?.maximumTypeMetadataDepth ?? DEFAULT_MAXIMUM_TYPE_METADATA_DEPTH;
