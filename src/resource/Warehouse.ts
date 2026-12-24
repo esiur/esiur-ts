@@ -19,6 +19,7 @@ import {
 import type { EnumType } from "./enums.js";
 import { EpConnection, type EpConnectionOptions } from "../protocol/EpConnection.js";
 import type { RemoteTypeDef } from "../protocol/RemoteTypeDef.js";
+import { parseEndpointUrl, type EndpointUrl } from "../net/endpointUrl.js";
 import { normalizeEsiurEndpoint } from "../protocol/EpProtocol.js";
 import type { EpResourceConstructor } from "../protocol/EpResource.js";
 import type { IAuthenticationProvider } from "../security/IAuthenticationProvider.js";
@@ -953,14 +954,14 @@ interface RemoteEpUrl {
 }
 
 function parseRemoteEpUrl(path: string): RemoteEpUrl | undefined {
-  let url: URL;
+  let url: EndpointUrl;
   try {
-    url = new URL(path);
+    url = parseEndpointUrl(path);
   } catch {
     return undefined;
   }
 
-  const scheme = url.protocol.slice(0, -1).toLowerCase();
+  const scheme = url.protocol.slice(0, -1);
   let socketScheme: "ws" | "wss" | "tcp";
   if (scheme === "ep" || scheme === "ws") socketScheme = "ws";
   else if (scheme === "eps" || scheme === "wss") socketScheme = "wss";
@@ -971,7 +972,7 @@ function parseRemoteEpUrl(path: string): RemoteEpUrl | undefined {
   else return undefined;
 
   const normalizedPath = normalizeEsiurEndpoint(path);
-  url = new URL(normalizedPath);
+  url = parseEndpointUrl(normalizedPath);
 
   const port = getExplicitPort(normalizedPath);
   if (port == null) throw new Error(`Invalid EP endpoint: ${path}`);

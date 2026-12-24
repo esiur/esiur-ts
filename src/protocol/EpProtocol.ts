@@ -1,3 +1,5 @@
+import { parseEndpointUrl, type EndpointUrl } from "../net/endpointUrl.js";
+
 /** Default native EP port used when an Esiur endpoint omits its port. */
 export const ESIUR_DEFAULT_PORT = 51018;
 
@@ -7,9 +9,9 @@ export const ESIUR_DEFAULT_PORT = 51018;
  * standard ports such as 80 and 443, are preserved verbatim.
  */
 export function normalizeEsiurEndpoint(value: string): string {
-  let url: URL;
+  let url: EndpointUrl;
   try {
-    url = new URL(value);
+    url = parseEndpointUrl(value);
   } catch {
     throw new Error(`Invalid EP endpoint: ${value}`);
   }
@@ -27,8 +29,7 @@ export function normalizeEsiurEndpoint(value: string): string {
     return value;
   }
 
-  url.port = String(ESIUR_DEFAULT_PORT);
-  return url.toString();
+  return url.withPort(ESIUR_DEFAULT_PORT);
 }
 
 function explicitPortText(value: string): string | undefined {

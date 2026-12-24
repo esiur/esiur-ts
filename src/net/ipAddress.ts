@@ -1,3 +1,5 @@
+import { parseEndpointUrl } from "./endpointUrl.js";
+
 /** Strict dotted-decimal IPv4: four numbers up to 255, without leading zeros. */
 function parseIPv4(text: string): number[] | null {
   const parts = text.split(".");
@@ -58,7 +60,7 @@ export function parseIpAddress(text: string | null | undefined): Uint8Array | nu
 /** The literal IP address in a URL's host; `null` when the host is a name. */
 export function literalAddressOf(url: string): string | null {
   try {
-    const { hostname } = new URL(url);
+    const { hostname } = parseEndpointUrl(url);
     return parseIpAddress(hostname) ? hostname : null;
   } catch {
     return null;

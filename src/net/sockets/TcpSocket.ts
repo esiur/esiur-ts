@@ -1,6 +1,7 @@
 import { AsyncReply } from "../../core/AsyncReply.js";
 import { AsyncException } from "../../core/AsyncException.js";
 import type { DestroyedEvent } from "../../core/IDestructible.js";
+import { parseEndpointUrl, type EndpointUrl } from "../endpointUrl.js";
 import { NetworkBuffer } from "../NetworkBuffer.js";
 import type { INetworkReceiver } from "../INetworkReceiver.js";
 import type { ISocket } from "./ISocket.js";
@@ -132,9 +133,9 @@ export class TcpSocket implements ISocket {
 }
 
 function parseTcpUrl(url: string): { hostname: string; port: number } {
-  let parsed: URL;
+  let parsed: EndpointUrl;
   try {
-    parsed = new URL(url);
+    parsed = parseEndpointUrl(url);
   } catch {
     throw new Error(`Invalid TCP URL: ${url}`);
   }
