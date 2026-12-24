@@ -186,6 +186,7 @@ import { adaptContract, typeIdOfNextNode } from "./contractBinding.js";
 import { TypedMap } from "../data/descriptors.js";
 import { ServedDeadline, callCancelled, deadlineExceeded, monotonicNow, startDeadlineTimer } from "./CallDeadline.js";
 import { RelayedInvocationContext, ServerInvocationContext, isIterableResult } from "./ServerInvocationContext.js";
+import { parseEndpointUrl, type EndpointUrl } from "../net/endpointUrl.js";
 import { normalizeEsiurEndpoint } from "./EpProtocol.js";
 import { EventHandler } from "../core/EventHandler.js";
 import {
@@ -1301,7 +1302,7 @@ export class EpConnection extends NetworkConnection {
     this.reconnectUrl = socketUrl;
     this.reconnectUsesEsiurDefaultPort = useEsiurDefaultPort;
     try {
-      this.hostName = new URL(socketUrl).hostname;
+      this.hostName = parseEndpointUrl(socketUrl).hostname;
       if (!this.domain) this.domain = this.hostName;
     } catch {
       /* leave domain empty */
@@ -1337,7 +1338,7 @@ export class EpConnection extends NetworkConnection {
   private async createClientSocket(url: string): Promise<ISocket> {
     let scheme = "";
     try {
-      scheme = new URL(url).protocol.slice(0, -1).toLowerCase();
+      scheme = parseEndpointUrl(url).protocol.slice(0, -1);
     } catch {
       /* fall through to the default WebSocket transport */
     }
@@ -9509,9 +9510,9 @@ export class EpConnection extends NetworkConnection {
 
 /** Validate an explicit transport override without changing its scheme-defined port. */
 function validateEndpoint(value: string): string {
-  let url: URL;
+  let url: EndpointUrl;
   try {
-    url = new URL(value);
+    url = parseEndpointUrl(value);
   } catch {
     throw new Error(`Invalid EP endpoint: ${value}`);
   }

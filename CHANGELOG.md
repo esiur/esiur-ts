@@ -4,6 +4,9 @@
 
 Fixes from a security review. The wire encoding is unchanged.
 
+- **`ep://` and `eps://` addresses work on Chrome and Android WebView before 130.** Their `URL`
+  gives no host for a scheme it does not know, and connecting failed with `Invalid EP endpoint`.
+  These addresses, and `tcp://`, are no longer parsed with it.
 - **Security, breaking: `BurstRatePolicy` counts an account, not a connection.** A peer had a
   full allowance on each connection it opened, and a new one by reconnecting. `partition` is
   `"peer"` by default: the account on however many connections, or the address of a peer that
