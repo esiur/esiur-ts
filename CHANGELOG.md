@@ -1,8 +1,8 @@
 # Release notes
 
-## Unreleased
+## 4.0.0-beta.2 (2026-12-24)
 
-Fixes from a security review. The wire encoding is unchanged.
+Fixes from a security review, and one for older browsers. The wire encoding is unchanged.
 
 - **`ep://` and `eps://` addresses work on Chrome and Android WebView before 130.** Their `URL`
   gives no host for a scheme it does not know, and connecting failed with `Invalid EP endpoint`.

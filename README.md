@@ -343,7 +343,7 @@ To try an unpublished build in an app, pack it and install the tarball:
 ```bash
 npm pack                      # runs the build (prepack), writes esiur-<version>.tgz
 cd ../my-app
-npm install ../esiur-ts/esiur-4.0.0-beta.1.tgz
+npm install ../esiur-ts/esiur-4.0.0-beta.2.tgz
 ```
 
 `dist/` is not tracked; `npm pack` rebuilds it, so the tarball never ships a
